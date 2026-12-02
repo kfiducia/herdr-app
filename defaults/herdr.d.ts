@@ -236,6 +236,10 @@ export interface PaneInfo {
   zoomed: boolean;
   /** The app's top-center grip can rearrange this pane. False when zoomed or alone. */
   movable: boolean;
+  /** Where it sits in its tab, as fractions of the tab: [x, y, w, h] in 0..1, from the split
+   *  tree's weights (the shape, not measured pixels). null when hidden or an unshown stack slot.
+   *  Draw a tab's layout in miniature from its panes' rects. */
+  rect?: [number, number, number, number] | null;
   /** History scroll for a terminal pane's attached view; null for mod panes / alt-screen. Live. */
   scroll?: PaneScroll | null;
 }

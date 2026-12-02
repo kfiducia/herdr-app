@@ -594,6 +594,54 @@ impl Node {
         self.walk().into_iter().filter(|n| n.terminal().is_some()).collect()
     }
 
+    /// Where each visible pane sits, as fractions of this node: (id, [x, y, w, h]) in 0..=1.
+    /// Rows lay children left to right, columns top to bottom, by weight; a px size counts as
+    /// weight 1 (no pixels here: this is the shape, not the measured frame). Hidden nodes and
+    /// inactive stack children get no rect.
+    pub fn pane_rects(&self) -> Vec<(&str, [f32; 4])> {
+        let mut out = Vec::new();
+        self.rects_into([0.0, 0.0, 1.0, 1.0], &mut out);
+        out
+    }
+
+    fn rects_into<'a>(&'a self, r: [f32; 4], out: &mut Vec<(&'a str, [f32; 4])>) {
+        if self.hidden {
+            return;
+        }
+        match &self.kind {
+            Kind::Block { .. } => {
+                if self.is_pane() {
+                    out.push((self.id.as_str(), r));
+                }
+            }
+            Kind::Stack { children, active, .. } => {
+                if let Some(c) = active_child(children, active.as_deref()) {
+                    c.rects_into(r, out);
+                }
+            }
+            Kind::Row { children } | Kind::Column { children } => {
+                let row = matches!(self.kind, Kind::Row { .. });
+                let shown: Vec<&Node> = children.iter().filter(|c| !c.hidden).collect();
+                let weight = |c: &Node| match c.size {
+                    Some(Size::Weight { weight }) if weight > 0.0 => weight,
+                    _ => 1.0,
+                };
+                let total: f32 = shown.iter().map(|c| weight(c)).sum();
+                let mut at = 0.0;
+                for c in shown {
+                    let share = weight(c) / total;
+                    let cr = if row {
+                        [r[0] + at * r[2], r[1], share * r[2], r[3]]
+                    } else {
+                        [r[0], r[1] + at * r[3], r[2], share * r[3]]
+                    };
+                    at += share;
+                    c.rects_into(cr, out);
+                }
+            }
+        }
+    }
+
     /// Pane blocks in tree order.
     pub fn panes(&self) -> Vec<&Node> {
         self.walk().into_iter().filter(|n| n.is_pane()).collect()
@@ -809,6 +857,28 @@ mod tests {
 
     fn term(id: &str) -> Node {
         Node::block(id, Content::Terminal { terminal: format!("t-{id}") })
+    }
+
+    #[test]
+    fn pane_rects_follow_rows_columns_weights_and_stacks() {
+        // a | (b over c), a twice as wide; d hidden; a stack shows only its active child.
+        let json = r#"{ "id": "root", "type": "row", "children": [
+            { "id": "a", "type": "block", "content": {"terminal": "t-a"}, "size": {"weight": 2} },
+            { "id": "right", "type": "column", "children": [
+                { "id": "b", "type": "block", "content": {"terminal": "t-b"} },
+                { "id": "s", "type": "stack", "active": "c", "children": [
+                    { "id": "x", "type": "block", "content": {"terminal": "t-x"} },
+                    { "id": "c", "type": "block", "content": {"terminal": "t-c"} } ] } ] },
+            { "id": "d", "type": "block", "content": {"terminal": "t-d"}, "hidden": true } ] }"#;
+        let n: Node = serde_json::from_str(json).unwrap();
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        let rects = n.pane_rects();
+        let ids: Vec<&str> = rects.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert!(near(rects[0].1, [0.0, 0.0, 2.0 / 3.0, 1.0]));
+        assert!(near(rects[1].1, [2.0 / 3.0, 0.0, 1.0 / 3.0, 0.5]));
+        assert!(near(rects[2].1, [2.0 / 3.0, 0.5, 1.0 / 3.0, 0.5]));
+        assert!(near(term("solo").pane_rects()[0].1, [0.0, 0.0, 1.0, 1.0]));
     }
 
     #[test]
