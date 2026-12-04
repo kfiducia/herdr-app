@@ -1469,13 +1469,24 @@ impl AppWindow {
         };
         // Panes a tab block draws: one view can't be drawn in two places.
         let tab_shown = self.shows_tab().then(|| self.model.active_tab()).flatten();
-        for n in self.shown_chrome().visible_blocks() {
+        let blocks = self.shown_chrome().visible_blocks();
+        // Panes another block already draws: an agent block shows its agent's pane view
+        // (see `agent_view`), and only the first terminal block may borrow a pane's view.
+        let mut claimed: HashSet<String> = HashSet::new();
+        if blocks.iter().any(|n| matches!(n.content(), Some(Content::Agent { .. })))
+            && let Some(pane) = self.shown_agent().and_then(|a| self.model.pane_of(&a))
+        {
+            claimed.insert(pane);
+        }
+        for n in blocks {
             // A terminal block showing a tab's terminal draws that pane's view (attached
             // while its tab is open), not a second one that re-downloads its history
-            // whenever the block comes back. Not while the pane is itself on screen.
+            // whenever the block comes back. Not while the pane is itself on screen
+            // (zoom counts: a pane hidden behind a zoomed one is not on screen).
             if let Some(addr) = n.terminal()
                 && let Some(pane) = self.block_pane(&n.id, addr)
-                && !tab_shown.is_some_and(|t| t.root.find(&pane).is_some())
+                && !tab_shown.is_some_and(|t| t.shown().find(&pane).is_some())
+                && claimed.insert(pane.clone())
             {
                 terms.push((pane, addr.to_owned()));
                 continue;
@@ -8917,6 +8928,14 @@ export default class Probe extends View {
             this.sync(window, cx);
             assert_eq!(entity(this, "strip-a"), Some(first), "kept attached while away");
         }));
+        // Two blocks on the same terminal: the first borrows the pane's view, the second gets its own.
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.chrome = blocks(&[("strip-a", "t1"), ("mirror", "t1")], false);
+            this.sync(window, cx);
+            assert_eq!(entity(this, "strip-a"), Some(first), "the first block borrows the pane's view");
+            assert_eq!(this.terms.get("mirror").map(|t| t.address.as_str()), Some("t1"), "the second has its own");
+            assert_ne!(entity(this, "mirror"), Some(first), "one view is never drawn twice");
+        }));
         // With the pane itself on screen, the block draws its own view: one view, one place.
         cx.update(|window, cx| view.update(cx, |this, cx| {
             this.chrome = blocks(&[("strip-a", "t1")], true);
@@ -8933,6 +8952,7 @@ export default class Probe extends View {
             assert!(this.model.pane_of("t1").is_none(), "the pane closed");
             assert!(this.chrome.find("strip-a").is_none(), "the block went with it");
             assert!(this.chrome.find("loose").is_some(), "other blocks stay");
+            assert!(!this.terms.contains_key("pa"), "the pane's view went too");
         }));
     }
 
