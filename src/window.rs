@@ -2434,6 +2434,13 @@ impl AppWindow {
             let (p, c) = (self.model.space_of(&pane)?, self.model.tab_of(&pane)?);
             Some(format!("{} / {}", self.model.space_name(p, &self::home()), Model::tab_name(p, c)))
         });
+        // What it's working on, when its terminal's title says (Claude Code titles
+        // it with the conversation): that tells agents apart where a space named
+        // after its folder (`/`) and a tab's number (`1`) don't.
+        let topic = self.live.get(&home).and_then(|r| r.get("title")).and_then(Value::as_str)
+            .map(|t| crate::terminal::shown_title(t).trim().to_owned())
+            .filter(|t| !t.is_empty() && *t != name && !t.contains('/') && t != &home);
+        let place = topic.or(place);
         let (title, level) = match alert {
             model::Alert::Blocked => (format!("{name} needs you"), "error"),
             model::Alert::Done => (format!("{name} finished"), "info"),
