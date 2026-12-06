@@ -34,7 +34,8 @@ if [[ -z $dry ]]; then
   git fetch -q "$remote"
   git merge-base --is-ancestor "$commit" "$remote/$(git branch --show-current)" 2>/dev/null \
     || die "push $(git branch --show-current) to $remote first"
-  ! git rev-parse -q --verify "refs/tags/v$version" >/dev/null || die "v$version exists"
+  ! git rev-parse -q --verify "refs/tags/v$version" >/dev/null || die "v$version exists here"
+  [[ -z $(git ls-remote --tags "$remote" "refs/tags/v$version") ]] || die "v$version exists on $remote"
 fi
 
 env -u HERDR_APP_RELEASE HERDR_FORK_FEED="$feed" HERDR_FORK_VERSION="$version" cargo build --release --locked
@@ -86,7 +87,9 @@ git tag -s "v$version" -m "Herdr $version (fork)" "$commit"
 git push "$remote" "refs/tags/v$version"
 token=${GH_TOKEN:-$(gh auth token --user kfiducia)}
 notes=$(git log --format='- %s' "$(git merge-base "$commit" origin/master 2>/dev/null || echo "$commit~1")..$commit")
-GH_TOKEN=$token gh release create "v$version" --repo "$repo" --verify-tag --latest \
+# A draft until both files are up: installed builds only ever see a whole release.
+GH_TOKEN=$token gh release create "v$version" --repo "$repo" --verify-tag --draft \
   --title "Herdr $version" --notes "Fork build of Herdr: what it adds over upstream.
 $notes" "dist/$name" dist/latest.json
+GH_TOKEN=$token gh release edit "v$version" --repo "$repo" --draft=false --latest
 echo "fork-release: published v$version; installed fork builds offer it within the hour (or Check for updates)"

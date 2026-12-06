@@ -30,14 +30,27 @@ static WAITING: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 pub fn init(cx: &mut App) {
     cx.on_system_notification_response(|response, cx| {
-        let action = POSTED.with(|p| p.borrow_mut().remove(response.tag.as_ref()));
+        let tag = response.tag.to_string();
+        // One posted before Herdr last started (it restarted, or updated) is no
+        // longer remembered: its tag still names the terminal it's about.
+        let action = POSTED.with(|p| p.borrow_mut().remove(&tag)).or_else(|| remembered(&tag));
         cx.activate(true);
         if let Some(action) = action {
             run(&action);
         }
     });
+}
+
+/// Runs the links that opened the app, once it takes commands (`mods::install_policy`).
+pub fn replay_waiting() {
     let waiting = std::mem::take(&mut *WAITING.lock().unwrap_or_else(|e| e.into_inner()));
     waiting.iter().for_each(run);
+}
+
+/// The action a tag Herdr gives (`agent:<address>`, Fleet's `ask:<address>`) stands for.
+fn remembered(tag: &str) -> Option<Value> {
+    let terminal = tag.strip_prefix("agent:").or_else(|| tag.strip_prefix("ask:")).filter(|t| !t.is_empty())?;
+    Some(json!({ "name": "agent.focus", "args": { "terminal": terminal } }))
 }
 
 /// Posts `note` (a toast's notification) to the system when it asks for that,
@@ -175,6 +188,14 @@ mod tests {
         assert_eq!(link_action("herdr://terminal/%zz"), None);
         assert_eq!(link_action("herdr://terminal/a%0Ab"), None);
         assert_eq!(link_action("https://terminal/t2g"), None);
+    }
+
+    #[test]
+    fn a_notification_from_before_a_restart_still_goes_to_its_terminal() {
+        assert_eq!(remembered("agent:m2air/t2g"), Some(json!({ "name": "agent.focus", "args": { "terminal": "m2air/t2g" } })));
+        assert_eq!(remembered("ask:t2g"), Some(json!({ "name": "agent.focus", "args": { "terminal": "t2g" } })));
+        assert_eq!(remembered("o17"), None);
+        assert_eq!(remembered("agent:"), None);
     }
 
     #[test]

@@ -2415,6 +2415,10 @@ impl AppWindow {
             self.save();
             self.publish(cx);
         }
+        // Finished: a "needs you" still in Notification Center is over.
+        if alert == model::Alert::Done {
+            crate::system_notify::seen_terminal(addr, cx);
+        }
         if looking {
             return;
         }

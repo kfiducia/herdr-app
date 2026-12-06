@@ -228,6 +228,8 @@ fn main() {
             if let Some(tx) = mods::request_sender() {
                 control::listen(tx);
             }
+            // A link that opened the app: now it can take commands.
+            system_notify::replay_waiting();
             match core {
                 Ok(core) => open_main(core, requests, cx),
                 Err(need) => setup::open(need, requests, cx),
