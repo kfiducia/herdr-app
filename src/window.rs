@@ -2415,6 +2415,10 @@ impl AppWindow {
             self.save();
             self.publish(cx);
         }
+        // Finished: a "needs you" still in Notification Center is over.
+        if alert == model::Alert::Done {
+            crate::system_notify::seen_terminal(addr, cx);
+        }
         if looking {
             return;
         }
@@ -2434,8 +2438,10 @@ impl AppWindow {
             model::Alert::Blocked => (format!("{name} needs you"), "error"),
             model::Alert::Done => (format!("{name} finished"), "info"),
         };
+        // Needing the person also reaches them when Herdr is behind other apps; finishing doesn't.
         let notification = json!({
             "title": title, "body": place, "level": level,
+            "system": alert == model::Alert::Blocked, "tag": format!("agent:{addr}"),
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
         });
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
@@ -3585,6 +3591,7 @@ impl AppWindow {
                     return self.fail(format!("no running terminal {t:?}"));
                 }
                 self.focus_agent(&t);
+                crate::system_notify::seen_terminal(&t, cx);
             }
             "agent.next" | "agent.prev" => {
                 let order = self.agent_order();
@@ -4056,6 +4063,9 @@ impl AppWindow {
             props = json!({});
         }
         props["overlay"] = json!(id);
+        if kind == OverlayKind::Toast {
+            crate::system_notify::post(&props, &id, window.is_window_active(), cx);
+        }
         let num = |k: &str, d: f32| spec.get(k).and_then(Value::as_f64).map_or(d, |v| v as f32);
         let bundled_toast = kind == OverlayKind::Toast && name == "toast";
         let fit_toast = bundled_toast && spec.get("height").and_then(Value::as_f64).is_none();
@@ -5209,7 +5219,7 @@ impl AppWindow {
         let app_version = crate::update::ready();
         let app_ready = app_version.is_some();
         let success = self.update_ready.is_none() && self.update_success;
-        let label = self.update_ready.clone().or_else(|| success.then(|| format!("Updated to {}", env!("CARGO_PKG_VERSION"))))?;
+        let label = self.update_ready.clone().or_else(|| success.then(|| format!("Updated to {}", crate::update::version())))?;
         let dismissal = app_version.map(|v| format!("app:{v}")).unwrap_or_else(|| label.clone());
         if self.update_dismissed.as_ref() == Some(&dismissal) { return None; }
         let pill = div()
