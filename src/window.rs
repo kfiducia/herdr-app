@@ -2434,8 +2434,10 @@ impl AppWindow {
             model::Alert::Blocked => (format!("{name} needs you"), "error"),
             model::Alert::Done => (format!("{name} finished"), "info"),
         };
+        // Needing the person also reaches them when Herdr is behind other apps; finishing doesn't.
         let notification = json!({
             "title": title, "body": place, "level": level,
+            "system": alert == model::Alert::Blocked, "tag": format!("agent:{addr}"),
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
         });
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
@@ -3585,6 +3587,7 @@ impl AppWindow {
                     return self.fail(format!("no running terminal {t:?}"));
                 }
                 self.focus_agent(&t);
+                crate::system_notify::seen_terminal(&t, cx);
             }
             "agent.next" | "agent.prev" => {
                 let order = self.agent_order();
@@ -4056,6 +4059,9 @@ impl AppWindow {
             props = json!({});
         }
         props["overlay"] = json!(id);
+        if kind == OverlayKind::Toast {
+            crate::system_notify::post(&props, &id, window.is_window_active(), cx);
+        }
         let num = |k: &str, d: f32| spec.get(k).and_then(Value::as_f64).map_or(d, |v| v as f32);
         let bundled_toast = kind == OverlayKind::Toast && name == "toast";
         let fit_toast = bundled_toast && spec.get("height").and_then(Value::as_f64).is_none();

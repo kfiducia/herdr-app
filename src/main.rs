@@ -32,6 +32,7 @@ mod setup;
 mod sound;
 mod spawn;
 mod sprites;
+mod system_notify;
 mod telemetry;
 mod feedback;
 mod terminal;
@@ -181,10 +182,12 @@ fn main() {
         eprintln!("herdr-app: cannot write {}: {e}", mods::app_dir().display());
     }
 
-    gpui_platform::application()
+    let app = gpui_platform::application()
         // Mods run programs already; the user's own links (dotfiles, Nix) may point out.
-        .with_assets(gpui_shell::AppAssets::new(mods::app_dir()).following_links())
-        .run(move |cx| {
+        .with_assets(gpui_shell::AppAssets::new(mods::app_dir()).following_links());
+    // `herdr://terminal/<address>` and `herdr://space/<id>`: notifications and other apps link here.
+    app.on_open_urls(system_notify::open_urls);
+    app.run(move |cx| {
             let fonts = settings::BUNDLED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
             if let Err(e) = cx.text_system().add_fonts(fonts) {
                 tracing::warn!("bundled fonts not loaded: {e:#}");
@@ -213,6 +216,7 @@ fn main() {
             .detach();
             #[cfg(target_os = "macos")]
             macos::init(cx);
+            system_notify::init(cx);
             if fresh {
                 let width = cx.primary_display().map(|d| f32::from(d.bounds().size.width));
                 let zoom = settings::first_zoom(width);
