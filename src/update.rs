@@ -73,6 +73,16 @@ fn releases() -> String {
     std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| "https://releases.herdr.dev".into())
 }
 
+/// A build of our own fork (`scripts/fork-release`) names the manifest it
+/// updates from (a GitHub release's `latest.json`) and its own version. It
+/// updates only the app: herdr-core is left as it is.
+const FORK_FEED: Option<&str> = option_env!("HERDR_FORK_FEED");
+
+/// This app's version: the fork's own when it is one.
+pub fn version() -> &'static str {
+    option_env!("HERDR_FORK_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 /// The version downloaded and waiting for a restart.
 static READY: Mutex<Option<String>> = Mutex::new(None);
 
@@ -120,7 +130,7 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
 }
 
 fn checks_app() -> Option<PathBuf> {
-    root().filter(|_| option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
+    root().filter(|_| option_env!("HERDR_APP_RELEASE").is_some() || FORK_FEED.is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
 }
 
 /// A release build checks the core; a source build only when pointed at a test release server.
@@ -131,7 +141,7 @@ fn checks_core() -> bool {
 /// For the settings screen: both programs, what's waiting, when we last looked.
 pub fn status() -> serde_json::Value {
     serde_json::json!({
-        "app": { "version": env!("CARGO_PKG_VERSION"), "ready": ready(), "updates": checks_app().is_some() },
+        "app": { "version": version(), "ready": ready(), "updates": checks_app().is_some() },
         "notes": crate::update_notes::notes(ready().as_deref()),
         "core": core(),
         "checked": *CHECKED.lock().unwrap(),
@@ -263,19 +273,27 @@ pub fn update_core() {
 
 /// Downloads the latest release if it's newer. Ok(Some): a version is ready.
 fn check(root: &Path) -> Result<Option<String>, String> {
-    check_from(root, &releases())
+    match FORK_FEED {
+        Some(feed) => check_manifest(root, feed, None),
+        None => check_from(root, &releases()),
+    }
 }
 
 fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
-    let path = "app/latest.json";
-    let text = curl_text(&format!("{releases}/{path}"))?;
+    check_manifest(root, &format!("{releases}/app/latest.json"), Some(releases))
+}
+
+/// `releases`: where the release notes are; a fork's manifest has none.
+fn check_manifest(root: &Path, path: &str, releases: Option<&str>) -> Result<Option<String>, String> {
+    let text = curl_text(path)?;
     let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
     let version = manifest["version"].as_str().ok_or(format!("{path}: no version"))?;
-    if !newer(version, env!("CARGO_PKG_VERSION")) {
+    if !newer(version, self::version()) {
         return Ok(None);
     }
     // Notes are optional: a missing feed must never hold up the update.
-    if !crate::update_notes::has(version)
+    if let Some(releases) = releases
+        && !crate::update_notes::has(version)
         && let Ok(text) = curl_text(&format!("{releases}/app/{version}/changelog.md"))
     {
         crate::update_notes::cache(&text);
@@ -405,11 +423,32 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
         let (core, pre) = v.trim_start_matches('v').split_once('-').map_or((v.trim_start_matches('v'), None), |(c, p)| (c, Some(p)));
         (core.split('.').map(|n| n.parse().unwrap_or(0)).collect(), pre)
     }
+    // Semver: numeric identifiers compare as numbers (`reuse.10` after `reuse.9`).
+    fn pre_newer(x: &str, y: &str) -> bool {
+        let (mut xs, mut ys) = (x.split('.'), y.split('.'));
+        loop {
+            match (xs.next(), ys.next()) {
+                (Some(a), Some(b)) => {
+                    let order = match (a.parse::<u64>(), b.parse::<u64>()) {
+                        (Ok(a), Ok(b)) => a.cmp(&b),
+                        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                        (Err(_), Err(_)) => a.cmp(b),
+                    };
+                    if order != std::cmp::Ordering::Equal {
+                        return order == std::cmp::Ordering::Greater;
+                    }
+                }
+                (Some(_), None) => return true,
+                _ => return false,
+            }
+        }
+    }
     let ((ca, pa), (cb, pb)) = (parts(a), parts(b));
     match ca.cmp(&cb) {
         std::cmp::Ordering::Equal => match (pa, pb) {
             (None, Some(_)) => true,
-            (Some(x), Some(y)) => x > y,
+            (Some(x), Some(y)) => pre_newer(x, y),
             _ => false,
         },
         o => o == std::cmp::Ordering::Greater,
@@ -464,14 +503,14 @@ pub fn apply_on_startup() -> bool {
         // SAFETY: startup runs before any app threads. Do not leak the guard
         // into the core's environment and every terminal it later starts.
         unsafe { std::env::remove_var("HERDR_APP_UPDATE_EXPECTED") };
-        if expected != env!("CARGO_PKG_VERSION") {
-            tracing::warn!("update: relaunched as {}, expected {expected}; not retrying", env!("CARGO_PKG_VERSION"));
+        if expected != version() {
+            tracing::warn!("update: relaunched as {}, expected {expected}; not retrying", version());
         }
         return false;
     }
     let Some(root) = checks_app() else { return false };
     let staged = staged_version(&root);
-    let Some(version) = startup_target(env!("CARGO_PKG_VERSION"), staged.as_deref(), expected.as_deref()) else { return false };
+    let Some(version) = startup_target(self::version(), staged.as_deref(), expected.as_deref()) else { return false };
     if swap(&root).is_err() {
         return false;
     }
@@ -485,7 +524,7 @@ pub fn apply_on_startup() -> bool {
 pub fn apply() -> std::io::Result<bool> {
     let Some(root) = root() else { return Ok(false) };
     let staged = staged_version(&root);
-    if ready().as_deref() != staged.as_deref() || !staged.as_deref().is_some_and(|version| newer(version, env!("CARGO_PKG_VERSION"))) {
+    if ready().as_deref() != staged.as_deref() || !staged.as_deref().is_some_and(|v| newer(v, version())) {
         return Ok(false);
     }
     swap(&root).map(|()| true)
@@ -590,6 +629,11 @@ fn marker() -> PathBuf {
 /// path. A core a package manager owns is left alone.
 pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
     if std::fs::remove_file(marker()).is_err() {
+        return;
+    }
+    // A fork's feed has no core: the core stays as it is, and the previous app
+    // stays beside this one (`.old`) until the next update.
+    if FORK_FEED.is_some() {
         return;
     }
     std::thread::spawn(move || {
@@ -877,6 +921,11 @@ mod tests {
         assert!(!newer("1.0.0-rc.1", "1.0.0"));
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.0.9", "0.1.0"));
+        assert!(newer("0.1.18-reuse.10", "0.1.18-reuse.9"), "numeric identifiers compare as numbers");
+        assert!(newer("0.1.18-reuse.4", "0.1.18-reuse.3"));
+        assert!(!newer("0.1.18-reuse.3", "0.1.18-reuse.3"));
+        assert!(newer("1.0.0-rc.1.1", "1.0.0-rc.1"));
+        assert!(newer("1.0.0-rc.a", "1.0.0-rc.9"));
     }
 
     #[test]

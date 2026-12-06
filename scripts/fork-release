@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# A release of our fork (kfiducia/herdr-app): builds Herdr for this Mac with the
+# fork's update feed and version compiled in, packs Herdr.app, tags the commit
+# (signed) and publishes a GitHub release with the archive and `latest.json`.
+# Every installed fork build checks that manifest hourly, downloads a newer
+# version and offers "Restart" (the frame's update pill, Fleet's footer).
+#
+#   scripts/fork-release 0.1.18-reuse.4            build, tag, publish
+#   scripts/fork-release 0.1.18-reuse.4 --dry-run  build and pack only (dist/)
+#
+# Needs: a clean tree whose HEAD is pushed to the fork, zig on PATH (e.g.
+# `RUSTUP_TOOLCHAIN=1.95.0 nix shell nixpkgs#zig_0_16 --command scripts/fork-release …`),
+# and gh with access to the fork (GH_TOKEN, else `gh auth token --user kfiducia`).
+# Never set HERDR_APP_RELEASE here: that build would follow the official feed.
+set -euo pipefail
+
+repo=kfiducia/herdr-app
+remote=fork
+feed="https://github.com/$repo/releases/latest/download/latest.json"
+version=${1:-}
+dry=${2:-}
+die() { echo "fork-release: $*" >&2; exit 1; }
+
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*$ ]] || die "give a version like 0.1.18-reuse.4"
+[[ -z $dry || $dry == --dry-run ]] || die "unknown option $dry"
+[[ $(uname -s) == Darwin ]] || die "macOS only"
+cd "$(git rev-parse --show-toplevel)"
+git diff --quiet HEAD -- || die "uncommitted changes: a release is a commit"
+commit=$(git rev-parse HEAD)
+arch=$(uname -m); [[ $arch == arm64 ]] && arch=aarch64
+name="herdr-app-macos-$arch.tar.gz"
+
+if [[ -z $dry ]]; then
+  git fetch -q "$remote"
+  git merge-base --is-ancestor "$commit" "$remote/$(git branch --show-current)" 2>/dev/null \
+    || die "push $(git branch --show-current) to $remote first"
+  ! git rev-parse -q --verify "refs/tags/v$version" >/dev/null || die "v$version exists"
+fi
+
+env -u HERDR_APP_RELEASE HERDR_FORK_FEED="$feed" HERDR_FORK_VERSION="$version" cargo build --release --locked
+bin="${CARGO_TARGET_DIR:-target}/release/herdr-app"
+[[ $("$bin" --version) == "herdr-app $version" ]] || die "the build doesn't say it is $version"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+app="$work/Herdr.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+cp "$bin" "$app/Contents/MacOS/Herdr"
+cp assets/icons/Herdr.icns "$app/Contents/Resources/Herdr.icns"
+cp LICENSE THIRD-PARTY-NOTICES "$app/Contents/Resources/"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleExecutable</key><string>Herdr</string>
+    <key>CFBundleIdentifier</key><string>dev.herdr.app</string>
+    <key>CFBundleName</key><string>Herdr</string>
+    <key>CFBundleDisplayName</key><string>Herdr</string>
+    <key>CFBundleIconFile</key><string>Herdr</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$version</string>
+    <key>NSMicrophoneUsageDescription</key><string>Terminal programs running in Herdr can use the microphone, for example for voice input.</string>
+    <key>NSCameraUsageDescription</key><string>Terminal programs running in Herdr can use the camera.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in Herdr can use AppleScript to control other apps.</string>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>CFBundleURLTypes</key><array><dict>
+        <key>CFBundleURLName</key><string>dev.herdr.app.link</string>
+        <key>CFBundleURLSchemes</key><array><string>herdr</string></array>
+    </dict></array>
+    <key>LSEnvironment</key><dict/></dict></plist>
+PLIST
+# Ad hoc: the updater accepts it, and re-signs after adding PATH to the copy it installs.
+codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
+tar -czf "dist/$name" -C "$work" Herdr.app
+sha=$(shasum -a 256 "dist/$name" | cut -d' ' -f1)
+url="https://github.com/$repo/releases/download/v$version/$name"
+printf '{"version":"%s","targets":{"macos-%s":{"url":"%s","sha256":"%s"}}}\n' "$version" "$arch" "$url" "$sha" > dist/latest.json
+echo "fork-release: dist/$name ($sha)"
+cat dist/latest.json
+[[ -n $dry ]] && exit 0
+
+git tag -s "v$version" -m "Herdr $version (fork)" "$commit"
+git push "$remote" "refs/tags/v$version"
+token=${GH_TOKEN:-$(gh auth token --user kfiducia)}
+notes=$(git log --format='- %s' "$(git merge-base "$commit" origin/master 2>/dev/null || echo "$commit~1")..$commit")
+GH_TOKEN=$token gh release create "v$version" --repo "$repo" --verify-tag --latest \
+  --title "Herdr $version" --notes "Fork build of Herdr: what it adds over upstream.
+$notes" "dist/$name" dist/latest.json
+echo "fork-release: published v$version; installed fork builds offer it within the hour (or Check for updates)"
