@@ -153,6 +153,25 @@ impl Tab {
 }
 
 impl Space {
+    /// Drops terminal panes whose terminal fails `keep`, and tabs left with no
+    /// pane (an old copy of the space, before `Model::restore`).
+    pub fn keep_terminals(&mut self, keep: impl Fn(&str) -> bool) {
+        for c in &mut self.tabs {
+            let gone: Vec<String> = c.root.terminals().into_iter().filter(|n| n.terminal().is_some_and(|a| !keep(a))).map(|n| n.id.clone()).collect();
+            for id in &gone {
+                c.root.remove(id);
+            }
+            c.before.retain(|p| !gone.contains(p));
+            if c.zoomed.as_ref().is_some_and(|z| gone.contains(z)) || c.root.panes().len() < 2 {
+                c.zoomed = None;
+            }
+        }
+        self.tabs.retain(|c| !c.root.panes().is_empty());
+        if self.active.as_ref().is_some_and(|a| self.tab(a).is_none()) {
+            self.active = self.tabs.first().map(|c| c.id.clone());
+        }
+    }
+
     pub fn tab(&self, id: &str) -> Option<&Tab> {
         self.tabs.iter().find(|c| c.id == id)
     }
@@ -466,6 +485,9 @@ impl Model {
     /// pane goes back into its tab. If that tab changed since, it goes beside
     /// the focused pane instead. Shows what came back. False: nothing was missing.
     pub fn restore(&mut self, index: usize, was: Space, panes: &[String]) -> bool {
+        if was.tabs.is_empty() {
+            return false;
+        }
         let Some(pi) = self.spaces.iter().position(|p| p.id == was.id) else {
             self.recent.retain(|r| *r != Recent { name: was.name.clone(), folder: was.folder.clone() });
             self.active = Some(was.id.clone());
