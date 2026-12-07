@@ -487,16 +487,35 @@ impl TerminalView {
     /// Drawn while marked off screen (the window missed telling it): counts as shown and
     /// lets held-back output through. Only the flag and credit, never an attach, so this
     /// can't loop with the window's own updates or skip the reattach backoff.
-    fn mark_drawn(&mut self) {
+    fn mark_drawn(&mut self, cx: &mut Context<Self>) {
         let mut g = self.grid.borrow_mut();
         if !g.remote || g.shown {
             return;
         }
         g.shown = true;
+        // Waiting its turn: nothing attached yet, so attaching now can't loop.
+        if g.queued {
+            drop(g);
+            self.attach_now(cx);
+            return;
+        }
         let owed = std::mem::take(&mut g.owed);
         if owed > 0 && let Some(ch) = g.channel {
             g.core.credit(ch, owed);
         }
+    }
+
+    /// A queued attach starts again outside the queue (the pane is on screen). A live
+    /// channel here would be a stale flag: it's closed first, never left on the core.
+    fn attach_now(&mut self, cx: &mut Context<Self>) {
+        let mut g = self.grid.borrow_mut();
+        g.queued = false;
+        if let Some(ch) = g.channel.take() {
+            g.core.detach(ch);
+        }
+        let core = g.core.clone();
+        drop(g);
+        self.connect(core, cx);
     }
 
     /// The window says whether this pane is on screen. Another machine's terminal off
@@ -519,10 +538,8 @@ impl TerminalView {
         }
         // Shown while waiting its turn to attach: attach now, outside the queue.
         if g.queued {
-            g.queued = false;
-            let core = g.core.clone();
             drop(g);
-            self.connect(core, cx);
+            self.attach_now(cx);
             return;
         }
         // Just shown: a lost pane tries again now, not when its backoff ends.
@@ -567,6 +584,7 @@ impl TerminalView {
             g.core = core.clone();
             g.channel = None;
             g.owed = 0;
+            g.queued = false;
             if g.attach_ready {
                 None
             } else {
@@ -2652,7 +2670,7 @@ impl Render for TerminalView {
         // Drawn means on screen: a remote pane the window forgot to mark shown would
         // otherwise sit with its output held back.
         if self.grid.borrow().remote && !self.grid.borrow().shown {
-            cx.defer_in(window, |this, _, _| this.mark_drawn());
+            cx.defer_in(window, |this, _, cx| this.mark_drawn(cx));
         }
         self.publish_scroll_if_changed(cx);
         crate::bench::count(&crate::bench::TERMINAL);
