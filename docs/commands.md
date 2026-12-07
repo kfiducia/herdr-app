@@ -121,6 +121,14 @@ Close a pane and end its terminal.
 |---|---|
 | `pane` | no |
 
+## `close.undo`
+
+Take back a person's close of a pane, tab or space in the last 10 seconds (id: the one its toast names; default the latest): it comes back where it was, its terminals still running. Closes by scripts end their terminals at once.
+
+| Argument | Required |
+|---|---|
+| `id` | no |
+
 ## `terminal.open`
 
 Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the focused pane.
