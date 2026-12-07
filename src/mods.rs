@@ -1257,7 +1257,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(to_host(&Value::Array(list)))
         })
         .function("playSound", |a| {
-            crate::sound::play(a.string(0)?);
+            // `{ always: true }`: a sound the person asked to hear (Settings' Play), also in quiet hours.
+            let always = a.get(1).map(from_host).and_then(|o| o.get("always").and_then(Value::as_bool)).unwrap_or(false);
+            if always { crate::sound::play_always(a.string(0)?) } else { crate::sound::play(a.string(0)?) }
             Ok(HostValue::Null)
         })
         .function("run", |a| {

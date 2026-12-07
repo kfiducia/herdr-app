@@ -762,6 +762,11 @@ What's about the user, never a look:
   goes there when clicked. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
   including the Play buttons in Settings > Alerts.
+  `quiet`: `{ "enabled": true, "from": "22:00", "to": "09:00" }` (local
+  time, wrapping past midnight; off by default) silences every sound in that
+  window, Herdr's and mods' `playSound`, while toasts still show. Settings >
+  Alerts has the switch. `playSound(sound, { always: true })` plays anyway
+  (a sound the person asked to hear). macOS and Linux; not yet on Windows.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
