@@ -91,7 +91,7 @@ pub fn seen_terminal(terminal: &str, cx: &App) {
         tags
     });
     for tag in tags {
-        cx.dismiss_system_notification(&tag);
+        cx.dismiss_system_notification(&tag).detach();
     }
 }
 
