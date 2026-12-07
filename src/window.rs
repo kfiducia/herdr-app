@@ -296,6 +296,19 @@ struct PendingTerminalChange {
     reply: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+/// How long a person can take back closing a pane, tab or space (`close.undo`).
+const UNDO_CLOSE: Duration = Duration::from_secs(10);
+
+/// A close a person can still take back: the space as it was, and the
+/// terminals that end when the time is up.
+struct HeldClose {
+    id: u64,
+    index: usize,
+    space: model::Space,
+    panes: Vec<String>,
+    terminals: Vec<String>,
+}
+
 /// The slot of a terminal shown in a pane in place of its own (`<pane>#swap`).
 const SWAP: &str = "#swap";
 
@@ -465,6 +478,9 @@ pub struct AppWindow {
     changing_terminals: HashSet<String>,
     /// Closed terminals stay excluded until kill completes and a listing drops them.
     closing_terminals: HashMap<String, bool>,
+    /// What a person closed in the last `UNDO_CLOSE`: its terminals run on, hidden, until then.
+    held_closes: Vec<HeldClose>,
+    held_seq: u64,
     pending_terminals: std::collections::BTreeMap<String, PendingTerminalChange>,
     /// Each machine owns a document; the empty key is this core.
     documents: std::collections::BTreeMap<String, crate::mirror_sync::Slot>,
@@ -582,6 +598,8 @@ impl AppWindow {
             draining: false,
             changing_terminals: HashSet::new(),
             closing_terminals: HashMap::new(),
+            held_closes: Vec::new(),
+            held_seq: 0,
             pending_terminals: Default::default(),
             documents: {
                 let mut local = crate::mirror_sync::Slot::default();
@@ -2132,6 +2150,7 @@ impl AppWindow {
     /// Finish the accepted edit and any newer projection before the window goes.
     pub fn drain_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.draining { return; }
+        self.end_all_held();
         self.save();
         self.draining = true;
         QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2370,7 +2389,8 @@ impl AppWindow {
             let looking = visible.contains(addr) && self.window_active;
             let prev = self.model.agents.get(addr).and_then(|a| a.word.clone());
             let child = rec.get("parent").and_then(Value::as_str).is_some_and(|p| !p.is_empty());
-            if let Some(alert) = self.model.alert_for(addr, child, prev.as_deref(), word.as_deref(), looking) {
+            // A terminal closed a moment ago (held for undo, or ending) is no news.
+            if let Some(alert) = self.model.alert_for(addr, child, prev.as_deref(), word.as_deref(), looking).filter(|_| !self.closing_terminals.contains_key(addr)) {
                 alerts.push((addr.clone(), alert, looking));
             }
             changed |= self.model.set_word(addr, word, app, looking);
@@ -3028,6 +3048,67 @@ impl AppWindow {
         self.kill(doomed, cx);
     }
 
+    /// A person's close: the terminals run on, hidden, for `UNDO_CLOSE`, and a
+    /// toast offers to take it back (`close.undo`). Then they end as usual.
+    /// `was`: the space before the close (`Model::space_copy`); `panes`: the closed panes.
+    fn close_held(&mut self, addresses: Vec<String>, was: (usize, model::Space), panes: Vec<String>, what: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let legacy = |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
+        let terminals = kill_targets(addresses, &self.model, &self.live, legacy);
+        // Kept out of the layout meanwhile: their labels would bring them back.
+        self.closing_terminals.extend(terminals.iter().cloned().map(|a| (a, false)));
+        self.held_seq += 1;
+        let id = self.held_seq;
+        let name = self.model.space_name(&was.1, &home());
+        self.held_closes.push(HeldClose { id, index: was.0, space: was.1, panes, terminals });
+        let notification = json!({
+            "title": format!("Closed {what}"), "body": format!("{name} \u{b7} click to undo"), "level": "info",
+            "timeout": UNDO_CLOSE.as_millis() as u64,
+            "action": { "name": "close.undo", "args": { "id": id.to_string() } },
+        });
+        self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_CLOSE).await;
+            let _ = this.update(cx, |this, cx| this.end_held(id, cx));
+        }).detach();
+    }
+
+    /// Time's up for a held close (no-op once it was taken back).
+    fn end_held(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(i) = self.held_closes.iter().position(|h| h.id == id) else { return };
+        let held = self.held_closes.remove(i);
+        self.kill(held.terminals, cx);
+    }
+
+    /// `close.undo`: puts back a held close (`id`, else the latest) with its terminals still running.
+    fn undo_close(&mut self, id: Option<&str>) -> Result<(), String> {
+        let i = match id {
+            Some(id) => self.held_closes.iter().position(|h| h.id.to_string() == id).ok_or("too late to undo that close")?,
+            None => self.held_closes.len().checked_sub(1).ok_or("nothing closed to undo")?,
+        };
+        let held = self.held_closes.remove(i);
+        for t in &held.terminals {
+            self.closing_terminals.remove(t);
+        }
+        self.model.restore(held.index, held.space, &held.panes);
+        Ok(())
+    }
+
+    /// Quitting: held closes end now, or their labels bring them back on the next start.
+    /// Bounded, like the rest of quitting: a slow machine keeps its terminals.
+    fn end_all_held(&mut self) {
+        let terminals: Vec<String> = self.held_closes.drain(..).flat_map(|h| h.terminals).collect();
+        if terminals.is_empty() { return; }
+        let core = self.core.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for t in terminals {
+                let _ = core.call("terminal.kill", json!({ "terminal": t }));
+            }
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    }
+
     fn kill(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
         self.closing_terminals.extend(addresses.iter().cloned().map(|a| (a, false)));
         // Off the UI thread: a kill waits for the program to go, and for slow machines.
@@ -3256,8 +3337,12 @@ impl AppWindow {
                     self.confirm("Close space?", &detail, "space.close", json!({ "id": id, "confirmed": true }), window, cx);
                     return;
                 }
+                let was = self.model.space_copy(&id).filter(|_| person);
                 let addrs = self.model.remove_space(&id);
-                self.close_terminals(addrs, cx);
+                match was {
+                    Some(was) => self.close_held(addrs, was, vec![], "space", window, cx),
+                    None => self.close_terminals(addrs, cx),
+                }
             }
             "space.rename" => {
                 let Some(id) = Self::owned(a, "id").or_else(|| self.model.active.clone()) else { return self.fail("no space to rename") };
@@ -3309,8 +3394,12 @@ impl AppWindow {
                     args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
                     return self.dispatch("space.close", &args, person, window, cx);
                 }
+                let was = self.model.space_copy(&id).filter(|_| person);
                 let (addrs, _) = self.model.remove_tab(&id);
-                self.close_terminals(addrs, cx);
+                match was {
+                    Some(was) => self.close_held(addrs, was, vec![], "tab", window, cx),
+                    None => self.close_terminals(addrs, cx),
+                }
             }
             "tab.rename" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to rename") };
@@ -3389,8 +3478,17 @@ impl AppWindow {
                     return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
                 }
                 let addr = self.model.address_of(&pane);
+                let was = self.model.space_copy(&pane).filter(|_| person);
                 self.model.remove_pane(&pane);
-                self.close_terminals(addr.into_iter().collect(), cx);
+                match was {
+                    Some(was) => self.close_held(addr.into_iter().collect(), was, vec![pane], "pane", window, cx),
+                    None => self.close_terminals(addr.into_iter().collect(), cx),
+                }
+            }
+            "close.undo" => {
+                if let Err(e) = self.undo_close(Self::arg(a, "id")) {
+                    return self.fail(e);
+                }
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
@@ -7042,6 +7140,49 @@ mod tests {
                     }
                 }
             }
+        }));
+    }
+
+    #[test]
+    fn a_persons_close_can_be_undone() {
+        in_own_process("closes_are_held_for_undo");
+    }
+
+    #[gpui::test]
+    fn closes_are_held_for_undo(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("closes_are_held_for_undo") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.model.split("p1", crate::window::Axis::Row, "p2", "t2");
+            this.sync(window, cx);
+
+            this.dispatch("pane.close", &json!({ "pane": "p2" }), true, window, cx);
+            assert!(this.model.tab_of("p2").is_none(), "gone from the screen at once");
+            assert_eq!(this.held_closes.len(), 1, "its terminal is held, not ended");
+            assert!(this.closing_terminals.contains_key("t2"), "and kept out of the layout meanwhile");
+            assert!(this.overlays.iter().any(|o| o.kind == crate::window::OverlayKind::Toast), "a toast offers the undo");
+
+            this.dispatch("close.undo", &json!({}), true, window, cx);
+            assert_eq!(this.model.address_of("p2").as_deref(), Some("t2"), "back with the same terminal");
+            assert!(this.held_closes.is_empty());
+            assert!(!this.closing_terminals.contains_key("t2"));
+            assert!(this.undo_close(None).is_err(), "nothing left to undo");
+
+            this.dispatch("pane.close", &json!({ "pane": "p2" }), false, window, cx);
+            assert!(this.model.tab_of("p2").is_none());
+            assert!(this.held_closes.is_empty(), "a script's close ends its terminal at once");
+
+            this.dispatch("tab.close", &json!({ "id": "tb1", "confirmed": true }), true, window, cx);
+            assert!(this.model.space("sp1").is_none());
+            this.end_held(this.held_closes[0].id, cx);
+            assert!(this.held_closes.is_empty(), "time's up: ended");
+            assert!(this.undo_close(Some("2")).is_err(), "too late");
         }));
     }
 
