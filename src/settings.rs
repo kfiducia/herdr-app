@@ -583,11 +583,11 @@ impl QuietHours {
     }
 }
 
-/// "22:00" → 1320. Hours 0–23, minutes 0–59.
+/// "22:00" → 1320. Hours 0–23, minutes 0–59, and "24:00" for midnight at a window's end.
 fn hhmm(s: &str) -> Option<u32> {
     let (h, m) = s.trim().split_once(':')?;
     let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
-    (h < 24 && m < 60).then_some(h * 60 + m)
+    (h < 24 && m < 60 || h == 24 && m == 0).then_some(h * 60 + m)
 }
 
 impl Default for Settings {
@@ -976,6 +976,8 @@ mod tests {
         assert!(night.covers(at(22, 0)) && night.covers(at(23, 59)) && night.covers(at(0, 0)) && night.covers(at(8, 59)));
         assert!(!night.covers(at(9, 0)) && !night.covers(at(12, 0)) && !night.covers(at(21, 59)));
         assert!(!QuietHours::default().covers(at(23, 0)), "off by default");
+        let evening = QuietHours { enabled: true, from: "21:00".into(), to: "24:00".into() };
+        assert!(evening.covers(at(23, 59)) && evening.covers(at(21, 0)) && !evening.covers(at(0, 0)), "24:00 ends at midnight");
         let lunch = QuietHours { enabled: true, from: "12:00".into(), to: "13:30".into() };
         assert!(lunch.covers(at(12, 45)) && !lunch.covers(at(13, 30)) && !lunch.covers(at(11, 59)));
         for (from, to) in [("10:00", "10:00"), ("25:00", "09:00"), ("22:00", "nine")] {
