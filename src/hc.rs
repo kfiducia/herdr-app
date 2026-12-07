@@ -201,6 +201,37 @@ struct Routes {
     streams: HashMap<u32, async_channel::Sender<Stream>>,
     /// Frames for a channel whose attach reply hasn't been handled yet.
     early: HashMap<u32, Vec<Stream>>,
+    /// Calls given up on (timed out): a late reply's viewer is closed, not left to fill `early`.
+    abandoned: HashSet<u64>,
+}
+
+impl Routes {
+    /// A reply to a call given up on: when it opened a viewer (an attach that answered
+    /// after its timeout), drops what that viewer already sent and returns its channel to close.
+    fn abandon_late(&mut self, id: u64, msg: &Value) -> Option<u32> {
+        if !self.abandoned.remove(&id) { return None; }
+        let ch = late_channel(msg)?;
+        self.early.remove(&ch);
+        Some(ch)
+    }
+}
+
+/// A terminal on another machine (`machine/tN`); this computer's are bare `tN`.
+pub fn is_remote(address: &str) -> bool {
+    address.contains('/')
+}
+
+/// History lines replayed on attach. Another machine's arrive over its link (often slow,
+/// cellular, a plane): a shorter replay keeps opening a pane and reconnecting cheap.
+pub fn attach_history(address: &str) -> u32 {
+    if is_remote(address) { REMOTE_HISTORY } else { 2000 }
+}
+pub const REMOTE_HISTORY: u32 = 250;
+
+/// How long an attach may take: another machine's at least as long as the core waits for it
+/// (`machine_timeout`, 30 s by default), so a slow link isn't read as a lost one.
+pub fn attach_timeout(address: &str) -> Duration {
+    if is_remote(address) { Duration::from_secs(45) } else { Duration::from_secs(10) }
 }
 
 /// The supported core API generation; a generation change requires a matching app update.
@@ -283,6 +314,12 @@ pub struct Attached {
     pub channel: u32,
     pub stream: async_channel::Receiver<Stream>,
     pub terminal: Value,
+}
+
+/// The viewer channel a late, successful reply opened (an attach or subscribe).
+fn late_channel(msg: &Value) -> Option<u32> {
+    if msg.get("error").is_some() { return None; }
+    msg.get("result")?.get("channel")?.as_u64().and_then(|c| u32::try_from(c).ok()).filter(|c| *c != 0)
 }
 
 fn encode(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -378,6 +415,7 @@ impl Core {
 
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (lost_tx, lost) = async_channel::bounded::<()>(1);
+        let closer = writer.clone();
         let core = Arc::new(Core {
             hello: hello.get("result").cloned().unwrap_or(Value::Null),
             writer,
@@ -398,6 +436,8 @@ impl Core {
                             Some(e) => Err(e.clone()),
                             None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                         });
+                    } else if let Some(ch) = r.abandon_late(id, &msg) {
+                        let _ = closer.send(encode(ch, CLOSE, &[]));
                     }
                     continue;
                 }
@@ -459,7 +499,9 @@ impl Core {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(anyhow::Error::new(RpcError(e)).context(method.to_owned())),
             Err(_) => {
-                self.routes.lock().unwrap().replies.remove(&id);
+                let mut routes = self.routes.lock().unwrap();
+                routes.replies.remove(&id);
+                routes.abandoned.insert(id);
                 Err(anyhow!("{method}: no reply from core"))
             },
         }
@@ -496,9 +538,10 @@ impl Core {
     }
 
     pub fn attach(&self, terminal: &str, cols: u16, rows: u16, display: Value) -> Result<Attached> {
-        let result = self.call(
+        let result = self.call_timeout(
             "terminal.attach",
-            json!({"terminal": terminal, "cols": cols, "rows": rows, "history": 2000, "display": display}),
+            json!({"terminal": terminal, "cols": cols, "rows": rows, "history": attach_history(terminal), "display": display}),
+            attach_timeout(terminal),
         )?;
         let channel = result["channel"].as_u64().ok_or_else(|| anyhow!("attach returned no channel"))? as u32;
         let (tx, rx) = async_channel::unbounded();
@@ -587,6 +630,43 @@ pub fn offline() -> Arc<Core> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_machines_terminals_attach_lighter_and_wait_longer() {
+        assert_eq!(attach_history("t2g"), 2000);
+        assert_eq!(attach_history("studio/t1d"), REMOTE_HISTORY);
+        assert_eq!(attach_timeout("t2g"), Duration::from_secs(10));
+        assert!(attach_timeout("studio/t1d") >= Duration::from_secs(30), "at least the core's machine_timeout");
+    }
+
+    #[test]
+    fn a_late_attach_reply_names_the_viewer_to_close() {
+        assert_eq!(late_channel(&json!({"id": 4, "result": {"channel": 9, "terminal": {}}})), Some(9));
+        assert_eq!(late_channel(&json!({"id": 4, "result": {"ok": true}})), None);
+        assert_eq!(late_channel(&json!({"id": 4, "error": {"message": "x"}})), None);
+        assert_eq!(late_channel(&json!({"id": 4, "result": {"channel": 0}})), None, "channel 0 is the control channel");
+    }
+
+    #[test]
+    fn a_call_given_up_on_closes_its_late_viewer_and_drops_its_frames() {
+        let (writer, frames) = mpsc::channel();
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        let (_lost_tx, lost) = async_channel::bounded(1);
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let core = Core { hello: Value::Null, writer, routes: routes.clone(), next_id: AtomicU64::new(1), child: Mutex::new(child), lost };
+        assert!(core.call_timeout("terminal.attach", json!({}), Duration::from_millis(1)).is_err());
+        let sent = frames.recv().unwrap();
+        let id = serde_json::from_slice::<Value>(&sent[HEADER..]).unwrap()["id"].as_u64().unwrap();
+        assert!(routes.lock().unwrap().abandoned.contains(&id));
+        // The viewer's first frames beat its reply: they wait in `early`.
+        routes.lock().unwrap().early.insert(9, vec![Stream::Data(b"x".to_vec())]);
+        let mut r = routes.lock().unwrap();
+        assert!(r.replies.is_empty(), "the reply has no waiter");
+        assert_eq!(r.abandon_late(id, &json!({"id": id, "result": {"channel": 9}})), Some(9));
+        assert!(r.early.is_empty() && r.abandoned.is_empty());
+        assert_eq!(r.abandon_late(id, &json!({"id": id, "result": {"channel": 9}})), None, "only once");
+        assert_eq!(r.abandon_late(77, &json!({"id": 77, "result": {"channel": 3}})), None, "not a call we gave up on");
+    }
 
     #[test]
     fn startup_errors_keep_the_cores_message_and_recovery_hint() {
