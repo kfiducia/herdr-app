@@ -740,6 +740,7 @@ export default class Settings extends View {
   alerts(t) {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
+    const quiet = { enabled: false, from: "22:00", to: "09:00", ...(sounds.quiet ?? {}) };
     const file = (f) => (f ? f.split(/[\\/]/).pop() : "Herdr's sound");
     return v_flex()
       .w_full()
@@ -752,9 +753,18 @@ export default class Settings extends View {
           this.toggle(t, "st-sounds", on, (_e, cx) => this.change((p) => (p.sounds = { ...(p.sounds ?? {}), enabled: !on }), cx)),
         ),
       )
-      .child(this.row(t, "An agent needs you", file(sounds.blocked), this.button(t, "st-play-blocked", "Play", () => playSound("blocked"))))
-      .child(this.row(t, "An agent finished", file(sounds.done), this.button(t, "st-play-done", "Play", () => playSound("done"))))
-      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3."));
+      // Windows has no quiet hours yet (sound.rs): no switch that does nothing.
+      .when(window()?.platform !== "windows", (el) => el.child(
+        this.row(
+          t,
+          "Quiet hours",
+          `No sounds from ${quiet.from} to ${quiet.to}; the notes in the corner still show.`,
+          this.toggle(t, "st-quiet", quiet.enabled, (_e, cx) => this.change((p) => (p.sounds = { ...(p.sounds ?? {}), quiet: { ...quiet, enabled: !quiet.enabled } }), cx)),
+        ),
+      ))
+      .child(this.row(t, "An agent needs you", file(sounds.blocked), this.button(t, "st-play-blocked", "Play", () => playSound("blocked", { always: true }))))
+      .child(this.row(t, "An agent finished", file(sounds.done), this.button(t, "st-play-done", "Play", () => playSound("done", { always: true }))))
+      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3. Other quiet hours: sounds.quiet.from and .to."));
   }
 
   // Updates --------------------------------------------------------------

@@ -49,8 +49,9 @@ export function pickFolder(options?: { prompt?: string }): Promise<string | null
 export function pickFiles(options?: { prompt?: string; multiple?: boolean }): Promise<string[] | null>;
 
 /** Plays "done" or "blocked" (the attention sounds, or the files settings.json names), or an MP3
- *  file (absolute, or relative to ~/.config/herdr-app). */
-export function playSound(sound: string): null;
+ *  file (absolute, or relative to ~/.config/herdr-app). Silent during quiet hours
+ *  (settings.json `sounds.quiet`) unless `always` is set: a sound the person asked to hear. */
+export function playSound(sound: string, options?: { always?: boolean }): null;
 
 /**
  * Runs a command, the same ones keys.json binds (`herdr-app commands` lists them all with their

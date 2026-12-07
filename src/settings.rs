@@ -540,12 +540,54 @@ pub struct Sounds {
     pub done: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
+    /// Quiet hours: no sounds between `from` and `to` (local time, "HH:MM",
+    /// wrapping past midnight). The corner notes still show.
+    #[serde(skip_serializing_if = "QuietHours::is_unset")]
+    pub quiet: QuietHours,
 }
 
 impl Default for Sounds {
     fn default() -> Self {
-        Sounds { enabled: true, done: None, blocked: None }
+        Sounds { enabled: true, done: None, blocked: None, quiet: QuietHours::default() }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuietHours {
+    pub enabled: bool,
+    pub from: String,
+    pub to: String,
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        QuietHours { enabled: false, from: "22:00".into(), to: "09:00".into() }
+    }
+}
+
+impl QuietHours {
+    fn is_unset(&self) -> bool {
+        *self == QuietHours::default()
+    }
+
+    /// Whether `minute` (minutes since local midnight) falls in the quiet window.
+    /// A window that ends before it starts wraps past midnight; equal ends or an
+    /// unreadable time mean no quiet hours.
+    pub fn covers(&self, minute: u32) -> bool {
+        let (Some(from), Some(to)) = (hhmm(&self.from), hhmm(&self.to)) else { return false };
+        if !self.enabled || from == to {
+            return false;
+        }
+        if from < to { (from..to).contains(&minute) } else { minute >= from || minute < to }
+    }
+}
+
+/// "22:00" → 1320. Hours 0–23, minutes 0–59, and "24:00" for midnight at a window's end.
+fn hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+    (h < 24 && m < 60 || h == 24 && m == 0).then_some(h * 60 + m)
 }
 
 impl Default for Settings {
@@ -926,6 +968,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn quiet_hours_wrap_past_midnight_and_stay_off_until_enabled() {
+        let at = |h: u32, m: u32| h * 60 + m;
+        let night = QuietHours { enabled: true, ..QuietHours::default() };
+        assert!(night.covers(at(22, 0)) && night.covers(at(23, 59)) && night.covers(at(0, 0)) && night.covers(at(8, 59)));
+        assert!(!night.covers(at(9, 0)) && !night.covers(at(12, 0)) && !night.covers(at(21, 59)));
+        assert!(!QuietHours::default().covers(at(23, 0)), "off by default");
+        let evening = QuietHours { enabled: true, from: "21:00".into(), to: "24:00".into() };
+        assert!(evening.covers(at(23, 59)) && evening.covers(at(21, 0)) && !evening.covers(at(0, 0)), "24:00 ends at midnight");
+        let lunch = QuietHours { enabled: true, from: "12:00".into(), to: "13:30".into() };
+        assert!(lunch.covers(at(12, 45)) && !lunch.covers(at(13, 30)) && !lunch.covers(at(11, 59)));
+        for (from, to) in [("10:00", "10:00"), ("25:00", "09:00"), ("22:00", "nine")] {
+            assert!(!QuietHours { enabled: true, from: from.into(), to: to.into() }.covers(at(23, 0)), "{from}-{to} is no window");
+        }
+        let read: Sounds = serde_json::from_str(r#"{"enabled": true, "quiet": {"enabled": true}}"#).unwrap();
+        assert_eq!((read.quiet.from.as_str(), read.quiet.to.as_str()), ("22:00", "09:00"), "times default when left out");
+        let written = serde_json::to_value(Sounds::default()).unwrap();
+        assert!(written.get("quiet").is_none(), "an untouched setting isn't written");
+    }
 
     #[test]
     fn zoom_writes_preserve_mod_preferences_and_clear_unset_app_fields() {
