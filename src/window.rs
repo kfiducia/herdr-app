@@ -3058,16 +3058,23 @@ impl AppWindow {
     /// `was`: the space before the close (`Model::space_copy`); `panes`: the closed panes.
     fn close_held(&mut self, addresses: Vec<String>, was: (usize, model::Space), panes: Vec<String>, what: &str, window: &mut Window, cx: &mut Context<Self>) {
         let legacy = |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
-        let terminals = kill_targets(addresses, &self.model, &self.live, legacy);
+        let mut terminals = kill_targets(addresses, &self.model, &self.live, legacy);
+        // One held already (a sub-agent closed in its own pane) is that close's to end or undo.
+        terminals.retain(|t| !self.held_closes.iter().any(|h| h.terminals.contains(t)));
         // Kept out of the layout meanwhile: their labels would bring them back.
         self.closing_terminals.extend(terminals.iter().cloned().map(|a| (a, false)));
         // And out of every other Herdr's (another computer showing this machine).
         let labels: Vec<(String, Value)> = terminals.iter().filter_map(|t| {
             let l = self.live.get(t)?.get("labels")?;
             let space = l.get("herdr.space")?.as_str().filter(|s| !s.is_empty())?;
-            Some((t.clone(), json!({ "herdr.space": space, "herdr.tab": l.get("herdr.tab").cloned().unwrap_or(json!("")) })))
+            let tab = l.get("herdr.tab").cloned().unwrap_or(json!(""));
+            Some((t.clone(), json!({ "herdr.space": space, "herdr.tab": tab, "herdr.held.space": "", "herdr.held.tab": "" })))
         }).collect();
-        let blank = labels.iter().map(|(t, _)| (t.clone(), json!({ "herdr.space": "", "herdr.tab": "" }))).collect();
+        // The originals stay on the terminal too (`herdr.held.*`): if Herdr dies before it ends
+        // them, `hc ls` still says where they were.
+        let blank = labels.iter().map(|(t, l)| (t.clone(), json!({
+            "herdr.space": "", "herdr.tab": "", "herdr.held.space": l["herdr.space"], "herdr.held.tab": l["herdr.tab"],
+        }))).collect();
         let blank = Some(self.write_labels(blank, None, cx));
         self.held_seq += 1;
         let id = self.held_seq;
@@ -3144,8 +3151,8 @@ impl AppWindow {
         Ok(())
     }
 
-    /// Quitting: held closes end now, or their labels bring them back on the next start.
-    /// Bounded, like the rest of quitting: a slow machine keeps its terminals.
+    /// Quitting: held closes end now. Bounded, like the rest of quitting: a slow
+    /// machine keeps its terminals, running but placed nowhere (`herdr.held.*` says where they were).
     fn end_all_held(&mut self) {
         let terminals: Vec<String> = self.held_closes.drain(..).flat_map(|h| h.terminals).collect();
         if terminals.is_empty() { return; }
@@ -7221,7 +7228,7 @@ mod tests {
             assert!(this.model.tab_of("p2").is_none(), "gone from the screen at once");
             assert_eq!(this.held_closes.len(), 1, "its terminal is held, not ended");
             assert!(this.closing_terminals.contains_key("t2"), "and kept out of the layout meanwhile");
-            assert_eq!(this.held_closes[0].labels, [("t2".to_owned(), json!({ "herdr.space": "sp1", "herdr.tab": "tb1" }))], "its labels, to write back");
+            assert_eq!(this.held_closes[0].labels, [("t2".to_owned(), json!({ "herdr.space": "sp1", "herdr.tab": "tb1", "herdr.held.space": "", "herdr.held.tab": "" }))], "its labels, to write back");
             assert!(this.overlays.iter().any(|o| o.kind == crate::window::OverlayKind::Toast), "a toast offers the undo");
 
             this.dispatch("close.undo", &json!({}), true, window, cx);

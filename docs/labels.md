@@ -60,6 +60,15 @@ client's usual order.
 In the desktop app, mods pin with `terminal.pin {terminal, pinned}` and
 read `pinned` from `agents()`; they never write the label themselves.
 
+## `herdr.held.space`, `herdr.held.tab`: closed, still undoable
+
+When a person closes a pane, tab or space in the desktop app, its terminals
+keep running for 10 seconds so the close can be undone. Meanwhile their
+`herdr.space` and `herdr.tab` are empty, so no client places them, and the
+old values are here. Undo writes them back and empties these; otherwise the
+terminal ends. A terminal still carrying them later outlived a Herdr that
+quit or crashed in those seconds: it is placed nowhere.
+
 ## Adding more
 
 Labels suit small values that change at human speed. Use the `herdr.`
