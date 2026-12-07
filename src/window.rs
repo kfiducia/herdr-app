@@ -1613,6 +1613,9 @@ impl AppWindow {
         }
         // Every tab's terminals stay attached (only visible ones are drawn): tab
         // switches are instant and kitty images survive, which a repaint can't bring back.
+        // Except another machine's off-screen ones that fill their window: shown again,
+        // they attach afresh (`TerminalView::set_shown`), losing local scrollback past
+        // the short replay and their kitty images, to spare the link the backlog.
         for c in self.model.tabs() {
             for n in c.root.terminals() {
                 if let Some(a) = n.terminal()
@@ -1623,6 +1626,7 @@ impl AppWindow {
             }
         }
         let want_terms: HashSet<String> = terms.iter().map(|(id, _)| id.clone()).collect();
+        let mut offscreen_remote = 0u32;
         for (id, address) in terms {
             if self.terms.get(&id).is_some_and(|t| t.address == address) {
                 continue;
@@ -1630,7 +1634,15 @@ impl AppWindow {
             let rec = self.live.get(&address);
             let dim = |k: &str, d: u64| rec.and_then(|r| r.get(k)).and_then(Value::as_u64).unwrap_or(d) as u16;
             let size_hint = (dim("cols", 120), dim("rows", 40));
-            let view = cx.new(|cx| TerminalView::attach(self.core.clone(), address.clone(), size_hint, cx));
+            // Shown panes attach as soon as they're laid out. Another machine's off-screen
+            // ones wait their turn, so the panes in view get the link first.
+            let wait = if crate::hc::is_remote(&address) && !displayed.contains(&id) {
+                offscreen_remote += 1;
+                offscreen_attach_wait(offscreen_remote)
+            } else {
+                Duration::from_millis(100)
+            };
+            let view = cx.new(|cx| TerminalView::attach_after(self.core.clone(), address.clone(), size_hint, wait, cx));
             self.tell_term(&view, &address, cx);
             mods::track_pane_view(id.clone(), &view);
             let (block, addr) = (id.clone(), address.clone());
@@ -1660,6 +1672,11 @@ impl AppWindow {
                 t.view.read(cx).detach();
                 self.publish_selection(&t.address, window, cx);
             }
+        }
+        // Another machine's terminals off screen stop using its link until shown.
+        for (id, t) in &self.terms {
+            let shown = displayed.contains(id);
+            t.view.update(cx, |v, cx| v.set_shown(shown, cx));
         }
 
         // A mod copy lives while its slot is in the layout, hidden or not (an
@@ -2413,7 +2430,9 @@ impl AppWindow {
         }
         self.track_folders(cx);
         for t in self.terms.values() {
-            if self.live.get(&t.address).is_some_and(|r| r["pid"].as_u64().is_some()) {
+            let pid = self.live.get(&t.address).and_then(|r| r["pid"].as_u64());
+            t.view.update(cx, |v, _| v.note_pid(pid));
+            if pid.is_some() {
                 t.view.update(cx, |v, cx| v.reattach_if_needed(self.core.clone(), cx));
             }
             self.tell_term(&t.view, &t.address, cx);
@@ -5760,6 +5779,13 @@ fn legacy_terminal_core(address: &str, hello: &Value, documents: &BTreeMap<Strin
     }
 }
 
+/// When the `n`th (1-based) off-screen pane of another machine attaches: after the
+/// shown ones (1.5 s), then one every 0.4 s, so startup doesn't send every tab's
+/// history over a slow link at once. Showing a pane attaches it at once anyway.
+fn offscreen_attach_wait(n: u32) -> Duration {
+    Duration::from_millis(1500 + 400 * u64::from(n.saturating_sub(1)).min(150))
+}
+
 fn kill_targets(mut doomed: Vec<String>, model: &Model, live: &HashMap<String, Value>, walk: impl Fn(&str) -> bool) -> Vec<String> {
     let mut i = 0;
     while i < doomed.len() {
@@ -6037,6 +6063,14 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 mod tests {
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+
+    #[test]
+    fn offscreen_remote_panes_attach_after_the_shown_ones_one_at_a_time() {
+        use super::offscreen_attach_wait as wait;
+        assert!(wait(1) > std::time::Duration::from_millis(100), "after a shown pane's 100 ms");
+        assert_eq!(wait(2) - wait(1), std::time::Duration::from_millis(400));
+        assert!(wait(u32::MAX) <= std::time::Duration::from_secs(62), "bounded");
+    }
 
     #[test]
     fn close_only_walks_hidden_children_on_older_cores() {
