@@ -177,6 +177,32 @@ fn on_show(owed: usize) -> OnShow {
     }
 }
 
+/// Remote attaches in flight at once.
+const REMOTE_ATTACHES: usize = 4;
+
+/// A turn to attach another machine's terminal (`REMOTE_ATTACHES` at once); dropping it
+/// gives the turn back, so it goes with the attach and returns when that ends.
+struct RemoteAttach;
+
+impl RemoteAttach {
+    fn slots() -> &'static (async_channel::Sender<()>, async_channel::Receiver<()>) {
+        static SLOTS: std::sync::LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+            std::sync::LazyLock::new(|| async_channel::bounded(REMOTE_ATTACHES));
+        &SLOTS
+    }
+
+    async fn take() -> RemoteAttach {
+        let _ = Self::slots().0.send(()).await;
+        RemoteAttach
+    }
+}
+
+impl Drop for RemoteAttach {
+    fn drop(&mut self) {
+        let _ = Self::slots().1.try_recv();
+    }
+}
+
 /// Wait before another attach of a remote terminal after `failures` lost attempts in a
 /// row: 0.5 s, doubling, at most 30 s, so a slow or dropped link isn't hammered.
 fn reattach_backoff(failures: u32) -> Duration {
@@ -231,6 +257,8 @@ pub struct TerminalView {
     /// Remote attaches lost in a row, and when the next may start (`reattach_backoff`).
     lost_attaches: u32,
     next_attach: Option<Instant>,
+    /// The program's pid as the core last listed it (`note_pid`).
+    last_pid: Option<u64>,
     /// Last observed distance; output only publishes transitions to/from the end.
     published_from_bottom: Option<u64>,
     _render_hold: Option<(Instant, Task<()>)>,
@@ -344,6 +372,7 @@ fn track_mouse_button(buttons: &mut Vec<MouseButton>, action: GhosttyMouseAction
 
 impl TerminalView {
     /// Waits for pane layout before replay, bounded so an unpainted view still attaches.
+    #[cfg(test)]
     pub fn attach(core: Arc<Core>, address: String, size_hint: (u16, u16), cx: &mut Context<Self>) -> Self {
         Self::attach_after(core, address, size_hint, Duration::from_millis(100), cx)
     }
@@ -408,6 +437,7 @@ impl TerminalView {
             attach_deadline,
             lost_attaches: 0,
             next_attach: None,
+            last_pid: None,
             published_from_bottom: None,
             _render_hold: None,
             _reader: None,
@@ -435,16 +465,39 @@ impl TerminalView {
         if self.lost || self.ended.is_some() { self.reattach(core, cx); }
     }
 
+    /// The core lists the terminal's program (`pid`): a new one (it started again, or
+    /// its machine came back) is worth an attach now, whatever the backoff said.
+    pub fn note_pid(&mut self, pid: Option<u64>) {
+        if pid.is_some() && pid != self.last_pid {
+            self.next_attach = None;
+        }
+        self.last_pid = pid;
+    }
+
     /// The window says whether this pane is on screen. Another machine's terminal off
     /// screen stops crediting its output (it waits on that core, which past 4 MB keeps
     /// only a repaint), so visible panes and typing get the link.
+    ///
+    /// Trade-offs while held back: this view's title, bells, notices and what mods see of
+    /// its screen stop updating until it's shown (the core's own listing, status and
+    /// `terminal.read` don't depend on it). A pane that filled its window attaches afresh
+    /// when shown: local scrollback past the short replay and its kitty images are gone.
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         let mut g = self.grid.borrow_mut();
         if g.shown == shown {
             return;
         }
         g.shown = shown;
-        if !shown {
+        // This computer's terminals don't cross a link: they behave as always.
+        if !shown || !g.remote {
+            return;
+        }
+        // Just shown: a lost pane tries again now, not when its backoff ends.
+        if self.lost {
+            self.next_attach = None;
+            let core = g.core.clone();
+            drop(g);
+            self.reattach(core, cx);
             return;
         }
         let owed = std::mem::take(&mut g.owed);
@@ -512,7 +565,13 @@ impl TerminalView {
                 let facts = display_update(&mut g.told_display, &vt::theme(), cell).unwrap();
                 (g.vt.cols, g.vt.rows, facts)
             }) else { return };
-            let attached = cx.background_executor().spawn(async move { core.attach(&address, cols, rows, facts) }).await;
+            // Another machine's attaches take a turn: a dead machine with many tabs ties up
+            // at most REMOTE_ATTACHES background threads while each waits out its timeout.
+            let permit = if crate::hc::is_remote(&address) { Some(RemoteAttach::take().await) } else { None };
+            let attached = cx.background_executor().spawn(async move {
+                let _permit = permit;
+                core.attach(&address, cols, rows, facts)
+            }).await;
             let Ok(Some(rx)) = this.update(cx, |this, cx| this.attached(attached, (cols, rows), cx)) else {
                 return;
             };
@@ -2550,6 +2609,11 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Drawn means on screen: a remote pane the window forgot to mark shown would
+        // otherwise sit with its output held back.
+        if self.grid.borrow().remote && !self.grid.borrow().shown {
+            cx.defer_in(window, |this, _, cx| this.set_shown(true, cx));
+        }
         self.publish_scroll_if_changed(cx);
         crate::bench::count(&crate::bench::TERMINAL);
         let terminal_focused = self.focus.is_focused(window);

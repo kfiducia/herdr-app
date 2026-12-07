@@ -1613,6 +1613,9 @@ impl AppWindow {
         }
         // Every tab's terminals stay attached (only visible ones are drawn): tab
         // switches are instant and kitty images survive, which a repaint can't bring back.
+        // Except another machine's off-screen ones that fill their window: shown again,
+        // they attach afresh (`TerminalView::set_shown`), losing local scrollback past
+        // the short replay and their kitty images, to spare the link the backlog.
         for c in self.model.tabs() {
             for n in c.root.terminals() {
                 if let Some(a) = n.terminal()
@@ -2427,7 +2430,9 @@ impl AppWindow {
         }
         self.track_folders(cx);
         for t in self.terms.values() {
-            if self.live.get(&t.address).is_some_and(|r| r["pid"].as_u64().is_some()) {
+            let pid = self.live.get(&t.address).and_then(|r| r["pid"].as_u64());
+            t.view.update(cx, |v, _| v.note_pid(pid));
+            if pid.is_some() {
                 t.view.update(cx, |v, cx| v.reattach_if_needed(self.core.clone(), cx));
             }
             self.tell_term(&t.view, &t.address, cx);

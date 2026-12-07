@@ -203,16 +203,48 @@ struct Routes {
     early: HashMap<u32, Vec<Stream>>,
     /// Calls given up on (timed out): a late reply's viewer is closed, not left to fill `early`.
     abandoned: HashSet<u64>,
+    /// Channels we sent CLOSE on: frames still in flight for them (until the core's
+    /// Closed) are dropped, not parked in `early` where nothing would ever read them.
+    closing: HashSet<u32>,
 }
 
 impl Routes {
-    /// A reply to a call given up on: when it opened a viewer (an attach that answered
-    /// after its timeout), drops what that viewer already sent and returns its channel to close.
+    /// A reply to any call given up on (not only attaches): when it opened a viewer (an
+    /// attach that answered after its timeout), drops what that viewer already sent and
+    /// returns its channel to close.
     fn abandon_late(&mut self, id: u64, msg: &Value) -> Option<u32> {
         if !self.abandoned.remove(&id) { return None; }
         let ch = late_channel(msg)?;
-        self.early.remove(&ch);
+        self.forget(ch);
         Some(ch)
+    }
+
+    /// We're closing `channel`: nothing reads it any more.
+    fn forget(&mut self, channel: u32) {
+        self.streams.remove(&channel);
+        self.automatic_input.remove(&channel);
+        self.early.remove(&channel);
+        self.closing.insert(channel);
+    }
+
+    /// Where the reader puts a pane's frame: its stream, `early` while its attach reply
+    /// is on the way, or nowhere for a channel we closed (until the core confirms).
+    fn route(&mut self, channel: u32, item: Stream) {
+        let closing = matches!(item, Stream::Closed(_));
+        if self.closing.contains(&channel) {
+            if closing { self.closing.remove(&channel); }
+            return;
+        }
+        match self.streams.get(&channel) {
+            Some(tx) => {
+                let _ = tx.try_send(item);
+            }
+            None => self.early.entry(channel).or_default().push(item),
+        }
+        if closing {
+            self.automatic_input.remove(&channel);
+            self.streams.remove(&channel);
+        }
     }
 }
 
@@ -446,21 +478,12 @@ impl Core {
                     CLOSE => Stream::Closed(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
                     _ => continue,
                 };
-                let closing = matches!(item, Stream::Closed(_));
-                match r.streams.get(&channel) {
-                    Some(tx) => {
-                        let _ = tx.try_send(item);
-                    }
-                    None => r.early.entry(channel).or_default().push(item),
-                }
-                if closing {
-                    r.automatic_input.remove(&channel);
-                    r.streams.remove(&channel);
-                }
+                r.route(channel, item);
             }
             // The core went away: tell every pane, and fail calls still waiting.
             let mut r = routes.lock().unwrap();
             r.closed = true;
+            r.closing.clear();
             r.automatic_input.clear();
             for (_, tx) in r.streams.drain() {
                 let _ = tx.try_send(Stream::Lost);
@@ -500,6 +523,12 @@ impl Core {
             Ok(Err(e)) => Err(anyhow::Error::new(RpcError(e)).context(method.to_owned())),
             Err(_) => {
                 let mut routes = self.routes.lock().unwrap();
+                // The reader answers under this lock: a reply that came in the gap is here now.
+                match rx.try_recv() {
+                    Ok(Ok(v)) => return Ok(v),
+                    Ok(Err(e)) => return Err(anyhow::Error::new(RpcError(e)).context(method.to_owned())),
+                    Err(_) => {}
+                }
                 routes.replies.remove(&id);
                 routes.abandoned.insert(id);
                 Err(anyhow!("{method}: no reply from core"))
@@ -546,6 +575,8 @@ impl Core {
         let channel = result["channel"].as_u64().ok_or_else(|| anyhow!("attach returned no channel"))? as u32;
         let (tx, rx) = async_channel::unbounded();
         let mut r = self.routes.lock().unwrap();
+        // A channel number the core hands out again is live, whatever we closed before.
+        r.closing.remove(&channel);
         for item in r.early.remove(&channel).unwrap_or_default() {
             let _ = tx.try_send(item);
         }
@@ -591,10 +622,7 @@ impl Core {
     }
 
     pub fn detach(&self, channel: u32) {
-        let mut routes = self.routes.lock().unwrap();
-        routes.streams.remove(&channel);
-        routes.automatic_input.remove(&channel);
-        drop(routes);
+        self.routes.lock().unwrap().forget(channel);
         self.send(channel, CLOSE, &[]);
     }
 }
@@ -666,6 +694,36 @@ mod tests {
         assert!(r.early.is_empty() && r.abandoned.is_empty());
         assert_eq!(r.abandon_late(id, &json!({"id": id, "result": {"channel": 9}})), None, "only once");
         assert_eq!(r.abandon_late(77, &json!({"id": 77, "result": {"channel": 3}})), None, "not a call we gave up on");
+    }
+
+    #[test]
+    fn frames_after_we_close_a_channel_are_dropped_until_the_core_confirms() {
+        let mut r = Routes::default();
+        let (tx, rx) = async_channel::unbounded();
+        r.streams.insert(5, tx);
+        r.forget(5);
+        // In flight when we sent CLOSE: dropped, not parked in `early`.
+        r.route(5, Stream::Data(b"late".to_vec()));
+        r.route(5, Stream::Data(b"later".to_vec()));
+        assert!(r.early.is_empty() && rx.is_empty());
+        // The core's Closed ends it; the channel is forgotten entirely.
+        r.route(5, Stream::Closed(Value::Null));
+        assert!(r.closing.is_empty() && r.early.is_empty() && r.streams.is_empty());
+        // An attach that hasn't been answered yet still collects its first frames.
+        r.route(6, Stream::Data(b"first".to_vec()));
+        assert_eq!(r.early.get(&6).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_late_attach_reply_closes_its_viewer_and_drops_its_later_frames() {
+        let mut r = Routes::default();
+        r.abandoned.insert(4);
+        r.route(9, Stream::Data(b"before the reply".to_vec()));
+        assert_eq!(r.abandon_late(4, &json!({"id": 4, "result": {"channel": 9}})), Some(9));
+        r.route(9, Stream::Data(b"after the reply".to_vec()));
+        assert!(r.early.is_empty(), "nothing parked for a viewer nobody reads");
+        r.route(9, Stream::Closed(Value::Null));
+        assert!(r.closing.is_empty());
     }
 
     #[test]
