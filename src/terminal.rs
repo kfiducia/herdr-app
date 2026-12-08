@@ -3058,8 +3058,11 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     if !(g.remote && settings.local_echo) || settings.terminal_rtl {
         g.predict.reset();
     }
-    let sb = g.vt.scrollbar();
-    let predicted = if g.predict.is_empty() || sb.offset + sb.len < sb.total {
+    let scrolled_back = |vt: &Vt| {
+        let sb = vt.scrollbar();
+        sb.offset + sb.len < sb.total
+    };
+    let predicted = if g.predict.is_empty() || scrolled_back(&g.vt) {
         Vec::new()
     } else {
         let cols = g.vt.cols;
