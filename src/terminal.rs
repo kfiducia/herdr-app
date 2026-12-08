@@ -3053,7 +3053,13 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     let link_spans = g.link_spans.clone();
     let marked = g.marked.clone();
     // Typed ahead of another machine's echo, checked against what it has drawn so far.
-    let predicted = if g.predict.is_empty() || g.vt.scrollbar().offset + g.vt.scrollbar().len < g.vt.scrollbar().total {
+    // Right-to-left rows reorder cells as drawn; predictions are placed by column, so not there.
+    let settings = crate::settings::get();
+    if !(g.remote && settings.local_echo) || settings.terminal_rtl {
+        g.predict.reset();
+    }
+    let sb = g.vt.scrollbar();
+    let predicted = if g.predict.is_empty() || sb.offset + sb.len < sb.total {
         Vec::new()
     } else {
         let cols = g.vt.cols;
@@ -4076,8 +4082,14 @@ mod tests {
         key(cx, "y");
         assert!(drawn(cx).is_empty());
 
-        let original = crate::settings::get();
-        let mut settings = (*original).clone();
+        struct Restore(std::rc::Rc<crate::settings::Settings>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::settings::set((*self.0).clone());
+            }
+        }
+        let _restore = Restore(crate::settings::get());
+        let mut settings = (*crate::settings::get()).clone();
         settings.local_echo = false;
         crate::settings::set(settings);
         echo(cx, b"\r\n$ ");
@@ -4086,7 +4098,6 @@ mod tests {
         echo(cx, b"a");
         key(cx, "b");
         assert!(drawn(cx).is_empty(), "local_echo: false turns it off");
-        crate::settings::set((*original).clone());
     }
 
     #[gpui::test]
