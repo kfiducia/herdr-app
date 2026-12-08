@@ -1052,6 +1052,13 @@ What's about the user, never a look:
   `p` writes Linux primary selection. `s` is ignored; cut buffers `0`–`7`
   are treated as the system clipboard.
   Clipboard reads (`?`) are never allowed.
+- `local_echo`: in another machine's terminal on a slow link (an echo takes
+  over 40 ms), letters you type show at once, underlined, until that machine's
+  echo replaces them (default `true`). A run of typing shows only after the
+  first letter's real echo, so prompts that hide what you type (passwords)
+  never show it; Enter, arrows, control keys and pastes start a new run. A
+  guess the screen doesn't confirm within about three echo times goes away.
+  Set `false` to see only what the other machine sends.
 - `copy_on_select`: copy a mouse selection to the clipboard on release (default
   `true`). Set `false` to leave the clipboard untouched while keeping the selection
   visible; `terminal.copy` (Cmd+C/Ctrl+Shift+C) still copies it. Where Linux

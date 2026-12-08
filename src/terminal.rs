@@ -2,6 +2,7 @@
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
 
 mod drag_paths;
+mod predict;
 
 use crate::hc::{Core, Stream};
 use crate::vt::{self, CursorShape, Rgb, Select, Vt};
@@ -192,6 +193,10 @@ struct Grid {
     shown: bool,
     /// Waiting its turn to attach (`RemoteAttach`): shown meanwhile, it attaches at once.
     queued: bool,
+    /// Typed keys the other machine hasn't echoed yet (`local_echo`), and what
+    /// of them the last paint drew.
+    predict: predict::Predict,
+    echo_drawn: Vec<(u16, u16, char)>,
     /// Bytes read but not yet credited back: another machine's terminal off screen
     /// returns no credit, so its output waits on that core instead of using the link.
     owed: usize,
@@ -316,6 +321,9 @@ pub struct TerminalView {
     /// Last observed distance; output only publishes transitions to/from the end.
     published_from_bottom: Option<u64>,
     _render_hold: Option<(Instant, Task<()>)>,
+    /// Redraws once unconfirmed local echo would count as wrong, so it goes away
+    /// even if the other machine sends nothing.
+    _predict_expiry: Option<Task<()>>,
     _reader: Option<Task<()>>,
 }
 
@@ -407,6 +415,7 @@ impl Grid {
         if (cols, rows) == (self.vt.cols, self.vt.rows) && dev == self.vt_cell {
             return;
         }
+        self.predict.reset();
         self.vt.resize(cols, rows, dev.0, dev.1);
         self.vt_cell = dev;
         if let Some(chan) = self.channel {
@@ -489,6 +498,8 @@ impl TerminalView {
                 hover: None,
                 link_spans: Vec::new(),
                 marked: None,
+                predict: predict::Predict::default(),
+                echo_drawn: Vec::new(),
                 cursor_at: None,
                 thumb: None,
                 track: None,
@@ -516,6 +527,7 @@ impl TerminalView {
             last_pid: None,
             published_from_bottom: None,
             _render_hold: None,
+            _predict_expiry: None,
             _reader: None,
         };
         view.connect(core, cx);
@@ -641,6 +653,7 @@ impl TerminalView {
             // The core repaints the whole screen (and history) on attach.
             let cell = device_cell(g.cell, g.scale);
             g.vt = Vt::new(cols, rows);
+            g.predict.reset();
             g.vt.resize(cols, rows, cell.0, cell.1);
             if self.search_open {
                 g.vt.start_search(&self.search_query);
@@ -872,10 +885,12 @@ impl TerminalView {
                     Stream::Closed(why) => {
                         open = false;
                         g.channel = None;
+                        g.predict.reset();
                         self.ended = Some(why.get("reason").and_then(|r| r.as_str()).unwrap_or("ended").to_owned());
                     }
                     Stream::Lost => {
                         g.channel = None;
+                        g.predict.reset();
                         self.lost = true;
                         cx.notify();
                         return false;
@@ -986,14 +1001,33 @@ impl TerminalView {
     }
 
     fn send(&self, bytes: &[u8]) {
-        self.typed_at.set(Some(Instant::now()));
+        let now = Instant::now();
+        self.typed_at.set(Some(now));
         let mut g = self.grid.borrow_mut();
         if let Some(ch) = g.channel
             && !bytes.is_empty()
         {
+            if g.remote && crate::settings::get().local_echo {
+                g.predict.input(predict::key(bytes), now);
+            }
             g.vt.scroll_to_bottom();
             g.core.input(ch, bytes);
         }
+    }
+
+    /// After a key went to the program: draw its local echo now, and again when an
+    /// unconfirmed one would expire.
+    fn predicted(&mut self, cx: &mut Context<Self>) {
+        let expiry = {
+            let g = self.grid.borrow();
+            (!g.predict.is_empty()).then(|| g.predict.wrong_after() + Duration::from_millis(50))
+        };
+        let Some(expiry) = expiry else { return };
+        cx.notify();
+        self._predict_expiry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(expiry).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
     }
 
     fn paste_paths(&self, paths: impl IntoIterator<Item = String>) {
@@ -1381,6 +1415,7 @@ impl TerminalView {
         let bytes = key_bytes_with_alt_override(&mut self.grid.borrow_mut().vt, ev, force_alt);
         if let Some(bytes) = bytes {
             self.send(&bytes);
+            self.predicted(cx);
             return true;
         }
         false
@@ -3017,6 +3052,24 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
     let marked = g.marked.clone();
+    // Typed ahead of another machine's echo, checked against what it has drawn so far.
+    // Right-to-left rows reorder cells as drawn; predictions are placed by column, so not there.
+    let settings = crate::settings::get();
+    if !(g.remote && settings.local_echo) || settings.terminal_rtl {
+        g.predict.reset();
+    }
+    let scrolled_back = |vt: &Vt| {
+        let sb = vt.scrollbar();
+        sb.offset + sb.len < sb.total
+    };
+    let predicted = if g.predict.is_empty() || scrolled_back(&g.vt) {
+        Vec::new()
+    } else {
+        let cols = g.vt.cols;
+        let cell_text = |col: u16, row: u16| frame.rows.get(row as usize)?.get(col as usize).map(|c| c.text.clone());
+        g.predict.reconcile(frame.cursor_cell, cols, cell_text, Instant::now())
+    };
+    g.echo_drawn.clone_from(&predicted);
     drop(g);
 
     window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)));
@@ -3274,6 +3327,18 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
         let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
         window.paint_quad(fill(snap_box(underline), fg));
     }
+    // Local echo: the keys the other machine hasn't echoed yet, faintly underlined.
+    if let Some(&(x0, y0, _)) = predicted.first() {
+        let text: String = predicted.iter().map(|&(_, _, c)| c).collect();
+        let p = at(x0 as usize, y0 as usize);
+        let fg = hsla(vt::theme().fg);
+        let run = TextRun { len: text.len(), font: cell_font(false, false), color: fg, background_color: None, underline: None, strikethrough: None };
+        let line = window.text_system().shape_line(text.into(), px(crate::settings::font_size()), &[run], None);
+        window.paint_quad(fill(snap_box(Bounds::new(p, size(line.width, cell.height))), hsla(frame.bg)));
+        paint_cell_text(&line, p, metrics, window, cx);
+        let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
+        window.paint_quad(fill(snap_box(underline), fg.opacity(0.5)));
+    }
     {
         let mut g = grid.borrow_mut();
         g.cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(visual_column(x, y), y as usize), cell));
@@ -3334,6 +3399,7 @@ impl EntityInputHandler for TerminalView {
         // input methods type into the program as usual.
         if !self.find_field_focused(window, cx) {
             self.send(text.as_bytes());
+            self.predicted(cx);
         }
         cx.notify();
     }
@@ -3972,6 +4038,69 @@ mod tests {
             cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
             assert!(!root.read_with(cx, |root, cx| root.text.read(cx).selected_text()).is_empty());
         }
+    }
+
+    #[gpui::test]
+    fn keys_typed_into_a_slow_remote_terminal_show_before_their_echo(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+
+        struct Root(Entity<super::TerminalView>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+        cx.update(gpui_base::init);
+        let (root, cx) = cx.add_window_view(|_, cx| Root(cx.new(|cx| {
+            // A local test terminal standing in for another machine's (its attach needs a core).
+            let terminal = super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx);
+            terminal.grid.borrow_mut().remote = true;
+            terminal.grid.borrow_mut().vt.write(b"$ ");
+            terminal
+        })));
+        cx.run_until_parked();
+        root.update(cx, |root, cx| root.0.read(cx).grid.borrow_mut().channel = Some(1));
+        let key = |cx: &mut gpui::VisualTestContext, k: &str| root.update(cx, |root, cx| root.0.update(cx, |t, cx| t.send_key(k, cx).unwrap()));
+        let echo = |cx: &mut gpui::VisualTestContext, bytes: &[u8]| root.update(cx, |root, cx| root.0.update(cx, |t, cx| t.ingest_test_output(bytes, cx)));
+        let drawn = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            root.read_with(cx, |root, cx| root.0.read(cx).grid.borrow().echo_drawn.clone())
+        };
+        assert!(root.read_with(cx, |root, cx| root.0.read(cx).grid.borrow().remote));
+
+        key(cx, "l");
+        assert!(drawn(cx).is_empty(), "the first key of a run waits for its echo");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        echo(cx, b"l");
+        key(cx, "s");
+        key(cx, "space");
+        assert_eq!(drawn(cx), vec![(3, 0, 's'), (4, 0, ' ')], "later keys show at once, after the echoed 'l'");
+        echo(cx, b"s ");
+        assert!(drawn(cx).is_empty(), "echoed keys are the program's own drawing again");
+
+        // Enter ends the run: what follows (a password prompt) shows nothing until it echoes.
+        key(cx, "enter");
+        echo(cx, b"\r\nPassword: ");
+        key(cx, "x");
+        key(cx, "y");
+        assert!(drawn(cx).is_empty());
+
+        struct Restore(std::rc::Rc<crate::settings::Settings>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::settings::set((*self.0).clone());
+            }
+        }
+        let _restore = Restore(crate::settings::get());
+        let mut settings = (*crate::settings::get()).clone();
+        settings.local_echo = false;
+        crate::settings::set(settings);
+        echo(cx, b"\r\n$ ");
+        key(cx, "a");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        echo(cx, b"a");
+        key(cx, "b");
+        assert!(drawn(cx).is_empty(), "local_echo: false turns it off");
     }
 
     #[gpui::test]
