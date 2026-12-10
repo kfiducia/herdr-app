@@ -56,6 +56,8 @@ fn remembered(tag: &str) -> Option<Value> {
 /// Posts `note` (a toast's notification) to the system when it asks for that,
 /// the window isn't in front and the person is at this computer.
 pub fn post(note: &Value, overlay: &str, window_active: bool, cx: &App) {
+    // Phones get it when nobody is at any Mac (push.rs decides, and only for this core's agents).
+    crate::push::on_toast(note);
     if window_active || note.get("system").and_then(Value::as_bool) != Some(true) || !present() {
         return;
     }
