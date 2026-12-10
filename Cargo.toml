@@ -37,6 +37,13 @@ fancy-regex = "0.19"
 regex = "1"
 notify = "7"
 sha2 = "0.10"
+# Phone pushes (src/push.rs): ML-KEM-1024 + AES-256-GCM payloads, the ES256 APNs provider token.
+ml-kem = { version = "0.3", features = ["getrandom"] }
+aes-gcm = "0.11"
+hkdf = "0.13"
+sha2_11 = { package = "sha2", version = "0.11" }
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+getrandom = "0.4"
 
 [[test]]
 name = "shot_pixels"
