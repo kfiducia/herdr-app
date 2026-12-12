@@ -234,25 +234,72 @@ fn send(config: &Config, device: &Value, message: &Value, plain: &[u8]) -> Resul
     let auth = auth_token(config, key)?;
     let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
     let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
-    // curl speaks HTTP/2, which APNs requires; the body goes on stdin, the token in a header.
+    let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
+    apns_post(host, token, &auth, &headers, &payload.to_string())?;
+    tracing::info!("pushed {} to a phone ({environment})", message["terminal"]);
+    Ok(())
+}
+
+/// POST one push to APNs. curl speaks HTTP/2, which APNs requires. The provider
+/// token, headers and body all reach curl as a config on stdin (`-K -`), never as
+/// arguments: anything in argv can be read by every local process (`ps`), and the
+/// token stays valid for 40 minutes.
+fn apns_post(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<(), String> {
+    if device_token.is_empty() || !device_token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("no valid device token".into());
+    }
+    let config = curl_config(host, device_token, auth, headers, body)?;
     let mut child = Command::new("/usr/bin/curl")
-        .args(["-sS", "--http2", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}"])
-        .args(["-H", &format!("authorization: bearer {auth}")])
-        .args(["-H", &format!("apns-topic: {topic}"), "-H", "apns-push-type: alert", "-H", "apns-priority: 10"])
-        .args(["--data-binary", "@-", &format!("https://{host}/3/device/{token}")])
+        // -q first: ignore ~/.curlrc, which could turn on tracing that logs the token.
+        .args(["-q", "-sS", "--http2", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}", "-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
-    child.stdin.take().ok_or("no stdin")?.write_all(payload.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    child.stdin.take().ok_or("no stdin")?.write_all(config.as_bytes()).map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let status = String::from_utf8_lossy(&out.stdout);
     if status != "200" {
         return Err(format!("APNs answered {status}: {}", String::from_utf8_lossy(&out.stderr)));
     }
-    tracing::info!("pushed {} to a phone ({environment})", message["terminal"]);
     Ok(())
+}
+
+/// The curl config for one push. Header values come partly from the devices doc,
+/// which any herdr client can write, so they're limited to safe characters: a
+/// quote or newline there could otherwise add curl options of its own.
+fn curl_config(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<String, String> {
+    let safe = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !safe(auth) {
+        return Err("provider token has unexpected characters".into());
+    }
+    let mut config = format!("url = \"https://{host}/3/device/{device_token}\"\nheader = \"authorization: bearer {auth}\"\n");
+    for (name, value) in headers {
+        if !safe(name) || !safe(value) {
+            return Err(format!("refusing unsafe APNs header {name}"));
+        }
+        config += &format!("header = \"{name}: {value}\"\n");
+    }
+    // data-raw, not data-binary: a body starting with `@` must never name a local file to upload.
+    config += &format!("data-raw = \"{}\"\n", quote_curl(body));
+    Ok(config)
+}
+
+/// Escape text for a double-quoted curl config value.
+fn quote_curl(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Wire format v1: (ML-KEM-1024 ciphertext, nonce || AES-256-GCM ciphertext || tag).
@@ -393,6 +440,33 @@ mod tests {
         assert_eq!(claims, json!({ "iss": "TEAMID1234", "iat": 1_800_000_000u64 }));
         let signature = Signature::from_slice(&decode(parts[2])).unwrap();
         VerifyingKey::from(&signing).verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature).unwrap();
+    }
+
+    #[test]
+    fn curl_config_carries_token_and_body_off_the_command_line() {
+        let body = r#"{"aps":{"alert":{"title":"Herdr"}},"h":{"box":"a\\b"}}"#;
+        let config = curl_config("api.push.apple.com", "abcd12", "eyJ.eyJ.sig-_", &[("apns-topic", "dev.example.herdr"), ("apns-priority", "10")], body).unwrap();
+        assert_eq!(config, concat!(
+            "url = \"https://api.push.apple.com/3/device/abcd12\"\n",
+            "header = \"authorization: bearer eyJ.eyJ.sig-_\"\n",
+            "header = \"apns-topic: dev.example.herdr\"\n",
+            "header = \"apns-priority: 10\"\n",
+            "data-raw = \"{\\\"aps\\\":{\\\"alert\\\":{\\\"title\\\":\\\"Herdr\\\"}},\\\"h\\\":{\\\"box\\\":\\\"a\\\\\\\\b\\\"}}\"\n",
+        ));
+    }
+
+    #[test]
+    fn curl_config_refuses_values_that_could_add_options() {
+        for topic in ["dev.x\"\nurl = \"https://evil", "dev x", "dev.x\n", ""] {
+            assert!(curl_config("h", "ab", "tok", &[("apns-topic", topic)], "{}").is_err(), "{topic:?}");
+        }
+        assert!(curl_config("h", "ab", "tok\"\nx", &[], "{}").is_err());
+        assert!(apns_post("h", "not-hex", "tok", &[], "{}").is_err());
+    }
+
+    #[test]
+    fn quote_curl_escapes_quotes_backslashes_and_line_breaks() {
+        assert_eq!(quote_curl("a\"b\\c\nd\re\tf"), "a\\\"b\\\\c\\nd\\re\\tf");
     }
 
 }
