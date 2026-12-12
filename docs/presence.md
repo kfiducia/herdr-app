@@ -33,15 +33,17 @@ Each desktop app writes it on its own core:
 {"last_input_ms": 1797000000000, "machine": "studio", "focused": "t7", "visible": ["t3", "t7"], "active": true, "updated_ms": 1797000000000}
 ```
 
-- `last_input_ms`: when this Mac's keyboard or mouse was last used
-  (written when phone pushes are set up). Pushes wait while anyone used any
-  Mac in the last 10 minutes.
+- `last_input_ms`: when this Mac's keyboard or mouse was last used (macOS),
+  epoch ms from the same clock as `updated_ms` and written with it, so
+  `updated_ms - last_input_ms` is how long the Mac had been idle then.
+  Pushes wait while anyone used any Mac in the last 10 minutes.
 - `focused`: the terminal with the keyboard, in whichever Herdr window has
   it (the main window's when none does), or `null`. `visible`: every
   terminal on screen across all windows. Addresses are as this core names
   them, so another machine's keep `machine/tN`.
 - `active`: a Herdr window has the keyboard and the Mac was used in the
-  last 2 minutes.
+  last 2 minutes. It turns false (and is written within the 2 s gap) when
+  the Mac goes idle or the window loses the keyboard.
 - Written on change at most every 2 s, and every 60 s regardless
   (`updated_ms`). Phones skip their in-app banner for a terminal that is
   `focused` on a Mac with `active` true and `updated_ms` in the last

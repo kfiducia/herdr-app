@@ -210,7 +210,16 @@ pub fn on_note(note: &Value) {
         let message = note_message(name, &terminal, &title, &body);
         let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
         let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
+        // A phone with this terminal open shows it already; the others still get the note.
+        let reading = match terminal.is_empty() {
+            true => HashSet::new(),
+            false => crate::presence::devices_reading(&core.call("doc.get", json!({ "name": crate::presence::MOBILE_DOC })).ok().and_then(|d| d.get("value").cloned()).unwrap_or(Value::Null), &terminal, now_ms()),
+        };
         for (id, device) in devices.get("value").and_then(Value::as_object).into_iter().flatten() {
+            if reading.contains(id) {
+                tracing::info!("push note to {id}: skipped, that phone has {terminal} open");
+                continue;
+            }
             let sent = (|| -> Result<(), String> {
                 let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
                 let environment = text("environment");

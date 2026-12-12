@@ -8,9 +8,9 @@
 //!   sound and posts no system notification for it (`phone_is_reading`), and `push.rs` sends
 //!   that phone no push about it (`devices_reading`).
 //! - `herdr-app-presence`, written by each Mac on its own core: `{"last_input_ms", "machine",
-//!   "focused", "visible", "active", "updated_ms"}`. `push.rs` owns `last_input_ms`; the rest
-//!   is what this module writes from the windows (`note_screen`): on change at most every 2 s,
-//!   and every 60 s regardless. Phones skip their in-app banner for a terminal focused on an
+//!   "focused", "visible", "active", "updated_ms"}`, written from the windows (`note_screen`):
+//!   on change at most every 2 s, and every 60 s regardless. Each write carries `last_input_ms`
+//!   read with `updated_ms` from the same clock; `push.rs` also writes it alone. Phones skip their in-app banner for a terminal focused on an
 //!   active Mac.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -147,8 +147,15 @@ fn fields(machine: &str, screen: &Screen, last_input: Option<u64>, now: u64) -> 
     Fields { machine: machine.to_owned(), focused: screen.focused.clone(), visible: screen.visible.iter().cloned().collect(), active: screen.key && used }
 }
 
-fn value(f: &Fields, now: u64) -> Value {
-    json!({ "machine": f.machine, "focused": f.focused, "visible": f.visible, "active": f.active, "updated_ms": now })
+/// What this module writes. `last_input_ms` goes with `updated_ms`, read at the same moment
+/// from the same epoch clock, so a phone can tell how long the Mac has been idle from
+/// `updated_ms - last_input_ms` (push.rs writes it too, less often).
+fn value(f: &Fields, last_input: Option<u64>, now: u64) -> Value {
+    let mut v = json!({ "machine": f.machine, "focused": f.focused, "visible": f.visible, "active": f.active, "updated_ms": now });
+    if let Some(t) = last_input {
+        v["last_input_ms"] = json!(t.min(now));
+    }
+    v
 }
 
 /// Whether to write `now_fields`: when they changed (but not within 2 s of the last write), and
@@ -174,10 +181,10 @@ fn run() {
             (written, retry_at) = (None, 0);
             written_to = Some(core.clone());
         }
-        let now = crate::push::now_ms();
-        let f = fields(&crate::push::core_name(&core), &screen, crate::push::last_input_ms(), now);
+        let (now, last_input) = (crate::push::now_ms(), crate::push::last_input_ms());
+        let f = fields(&crate::push::core_name(&core), &screen, last_input, now);
         if now >= retry_at && due(written.as_ref(), &f, now) {
-            match crate::push::set_doc(&core, APP_DOC, None, |old| merge(old, value(&f, now))) {
+            match crate::push::set_doc(&core, APP_DOC, None, |old| merge(old, value(&f, last_input, now))) {
                 Ok(()) => written = Some((f, now)),
                 Err(e) => {
                     tracing::debug!("presence: {e}");
@@ -285,8 +292,43 @@ mod tests {
         assert!(!fields("m", &screen, Some(now - ACTIVE_INPUT_MS), now).active);
         assert!(fields("m", &screen, None, now).active, "no input clock: the keyboard decides");
         assert!(!fields("m", &Screen { key: false, ..screen.clone() }, Some(now), now).active);
-        let v = value(&fields("m", &screen, Some(now), now), now);
+        let v = value(&fields("m", &screen, None, now), None, now);
         assert_eq!(v, json!({"machine": "m", "focused": "t7", "visible": ["studio/t1", "t7"], "active": true, "updated_ms": now}));
+    }
+
+    #[test]
+    fn last_input_and_updated_come_from_the_same_clock_in_the_same_write() {
+        let screen = Screen { focused: None, visible: BTreeSet::new(), key: false };
+        let now = 1_797_000_000_000;
+        let v = value(&fields("m", &screen, Some(now - 30_000), now), Some(now - 30_000), now);
+        assert_eq!(v["updated_ms"].as_u64().unwrap() - v["last_input_ms"].as_u64().unwrap(), 30_000, "the phone's idle age");
+        // Never in the future of updated_ms, even if the input clock rounds up.
+        assert_eq!(value(&fields("m", &screen, Some(now + 5), now), Some(now + 5), now)["last_input_ms"], now);
+        // The push writer's field survives this writer's merge only when there's nothing newer.
+        let old = json!({"last_input_ms": 1});
+        assert_eq!(merge(&old, value(&fields("m", &screen, None, now), None, now))["last_input_ms"], 1);
+    }
+
+    #[test]
+    fn going_idle_or_losing_the_keyboard_is_written_within_the_2_second_gap() {
+        let screen = Screen { focused: Some("t7".into()), visible: ["t7".to_owned()].into(), key: true };
+        let input = 1_000_000u64;
+        // Written while active, just after the last input.
+        let at = input + 1_000;
+        let was = fields("m", &screen, Some(input), at);
+        assert!(was.active);
+        let last = (was, at);
+        // Two minutes without input: inactive, written on the next check (well before the heartbeat).
+        let idle_at = input + ACTIVE_INPUT_MS;
+        let idle = fields("m", &screen, Some(input), idle_at);
+        assert!(!idle.active);
+        assert!(due(Some(&last), &idle, idle_at));
+        // The window loses the keyboard a moment after a write: written once the 2 s gap is up.
+        let unkeyed = fields("m", &Screen { key: false, ..screen.clone() }, Some(input), at + 500);
+        assert!(!unkeyed.active);
+        assert!(!due(Some(&last), &unkeyed, at + 500));
+        assert!(due(Some(&last), &unkeyed, at + WRITE_GAP_MS));
+        assert!(at + WRITE_GAP_MS < at + HEARTBEAT_MS);
     }
 
     #[test]
