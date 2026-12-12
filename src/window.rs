@@ -6,6 +6,7 @@
 
 use crate::hc::Core;
 mod corners;
+mod extra;
 mod floats;
 mod movable;
 mod pane_drag;
@@ -493,6 +494,8 @@ pub struct AppWindow {
     divider_hover_epoch: u64,
     divider_window_hovered: bool,
     model: Model,
+    /// The other windows and the space each shows (window/extra.rs).
+    extras: extra::Extras,
     /// Terminal views by block id (panes and chrome terminal blocks).
     terms: HashMap<String, Term>,
     /// Mod copies by slot (block id, `<stack>#header`, or `overlay:<id>`).
@@ -635,6 +638,7 @@ impl AppWindow {
             divider_hover_epoch: 0,
             divider_window_hovered: true,
             model: Model::default(),
+            extras: extra::Extras::load(window.window_handle().downcast::<AppWindow>()),
             terms: HashMap::new(),
             copies: HashMap::new(),
             overlays: Vec::new(),
@@ -711,6 +715,7 @@ impl AppWindow {
             _visibility: None,
         };
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
+        cx.on_release(|this, cx| this.extras.close_all(cx)).detach();
         w._place = Some(cx.observe_window_bounds(window, |this, window, cx| {
             if let Some(t) = crate::place::changed(window, cx) {
                 this.place_write = Some(t);
@@ -754,7 +759,7 @@ impl AppWindow {
 
         w._tasks.push(cx.spawn_in(window, async move |this, cx| {
             loop {
-                if this.update_in(cx, |this, window, cx| this.poll(window, cx)).is_err() {
+                if Self::in_main(&this, cx, |this, window, cx| this.poll(window, cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_millis(400)).await;
@@ -768,7 +773,7 @@ impl AppWindow {
                     while let Ok(more) = events.changes.try_recv() {
                         changed.extend(more);
                     }
-                    if this.update_in(cx, |this, window, cx| this.files_changed(changed, window, cx)).is_err() {
+                    if Self::in_main(&this, cx, |this, window, cx| this.files_changed(changed, window, cx)).is_err() {
                         break;
                     }
                 }
@@ -800,7 +805,7 @@ impl AppWindow {
                     }
                     other => other,
                 };
-                if this.update_in(cx, |this, window, cx| this.handle(req, window, cx)).is_err() {
+                if Self::in_main(&this, cx, |this, window, cx| this.handle(req, window, cx)).is_err() {
                     break;
                 }
             }
@@ -835,7 +840,7 @@ impl AppWindow {
                         (channel, events)
                     });
                     (tick, relist) = (0, true);
-                    if this.update_in(cx, |this, window, cx| {
+                    if Self::in_main(&this, cx, |this, window, cx| {
                         if generation != this.core_generation { return; }
                         this.documents.entry(String::new()).or_default().connection(true, None, None);
                         this.documents_updated(None, vec![result], window, cx);
@@ -878,7 +883,7 @@ impl AppWindow {
                 event_lines = lines;
                 known_machines = machine_names;
                 let (seen, resynced) = event_lines.take_seen();
-                if this.update_in(cx, |this, window, cx| {
+                if Self::in_main(&this, cx, |this, window, cx| {
                     if generation != this.core_generation { return; }
                     // Our seen writes the core has applied (or, after a fresh
                     // snapshot, can't tell): its labels decide again.
@@ -914,7 +919,7 @@ impl AppWindow {
                 let fresh = loop {
                     let (delay, message) = reconnect_wait(crate::wsl::active(), failures);
                     if failures == 3 && let (Some(message), Some(id)) = (message, notice.as_ref()) {
-                        if this.update_in(cx, |this, window, cx| {
+                        if Self::in_main(&this, cx, |this, window, cx| {
                             this.open_overlay(id.clone(), json!({"kind":"toast", "notification":{
                                 "title":message, "body":"Herdr will reconnect automatically. Your last layout is kept.", "level":"warning"
                             }}), window, cx);
@@ -926,7 +931,7 @@ impl AppWindow {
                     }
                     failures = failures.saturating_add(1);
                 };
-                if this.update_in(cx, |this, window, cx| {
+                if Self::in_main(&this, cx, |this, window, cx| {
                     if let Some(id) = &notice { this.close_overlay(id, window, cx); }
                     this.reconnected(fresh, cx);
                 }).is_err() {
@@ -1002,6 +1007,15 @@ impl AppWindow {
     }
 
     /// Tells the updater which core this is and who owns it (off the UI thread).
+    /// Runs `f` in the main window. Not `WeakEntity::update_in`, which picks the
+    /// window that last drew this entity: an extra window draws its views too (extra.rs).
+    fn in_main<C: AppContext, R>(this: &WeakEntity<Self>, cx: &mut C, f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> R) -> anyhow::Result<R> {
+        match this.update(cx, |this, _| this.extras.main)? {
+            Some(main) => main.update(cx, |this, window, cx| f(this, window, cx)),
+            None => this.update_in(cx, f),
+        }
+    }
+
     fn note_core(core: &Arc<Core>) {
         let core = core.clone();
         std::thread::spawn(move || {
@@ -1544,6 +1558,7 @@ impl AppWindow {
                 }
             }
         }
+        self.extra_visible(&mut terms, &mut mods);
         for o in &self.overlays {
             if let Some(c) = self.copies.get(&o.slot) {
                 mods.push((o.slot.clone(), c.inst.clone()));
@@ -1765,6 +1780,7 @@ impl AppWindow {
 
     /// Creates what's visible, drops what isn't, publishes state, saves, focuses.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_extras(cx);
         self.enroll_link_handlers();
         if self.option_projection_dirty {
             let look = self.shown_chrome().look.clone();
@@ -2217,7 +2233,11 @@ impl AppWindow {
                 // The branch of the terminal the space shows first.
                 let first = p.active_tab().and_then(|c| c.focused_pane()).and_then(|pane| m.address_of(&pane));
                 let branch = first.and_then(|a| m.folder_info.get(&a)).and_then(|f| f.branch.clone());
-                model::space_json(m, p, i, branch.as_deref(), &home)
+                let mut space = model::space_json(m, p, i, branch.as_deref(), &home);
+                if let Some(w) = self.window_of_space(&p.id) {
+                    space["window"] = json!(w);
+                }
+                space
             })
             .collect();
         // A window's terminal with the keyboard first, then a layout terminal block.
@@ -2366,7 +2386,7 @@ impl AppWindow {
             });
             cx.spawn_in(window, async move |this, cx| {
                 let machine = job.await;
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = Self::in_main(&this, cx, |this, window, cx| {
                     if generation != this.core_generation || this.draining { return; }
                     let result = this.documents.get_mut(&machine).and_then(|s| s.pending.take()).and_then(|rx| rx.try_recv().ok());
                     if let Some(result) = result
@@ -2539,7 +2559,7 @@ impl AppWindow {
         let task_id = id.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = crate::links::dispatch(handlers, |name, (dir, link)| {
-                let call = this.update_in(cx, |this, window, cx| {
+                let call = Self::in_main(&this, cx, |this, window, cx| {
                     this.link_errors.remove(name);
                     let dir = dir.ok_or_else(|| anyhow::anyhow!("no mod folder {name:?}"))?;
                     let payload = json!({ "link": link, "source": source });
@@ -2550,7 +2570,7 @@ impl AppWindow {
                     call.await.map_err(|e| format!("{e:#}"))
                 }
             }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::in_main(&this, cx, |this, window, cx| {
                 if let Some(task) = this.link_tasks.remove(&task_id) {
                     task.detach();
                 }
@@ -2779,7 +2799,7 @@ impl AppWindow {
             for check in checks {
                 checked.push(check.await);
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::in_main(&this, cx, |this, window, cx| {
                 this.checking_adoptions.remove(&machine);
                 for ((addr, _, _), _) in &checked {
                     this.changing_terminals.remove(addr);
@@ -2930,7 +2950,7 @@ impl AppWindow {
                 launch_failure(&record, output["text"].as_str().unwrap_or_default())
             }).await;
             if let Some(body) = failure {
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = Self::in_main(&this, cx, |this, window, cx| {
                     this.open_overlay(mods::new_overlay_id(), json!({"kind":"toast", "notification":{"title":"Terminal failed to start", "body":body, "level":"error"}}), window, cx);
                 });
             }
@@ -3124,7 +3144,7 @@ impl AppWindow {
                     (pane, addr, result)
                 }).collect::<Vec<_>>()
             }).await;
-            let _ = this.update_in(cx, |this, window, cx| this.checked_closed(generation, checked, window, cx));
+            let _ = Self::in_main(&this, cx, |this, window, cx| this.checked_closed(generation, checked, window, cx));
         }).detach();
     }
 
@@ -3222,7 +3242,7 @@ impl AppWindow {
         });
         cx.spawn_in(window, async move |this, cx| {
             job.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::in_main(&this, cx, |this, window, cx| {
                 if this.draining { return; }
                 let Some(pending) = this.pending_terminals.remove(&address) else { return };
                 let result = pending.reply.try_recv().unwrap_or_else(|e| Err(format!("terminal change reply missing: {e}")));
@@ -3559,7 +3579,9 @@ impl AppWindow {
             && let Err(error) = self.require_document(space.machine.as_deref())
         { return json!({"error":error}); }
         self.reply = None;
+        self.note_before_command();
         self.dispatch(name, &args, person, window, cx);
+        self.after_command();
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
     }
@@ -3652,8 +3674,11 @@ impl AppWindow {
             "space.next" | "space.prev" => {
                 let n = self.model.spaces.len();
                 if let Some(i) = self.model.active_index().filter(|_| n > 0) {
-                    let j = if name == "space.next" { (i + 1) % n } else { (i + n - 1) % n };
-                    self.model.active = Some(self.model.spaces[j].id.clone());
+                    // Spaces another window shows are skipped.
+                    let step = |k: usize| if name == "space.next" { (i + k) % n } else { (i + n * k - k) % n };
+                    if let Some(j) = (1..n).map(step).find(|&j| !self.space_taken(&self.model.spaces[j].id)) {
+                        self.model.active = Some(self.model.spaces[j].id.clone());
+                    }
                 }
             }
             // ---- tabs
@@ -4288,6 +4313,8 @@ impl AppWindow {
                 }
                 cx.quit();
             }
+            "window.new" => return self.window_new(a, window, cx),
+            "window.close" if a.get("window").is_some() => return self.window_close(a, cx),
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
             // Hiding apps is macOS's (bound natively there).
             "app.hide" | "app.hide_others" | "app.show_all" => return,
@@ -4726,6 +4753,7 @@ impl AppWindow {
                 "ui_font_size": round(settings::ui_font_size()),
                 "space": self.model.active,
                 "tab": self.model.active_tab().map(|c| c.id.clone()),
+                "windows": self.windows_status(),
                 "focused_pane": self.focused_pane,
                 "layout": self.layout_name,
                 "agent": self.shown_agent(),
@@ -4776,7 +4804,7 @@ impl AppWindow {
                         json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms })
                     })
                     .collect();
-                json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
+                json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "window": self.window_of_space(&p.id), "tabs": tabs })
             })
             .collect();
         json!({ "spaces": spaces, "recent": m.recent })
@@ -4817,7 +4845,7 @@ impl AppWindow {
         for id in expired {
             self.close_overlay(&id, window, cx);
         }
-        let active = window.is_window_active();
+        let active = window.is_window_active() || self.extra_active(cx);
         if active != self.window_active {
             self.window_active = active;
             if active {
@@ -5332,6 +5360,9 @@ impl AppWindow {
                     div()
                         .size_full()
                         .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                            if this.focus_in_extra(&id, cx) {
+                                return;
+                            }
                             // Overlay terminals keep their own focus; chrome blocks share the pane focus API.
                             if this.focused_pane.as_deref() != Some(id.as_str())
                                 && (this.model.tab_of(&id).is_some() || terminal_block(this.shown_chrome(), Some(&id)).is_some())
@@ -5351,7 +5382,10 @@ impl AppWindow {
             },
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
-                Some(addr) => match self.agent_view(&n.id, &addr) {
+                // An agent another window shows stays there (one view, one place).
+                Some(addr) => match self.agent_view(&n.id, &addr).filter(|_| {
+                    !self.model.pane_of(&addr).and_then(|p| self.model.space_of(&p)).is_some_and(|s| self.window_of_space(&s.id).is_some())
+                }) {
                     Some(t) => div().size_full().child(shown_terminal(&t.view, cx)).into_any_element(),
                     None => div().into_any_element(),
                 },
@@ -5420,7 +5454,7 @@ impl AppWindow {
                 .when(in_pane, |d| {
                     let id = slot.to_owned();
                     d.on_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                        if this.focused_pane.as_deref() != Some(id.as_str()) {
+                        if !this.focus_in_extra(&id, cx) && this.focused_pane.as_deref() != Some(id.as_str()) {
                             this.model.focus_pane(&id);
                             this.focused_pane = Some(id.clone());
                             this.publish(cx);
@@ -9751,6 +9785,7 @@ export default class Probe extends View {
     }
 
     include!("window/drag_tests.rs");
+    include!("window/extra_tests.rs");
 
     /// The whole path, in a real window: a layout names the toast mod, a
     /// notification opens it with its props, and it can close itself (as one

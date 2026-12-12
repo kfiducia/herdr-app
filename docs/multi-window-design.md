@@ -65,6 +65,13 @@ attached while the app runs (`sync`, "every tab's terminals stay attached"),
 so an extra window just draws the views of its space's selected tab. A space
 is shown in one window at a time, so no view is ever drawn twice.
 
+One GPUI detail this depends on: `WeakEntity::update_in` runs in the
+window that *last drew* the entity. Once an extra window draws the main
+window's views, the main window's background tasks (polling, control
+requests, core events) would run against the extra window, and stop for good
+when it closes. Those tasks go through `AppWindow::in_main`, which always
+uses the main window's handle.
+
 ## How commands pick a window
 
 - **Keys and menu items** in an extra window are forwarded to the main
