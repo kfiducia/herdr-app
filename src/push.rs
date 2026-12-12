@@ -250,7 +250,8 @@ fn apns_post(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)
     }
     let config = curl_config(host, device_token, auth, headers, body)?;
     let mut child = Command::new("/usr/bin/curl")
-        .args(["-sS", "--http2", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}", "-K", "-"])
+        // -q first: ignore ~/.curlrc, which could turn on tracing that logs the token.
+        .args(["-q", "-sS", "--http2", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}", "-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -280,7 +281,8 @@ fn curl_config(host: &str, device_token: &str, auth: &str, headers: &[(&str, &st
         }
         config += &format!("header = \"{name}: {value}\"\n");
     }
-    config += &format!("data-binary = \"{}\"\n", quote_curl(body));
+    // data-raw, not data-binary: a body starting with `@` must never name a local file to upload.
+    config += &format!("data-raw = \"{}\"\n", quote_curl(body));
     Ok(config)
 }
 
@@ -449,7 +451,7 @@ mod tests {
             "header = \"authorization: bearer eyJ.eyJ.sig-_\"\n",
             "header = \"apns-topic: dev.example.herdr\"\n",
             "header = \"apns-priority: 10\"\n",
-            "data-binary = \"{\\\"aps\\\":{\\\"alert\\\":{\\\"title\\\":\\\"Herdr\\\"}},\\\"h\\\":{\\\"box\\\":\\\"a\\\\\\\\b\\\"}}\"\n",
+            "data-raw = \"{\\\"aps\\\":{\\\"alert\\\":{\\\"title\\\":\\\"Herdr\\\"}},\\\"h\\\":{\\\"box\\\":\\\"a\\\\\\\\b\\\"}}\"\n",
         ));
     }
 
