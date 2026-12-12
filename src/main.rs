@@ -23,6 +23,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 mod macos_check;
 mod mods;
+mod presence;
 mod mod_files;
 mod process_cwd;
 mod push;
@@ -236,6 +237,7 @@ fn main() {
                     }
                 }
                 mods::finish_shared();
+                presence::quit();
                 telemetry::quit();
                 let _ = update::apply(update::Apply::Automatic);
                 async {}

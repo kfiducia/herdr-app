@@ -6,6 +6,8 @@
 //! - Each Mac writes when its keyboard or mouse was last used to the document
 //!   `herdr-app-presence` on its own core. A push is skipped while anyone used any Mac this
 //!   core reaches in the last 10 minutes: that Mac's desktop notification covers it.
+//! - A phone with the terminal open (`herdr-mobile-presence`, presence.rs) gets no push about
+//!   it; other phones still do.
 //! - Phones register in the document `herdr-mobile-devices` on each core: an APNs token, its
 //!   environment, and an ML-KEM-1024 notify key. The payload is sealed to that key (wire format
 //!   v1, herdr-mobile Sources/HerdrKit/Push.swift), so Apple only carries ciphertext.
@@ -125,7 +127,7 @@ fn current_core() -> Option<Arc<Core>> {
     CORE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-fn core_name(core: &Core) -> String {
+pub(crate) fn core_name(core: &Core) -> String {
     core.hello.get("core").and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default().to_owned()
 }
 
@@ -143,10 +145,13 @@ pub fn init(core: Arc<Core>) {
                     continue;
                 }
                 start_activity();
-                if let Some(last) = last_input_ms() {
+                // While a window runs, presence.rs writes it, with `updated_ms` from the same
+                // moment; a write of its own here could leave it newer than `updated_ms`.
+                if let Some(last) = last_input_ms().filter(|_| !crate::presence::writes_input()) {
                     // Write when it moved by a minute or more: enough for a 10-minute window.
                     if last >= written + 60_000 {
-                        if let Err(e) = set_doc(&core, PRESENCE_DOC, None, |_| json!({ "last_input_ms": last })) {
+                        // Only this field: keep whatever else is there.
+                        if let Err(e) = set_doc(&core, PRESENCE_DOC, None, |old| crate::presence::merge(old, json!({ "last_input_ms": last }))) {
                             tracing::debug!("push presence: {e}");
                         } else {
                             written = last;
@@ -227,7 +232,13 @@ pub fn on_note(note: &Value) {
         let message = note_message(name, &terminal, &title, &body);
         let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
         let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
+        // A phone with this terminal open shows it already; the others still get the note.
+        let reading = if terminal.is_empty() { HashSet::new() } else { crate::presence::phones_reading(&core, &terminal) };
         for (id, device) in devices.get("value").and_then(Value::as_object).into_iter().flatten() {
+            if reading.contains(id) {
+                tracing::info!("push note to {id}: skipped, that phone has {terminal} open");
+                continue;
+            }
             let sent = (|| -> Result<(), String> {
                 let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
                 let environment = text("environment");
@@ -425,7 +436,13 @@ fn push(core: &Core, config: Option<&Config>, terminal: &str, title: &str, body:
     let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
     let Some(devices) = devices.get("value").and_then(Value::as_object) else { return Ok(()) };
     let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+    // A phone with this terminal open shows it already; the others still get the push.
+    let reading = crate::presence::phones_reading(core, terminal);
     for (id, device) in devices {
+        if reading.contains(id) {
+            tracing::info!("push {terminal} to {id}: skipped, that phone has it open");
+            continue;
+        }
         if let Err(e) = send(config, device, &message, &plain) {
             tracing::warn!("push {terminal} to {id}: {e}");
         }
@@ -1413,7 +1430,7 @@ fn someone_present(core: &Core) -> Option<String> {
 }
 
 /// Reads a document, changes it, and writes it back if nobody wrote it in between.
-fn set_doc(core: &Core, name: &str, on: Option<&str>, change: impl Fn(&Value) -> Value) -> Result<(), String> {
+pub(crate) fn set_doc(core: &Core, name: &str, on: Option<&str>, change: impl Fn(&Value) -> Value) -> Result<(), String> {
     for _ in 0..3 {
         let mut params = json!({ "name": name });
         if let Some(on) = on {
@@ -1429,13 +1446,13 @@ fn set_doc(core: &Core, name: &str, on: Option<&str>, change: impl Fn(&Value) ->
     Err(format!("{name}: kept changing"))
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// When this Mac's keyboard or mouse was last used, ms since the epoch.
 #[cfg(target_os = "macos")]
-fn last_input_ms() -> Option<u64> {
+pub(crate) fn last_input_ms() -> Option<u64> {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
@@ -1445,7 +1462,7 @@ fn last_input_ms() -> Option<u64> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn last_input_ms() -> Option<u64> {
+pub(crate) fn last_input_ms() -> Option<u64> {
     None
 }
 
