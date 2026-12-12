@@ -64,6 +64,8 @@ pub struct EventLines {
 pub struct Pushed {
     /// A layout document changed, or events were missed: read them again.
     pub docs: bool,
+    /// Which documents changed, by name; "" when it can't tell (events were missed).
+    pub doc_names: Vec<String>,
     pub terminals: bool,
 }
 
@@ -143,12 +145,14 @@ impl EventLines {
                     self.seq = p["seq"].as_u64().unwrap_or(self.seq);
                     self.resynced = true;
                     pushed.docs = true;
+                    pushed.doc_names.push(String::new());
                     pushed.terminals = true;
                 }
                 Some("event") if p["seq"].as_u64().is_none_or(|s| s > self.seq) => {
                     self.seq = p["seq"].as_u64().unwrap_or(self.seq);
                     if p["type"] == "doc" {
                         pushed.docs = true;
+                        pushed.doc_names.push(p["data"]["name"].as_str().unwrap_or_default().to_owned());
                     } else {
                         pushed.terminals |= self.apply(p);
                     }

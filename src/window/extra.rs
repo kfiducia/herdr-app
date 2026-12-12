@@ -480,6 +480,13 @@ impl AppWindow {
         self.extras.list.iter().filter_map(|e| e.handle).any(|h| h.is_active(cx).unwrap_or(false))
     }
 
+    /// The terminal with the keyboard in the extra window that has it, when one does.
+    pub(super) fn extra_focused(&self, cx: &mut App) -> Option<Option<String>> {
+        let extra = self.extras.list.iter().find(|e| e.handle.is_some_and(|h| h.is_active(cx).unwrap_or(false)))?;
+        let pane = self.model.space(&extra.space).and_then(|s| s.active_tab()).and_then(|t| t.focused_pane());
+        Some(pane.and_then(|p| self.pane_term(&p)).map(|t| t.address.clone()))
+    }
+
     /// For `herdr-app status`.
     pub(super) fn windows_status(&self) -> Value {
         self.extras.list.iter().map(|e| json!({
