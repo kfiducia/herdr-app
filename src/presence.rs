@@ -42,6 +42,11 @@ const SCREEN_STALE: Duration = Duration::from_secs(2);
 /// Whether any phone is registered (`herdr-mobile-devices`) is checked again this often; with
 /// none, no phone documents are read.
 const PHONES_EVERY: Duration = Duration::from_secs(60);
+/// A phone's clock can be wrong. An entry counts at most this far ahead of this Mac's clock...
+const UNTIL_CAP_MS: u64 = 90_000;
+/// ...and not at all once its `until_ms` has stayed the same this long by this Mac's monotonic
+/// clock: a phone with the terminal open moves it every 20 s.
+const UNCHANGED_FOR: Duration = Duration::from_secs(90);
 /// How long a quitting app waits to say it's gone.
 const QUIT_WAIT: Duration = Duration::from_millis(500);
 
@@ -71,8 +76,10 @@ struct Shared {
     screen: Screen,
     /// When the windows last reported `screen`.
     screen_at: Option<Instant>,
-    /// Terminal address (as this core names it) -> the latest `until_ms` any phone gave it.
+    /// Terminal address (as this core names it) -> the latest `until_ms` any phone gave it,
+    /// capped (`Tracker`).
     phones: HashMap<String, u64>,
+    tracker: Tracker,
     /// A document changed: read the phones' again soon.
     poked: bool,
 }
@@ -161,31 +168,55 @@ fn is_reading(phones: &HashMap<String, u64>, addr: &str, now: u64) -> bool {
     phones.get(addr).is_some_and(|&until| until > now)
 }
 
-/// The terminals a `herdr-mobile-presence` value has open, with their latest `until_ms`,
-/// named as this core names them: `prefix/tN` for another machine's document.
-fn open_terminals(doc: &Value, prefix: Option<&str>) -> Vec<(String, u64)> {
-    let devices = doc.get("devices").and_then(Value::as_object);
-    devices
-        .into_iter()
-        .flatten()
-        .filter_map(|(_, d)| {
-            let terminal = d.get("terminal").and_then(Value::as_str).filter(|t| !t.is_empty() && !t.contains('/'))?;
-            let until = d.get("until_ms").and_then(Value::as_u64)?;
-            Some((prefix.map_or_else(|| terminal.to_owned(), |m| format!("{m}/{terminal}")), until))
-        })
-        .collect()
+/// A phone entry that counts now.
+#[derive(Debug, PartialEq)]
+struct Reading {
+    device: String,
+    /// As the document names it (no machine prefix).
+    terminal: String,
+    /// As this core names it: `machine/tN` for another machine's document.
+    addr: String,
+    /// `until_ms`, at most `UNTIL_CAP_MS` past this Mac's clock when read.
+    until: u64,
+}
+
+/// Each phone entry's `until_ms` and when it last changed, by (machine, device id); "" is this
+/// core. A phone whose clock runs ahead can't silence a terminal for good: its entry is capped,
+/// and dropped once it stops changing.
+#[derive(Default)]
+struct Tracker(HashMap<(String, String), (u64, Instant)>);
+
+impl Tracker {
+    /// The entries of `machine`'s ("" for this core) `herdr-mobile-presence` value that count now.
+    fn observe(&mut self, machine: &str, doc: &Value, now_ms: u64, now: Instant) -> Vec<Reading> {
+        let mut out = Vec::new();
+        let mut present = HashSet::new();
+        for (device, d) in doc.get("devices").and_then(Value::as_object).into_iter().flatten() {
+            let terminal = d.get("terminal").and_then(Value::as_str).filter(|t| !t.is_empty() && !t.contains('/'));
+            let (Some(terminal), Some(until)) = (terminal, d.get("until_ms").and_then(Value::as_u64)) else { continue };
+            present.insert(device.clone());
+            let key = (machine.to_owned(), device.clone());
+            let changed = match self.0.get(&key) {
+                Some((was, at)) if *was == until => *at,
+                _ => now,
+            };
+            self.0.insert(key, (until, changed));
+            let until = until.min(now_ms + UNTIL_CAP_MS);
+            if until > now_ms && now.saturating_duration_since(changed) <= UNCHANGED_FOR {
+                let addr = if machine.is_empty() { terminal.to_owned() } else { format!("{machine}/{terminal}") };
+                out.push(Reading { device: device.clone(), terminal: terminal.to_owned(), addr, until });
+            }
+        }
+        self.0.retain(|(m, d), _| m != machine || present.contains(d));
+        out
+    }
 }
 
 /// The phones (device ids, as in `herdr-mobile-devices`) that have `terminal` open now, from
-/// this core's `herdr-mobile-presence` value: pushes about it skip them.
-pub fn devices_reading(doc: &Value, terminal: &str, now: u64) -> HashSet<String> {
-    doc.get("devices")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter(|(_, d)| d.get("terminal").and_then(Value::as_str) == Some(terminal) && d.get("until_ms").and_then(Value::as_u64).is_some_and(|u| u > now))
-        .map(|(id, _)| id.clone())
-        .collect()
+/// `machine`'s ("" for this core) `herdr-mobile-presence` value: pushes about it skip them.
+pub fn devices_reading(machine: &str, doc: &Value, terminal: &str, now: u64) -> HashSet<String> {
+    let readings = with(|s| s.tracker.observe(machine, doc, now, Instant::now()));
+    readings.into_iter().filter(|r| r.terminal == terminal).map(|r| r.device).collect()
 }
 
 /// `old` with `fields` set over it: whatever else another writer put there stays.
@@ -333,23 +364,23 @@ fn any_phone(core: &Core) -> bool {
 /// Every phone's open terminal, from this core's document and each machine's it reaches.
 fn read_phones(core: &Core) -> HashMap<String, u64> {
     let own = crate::push::core_name(core);
-    let mut docs: Vec<(Option<String>, Value)> = Vec::new();
+    let mut docs: Vec<(String, Value)> = Vec::new();
     if let Ok(d) = core.call_timeout("doc.get", json!({ "name": MOBILE_DOC }), READ_WAIT) {
-        docs.push((None, d.get("value").cloned().unwrap_or(Value::Null)));
+        docs.push((String::new(), d.get("value").cloned().unwrap_or(Value::Null)));
     }
     let machines = core.call_timeout("machine.list", json!({}), READ_WAIT).ok();
     for m in machines.as_ref().and_then(|m| m.get("machines")).and_then(Value::as_array).into_iter().flatten() {
         let Some(name) = m.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != own) else { continue };
         if let Ok(d) = core.call_timeout("doc.get", json!({ "name": MOBILE_DOC, "on": name }), READ_WAIT) {
-            docs.push((Some(name.to_owned()), d.get("value").cloned().unwrap_or(Value::Null)));
+            docs.push((name.to_owned(), d.get("value").cloned().unwrap_or(Value::Null)));
         }
     }
+    let (now_ms, now) = (crate::push::now_ms(), Instant::now());
+    let readings: Vec<Reading> = with(|s| docs.iter().flat_map(|(machine, doc)| s.tracker.observe(machine, doc, now_ms, now)).collect());
     let mut phones = HashMap::new();
-    for (prefix, doc) in &docs {
-        for (addr, until) in open_terminals(doc, prefix.as_deref()) {
-            let latest = phones.entry(addr).or_insert(0u64);
-            *latest = (*latest).max(until);
-        }
+    for r in readings {
+        let latest = phones.entry(r.addr).or_insert(0u64);
+        *latest = (*latest).max(r.until);
     }
     phones
 }
@@ -358,13 +389,17 @@ fn read_phones(core: &Core) -> HashMap<String, u64> {
 mod tests {
     use super::*;
 
+    fn addrs(readings: &[Reading]) -> HashMap<String, u64> {
+        readings.iter().map(|r| (r.addr.clone(), r.until)).collect()
+    }
+
     #[test]
     fn a_phone_reads_a_terminal_until_its_entry_runs_out() {
         let doc = json!({"devices": {
             "A": {"terminal": "t7", "name": "Kyle's iPhone", "until_ms": 2000},
             "B": {"terminal": "t3", "until_ms": 500},
         }});
-        let phones: HashMap<String, u64> = open_terminals(&doc, None).into_iter().collect();
+        let phones = addrs(&Tracker::default().observe("", &doc, 1000, Instant::now()));
         assert!(is_reading(&phones, "t7", 1000));
         assert!(!is_reading(&phones, "t7", 2000), "until_ms is exclusive");
         assert!(!is_reading(&phones, "t3", 1000), "expired");
@@ -374,7 +409,44 @@ mod tests {
     #[test]
     fn another_machines_phones_name_its_terminals_by_machine() {
         let doc = json!({"devices": {"A": {"terminal": "t7", "until_ms": 2000}}});
-        assert_eq!(open_terminals(&doc, Some("studio")), vec![("studio/t7".to_owned(), 2000)]);
+        let r = Tracker::default().observe("studio", &doc, 1000, Instant::now());
+        assert_eq!(r, vec![Reading { device: "A".into(), terminal: "t7".into(), addr: "studio/t7".into(), until: 2000 }]);
+    }
+
+    #[test]
+    fn a_phone_clock_far_ahead_is_capped_at_90_seconds() {
+        let doc = json!({"devices": {"A": {"terminal": "t7", "until_ms": 10_000_000_000u64}}});
+        let phones = addrs(&Tracker::default().observe("", &doc, 1_000, Instant::now()));
+        assert_eq!(phones["t7"], 1_000 + UNTIL_CAP_MS);
+        assert!(is_reading(&phones, "t7", 1_000 + UNTIL_CAP_MS - 1));
+        assert!(!is_reading(&phones, "t7", 1_000 + UNTIL_CAP_MS), "the cache runs out on its own");
+    }
+
+    #[test]
+    fn an_entry_that_stops_changing_for_90_seconds_is_dead() {
+        let far = 10_000_000_000u64;
+        let doc = |until: u64| json!({"devices": {"A": {"terminal": "t7", "until_ms": until}}});
+        let mut t = Tracker::default();
+        let t0 = Instant::now();
+        assert_eq!(t.observe("", &doc(far), 0, t0).len(), 1);
+        // Same value read again and again: still counts for 90 s, then not.
+        assert_eq!(t.observe("", &doc(far), 60_000, t0 + Duration::from_secs(60)).len(), 1);
+        assert_eq!(t.observe("", &doc(far), 90_000, t0 + UNCHANGED_FOR).len(), 1);
+        assert!(t.observe("", &doc(far), 91_000, t0 + UNCHANGED_FOR + Duration::from_secs(1)).is_empty());
+        // A phone that refreshes it every 20 s keeps counting.
+        let mut t = Tracker::default();
+        for i in 0..10u64 {
+            let r = t.observe("", &doc(far + i), i * 20_000, t0 + Duration::from_secs(i * 20));
+            assert_eq!(r.len(), 1, "refresh {i}");
+        }
+        // Entries are tracked per machine and device: another machine's doesn't reset it.
+        let mut t = Tracker::default();
+        t.observe("", &doc(far), 0, t0);
+        t.observe("studio", &doc(far + 1), 0, t0 + Duration::from_secs(80));
+        assert!(t.observe("", &doc(far), 0, t0 + Duration::from_secs(100)).is_empty());
+        // Gone from the document and back: counts afresh.
+        t.observe("", &json!({"devices": {}}), 0, t0 + Duration::from_secs(101));
+        assert_eq!(t.observe("", &doc(far), 0, t0 + Duration::from_secs(102)).len(), 1);
     }
 
     #[test]
@@ -385,9 +457,10 @@ mod tests {
             "C": {"terminal": "x/t1", "until_ms": 2000},
             "D": "nope",
         }});
-        assert!(open_terminals(&doc, None).is_empty());
-        assert!(open_terminals(&Value::Null, None).is_empty());
-        assert!(open_terminals(&json!({"devices": []}), None).is_empty());
+        let mut t = Tracker::default();
+        assert!(t.observe("", &doc, 0, Instant::now()).is_empty());
+        assert!(t.observe("", &Value::Null, 0, Instant::now()).is_empty());
+        assert!(t.observe("", &json!({"devices": []}), 0, Instant::now()).is_empty());
     }
 
     #[test]
@@ -397,9 +470,11 @@ mod tests {
             "B": {"terminal": "t3", "until_ms": 2000},
             "C": {"terminal": "t7", "until_ms": 900},
         }});
-        assert_eq!(devices_reading(&doc, "t7", 1000), HashSet::from(["A".to_owned()]));
-        assert!(devices_reading(&doc, "t7", 2000).is_empty());
-        assert!(devices_reading(&Value::Null, "t7", 0).is_empty());
+        // A machine name of its own: the tracker is shared with other tests.
+        let m = "test-only-the-phone-reading";
+        assert_eq!(devices_reading(m, &doc, "t7", 1000), HashSet::from(["A".to_owned()]));
+        assert!(devices_reading(m, &doc, "t7", 2000).is_empty());
+        assert!(devices_reading(m, &Value::Null, "t7", 0).is_empty());
     }
 
     #[test]
