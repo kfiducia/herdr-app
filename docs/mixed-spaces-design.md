@@ -109,12 +109,30 @@ the terminal keeps running unplaced, like a parked one. Re-adopting from
 Closing a pane whose machine this computer doesn't know is refused (its
 terminal couldn't be ended from here and would run on, placed nowhere);
 closing its tab or space still works and leaves that terminal running.
+Closes never try to kill an unplaced address. Undo-close puts back panes it
+can't check (an unplaced one, or one on a known machine that's offline now)
+rather than dropping them from the home layout; only a terminal that has
+really ended, or one on a machine gone from the list, stays closed.
 Otherwise unchanged code paths: closing ends terminals by address (any machine);
 undo-close keeps them alive and puts the pane back; alerts ring for any
 terminal that has a pane; a borrowed terminal that exits closes its pane via
-the normal check. `terminal.keep` still refuses to place a terminal into a
-space on another machine (it decides by labels and adoption, which stay
-per-machine).
+the normal check. A split onto another machine first needs the home layout
+to be available, like any structural command.
+
+### Known limitations: park and Keep
+
+Not fixed in this version:
+
+- `terminal.park` on a borrowed terminal checks the layout of the terminal's
+  machine, not the space's home: with the home layout unavailable it can still
+  remove the pane, and the change is lost or reverted when the home layout
+  comes back.
+- "Keep" (`terminal.keep`, peek's Keep button) checks that the terminal and the
+  space are on the same machine, so on a screen that can't see the borrowed
+  terminal's pane (the home layout isn't loaded, or it's that machine's own
+  window without the home machine added) Keep can place a borrowed terminal on
+  machine B into one of B's spaces. Two layouts then own one terminal: closing
+  either pane ends it for both.
 
 ## Layout doc changes
 
@@ -130,16 +148,19 @@ For the phone client and other readers of the `herdr-app` document:
   `hello.core.id` (its own) and `machine.list` (`id`, then `name`, then a
   unique `host`); one it can't resolve should show a placeholder and must not
   treat the pane as closed or rewrite it.
-- An older reader sees the prefixed address as a terminal on the home
-  machine that doesn't exist: it fails to attach (so it can't show a wrong
-  terminal). An older *app* may then drop that pane from the layout when its
-  closed-check gets `not_found`. The terminal keeps running (core keep),
-  unplaced. Mixed-version fleets should update before using mixed tabs.
+- An older reader takes the prefixed address as an ordinary machine-qualified
+  address. Cores accept a core id as a machine prefix (checked on the live
+  cores), so it can't show a wrong terminal: an older app usually shows a blank
+  pane there (it doesn't know the terminal as listed under that prefix) and
+  drops the pane only when that terminal has really ended, as for any pane.
+  It doesn't drop it for everyone while the terminal runs. Updating every
+  computer before using mixed tabs is still the safe path.
 
 ## Deferred
 
 - Re-adopting a borrowed terminal from `herdr.home` when the pane is lost.
-- `terminal.keep` / peek "Keep" into a space on another machine.
+- `terminal.keep` / peek "Keep" into a space on another machine, and the park
+  and Keep limitations above.
 - Moving an existing pane between machines (it can't move: a terminal stays
   where it runs); dragging panes between spaces of different homes.
 - A machine badge in the pane header (the address already shows
