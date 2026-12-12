@@ -17,7 +17,7 @@ keep repo A's agents on the left monitor and repo B's on the right. All windows
 use the same core session, so terminals keep running and nothing is restarted
 when a space moves between windows. One Dock icon, one settings file.
 
-- **Cmd-N** (macOS) opens a new window with a new space, its shell started in
+- **Cmd-Shift-N** (macOS) opens a new window with a new space, its shell started in
   the folder you're in. `herdr-app do window.new` does the same;
   `window.new --space <id>` opens an existing space in its own window.
 - A space is shown in one window at a time. Selecting a space that another
@@ -102,11 +102,11 @@ is dropped. Quitting does not count as closing (windows reopen next start).
 
 ## Scope of this PR
 
-- Extra windows per space, same core session; Cmd-N / `window.new`,
+- Extra windows per space, same core session; Cmd-Shift-N / `window.new`,
   `window.close`, restore on restart; keys, clicks, divider drags in them.
-- macOS default keys: Cmd-N becomes `window.new`, `space.new` moves to
-  Cmd-Shift-N (the old defaults stay in `src/keys/shipped/` so untouched
-  keys files upgrade). Linux/Windows keep their keys; `window.new` is in the
+- macOS default keys: Cmd-N stays `space.new` (Kyle's call), and
+  Cmd-Shift-N opens a window (the old defaults stay in `src/keys/shipped/`
+  so untouched keys files upgrade). Linux/Windows keep their keys; `window.new` is in the
   palette.
 
 ## Deferred

@@ -914,7 +914,7 @@ The main ones:
   explicitly forget the old identity and pair again with the same name and target.
   Other unreachable machines don't offer this.
 - Window: `window.minimize`, `window.maximize` (or back), `window.close`.
-- More windows: `window.new` (Cmd-N on macOS) opens another window showing
+- More windows: `window.new` (Cmd-Shift-N on macOS) opens another window showing
   one space: `{space}` for an existing one, else a new space (`name`,
   `folder`, as space.new). A space is shown in one window at a time: selecting
   one another window shows brings that window forward, and `space.next` skips
