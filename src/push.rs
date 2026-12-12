@@ -776,7 +776,9 @@ enum Next {
 
 /// Whether an activity gets `counts` now: on change only, at most every 30 s, except at once
 /// when more agents need you. Changes go at priority 10, so a locked phone shows them now
-/// rather than when iOS gets round to it (the 30 s gap keeps them inside Apple's budget). Once the counts have all been zero since
+/// rather than when iOS gets round to it. Apple budgets priority-10 Live Activity pushes (the
+/// app doesn't ask for frequent updates) and throttles silently, the reply still 200: if updates
+/// start lagging, send only the more-need-you ones at 10 again, or widen the 30 s gap. Once the counts have all been zero since
 /// `zero_since` for 2 minutes, it's ended, and an ended activity's token gets nothing more (a
 /// new activity comes with a new token). Only a push can end it while the phone is in the
 /// background. Unchanged non-zero counts go again every 10 minutes (priority 5), with a fresh
