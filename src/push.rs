@@ -157,6 +157,11 @@ pub fn on_note(note: &Value) {
         {
             return Ok(());
         }
+        let allowed = NOTE_THROTTLE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(NoteThrottle::default).allow(&terminal, &title, Instant::now());
+        if !allowed {
+            tracing::debug!("push note: dropped, too many ({terminal:?}, {title:?})");
+            return Ok(());
+        }
         let name = core.hello.get("core").and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default();
         let message = note_message(name, &terminal, &title, &body);
         let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
@@ -221,6 +226,35 @@ fn note_message(this_core: &str, terminal: &str, title: &str, body: &str) -> Val
     json!({ "core": core, "terminal": terminal, "title": cut(title, NOTE_TITLE), "body": cut(body, NOTE_BODY), "state": "note", "turn": 0 })
 }
 
+/// Notes pushed lately: a script posting in a loop mustn't flood the phone.
+static NOTE_THROTTLE: Mutex<Option<NoteThrottle>> = Mutex::new(None);
+/// One push per (terminal, title) in this long, and at most `NOTE_PER_MINUTE` a minute in all.
+const NOTE_REPEAT: Duration = Duration::from_secs(30);
+const NOTE_PER_MINUTE: usize = 10;
+
+#[derive(Default)]
+struct NoteThrottle {
+    last: HashMap<(String, String), Instant>,
+    recent: std::collections::VecDeque<Instant>,
+}
+
+impl NoteThrottle {
+    /// Whether a note may be pushed `now`; counts it if so.
+    fn allow(&mut self, terminal: &str, title: &str, now: Instant) -> bool {
+        self.last.retain(|_, at| now.saturating_duration_since(*at) < NOTE_REPEAT);
+        while self.recent.front().is_some_and(|at| now.saturating_duration_since(*at) >= Duration::from_secs(60)) {
+            self.recent.pop_front();
+        }
+        let key = (terminal.to_owned(), title.to_owned());
+        if self.last.contains_key(&key) || self.recent.len() >= NOTE_PER_MINUTE {
+            return false;
+        }
+        self.last.insert(key, now);
+        self.recent.push_back(now);
+        true
+    }
+}
+
 /// APNs refuses a payload over 4 KB, and the ML-KEM ciphertext alone takes about 2.1 KB of it.
 const APNS_MAX: usize = 4096;
 const NOTE_TITLE: usize = 120;
@@ -257,6 +291,24 @@ mod note_tests {
         assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("t7")));
         let m = note_message("studio", "", "x", "");
         assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("")), "about no terminal");
+    }
+
+    #[test]
+    fn notes_are_pushed_once_per_terminal_and_title_per_30_s_and_ten_a_minute() {
+        let mut t = NoteThrottle::default();
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        assert!(t.allow("t7", "Review ready", at(0)));
+        assert!(!t.allow("t7", "Review ready", at(29)), "the same note again within 30 s");
+        assert!(t.allow("t7", "Chat down", at(29)), "another title");
+        assert!(t.allow("t8", "Review ready", at(29)), "another terminal");
+        assert!(t.allow("t7", "Review ready", at(30)), "30 s later");
+        // Four so far; six more fit in the minute, the eleventh doesn't.
+        for i in 0..6 {
+            assert!(t.allow("", &format!("job {i}"), at(40)));
+        }
+        assert!(!t.allow("", "job 6", at(40)), "ten a minute in all");
+        assert!(t.allow("", "job 6", at(61)), "the first ones aged out");
     }
 
     #[test]
