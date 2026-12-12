@@ -33,6 +33,11 @@ const HEARTBEAT: Duration = Duration::from_secs(60);
 /// document changed.
 const MOBILE_EVERY: Duration = Duration::from_secs(5);
 const MOBILE_GAP: Duration = Duration::from_secs(1);
+/// The windows report every 400 ms; a screen not reported for this long (the app hung or is
+/// going away) no longer has the keyboard.
+const SCREEN_STALE: Duration = Duration::from_secs(2);
+/// How long a quitting app waits to say it's gone.
+const QUIT_WAIT: Duration = Duration::from_millis(500);
 
 /// What the windows show, as `AppWindow::poll` sees it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -58,6 +63,8 @@ impl Screen {
 struct Shared {
     core: Option<Arc<Core>>,
     screen: Screen,
+    /// When the windows last reported `screen`.
+    screen_at: Option<Instant>,
     /// Terminal address (as this core names it) -> the latest `until_ms` any phone gave it.
     phones: HashMap<String, u64>,
     /// A document changed: read the phones' again soon.
@@ -79,6 +86,7 @@ pub fn note_screen(core: &Arc<Core>, screen: Screen) {
             s.core = Some(core.clone());
         }
         s.screen = screen;
+        s.screen_at = Some(Instant::now());
     });
     // Tests open windows on fake cores that record every call: they mustn't see these.
     if cfg!(test) {
@@ -87,6 +95,28 @@ pub fn note_screen(core: &Arc<Core>, screen: Screen) {
     STARTED.get_or_init(|| {
         std::thread::Builder::new().name("presence".into()).spawn(run).ok();
     });
+}
+
+/// `screen` as of `now`: one the windows stopped reporting no longer has the keyboard, so
+/// `active` drops when polling stops.
+fn current(screen: &Screen, at: Option<Instant>, now: Instant) -> Screen {
+    let fresh = at.is_some_and(|at| now.saturating_duration_since(at) < SCREEN_STALE);
+    Screen { key: screen.key && fresh, ..screen.clone() }
+}
+
+/// The app is quitting: say this Mac is no longer active, best effort and briefly.
+pub fn quit() {
+    let Some(core) = with(|s| s.core.clone()) else { return };
+    if cfg!(test) || STARTED.get().is_none() {
+        return;
+    }
+    let params = json!({ "name": APP_DOC });
+    let Ok(current) = core.call_timeout("doc.get", params, QUIT_WAIT) else { return };
+    let value = merge(current.get("value").unwrap_or(&Value::Null), json!({ "active": false, "focused": null, "visible": [], "updated_ms": crate::push::now_ms() }));
+    let version = current.get("version").cloned().unwrap_or(json!(0));
+    if let Err(e) = core.call_timeout("doc.set", json!({ "name": APP_DOC, "version": version, "value": value }), QUIT_WAIT) {
+        tracing::debug!("presence on quit: {e}");
+    }
 }
 
 /// A document changed on some core: a phone may have opened or left a terminal.
@@ -183,7 +213,7 @@ fn run() {
     let mut retry_at: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let (core, screen, poked) = with(|s| (s.core.clone(), s.screen.clone(), s.poked));
+        let (core, screen, poked) = with(|s| (s.core.clone(), current(&s.screen, s.screen_at, Instant::now()), s.poked));
         let Some(core) = core else { continue };
         // A new core (the app reconnected) gets the whole value at once.
         if !written_to.as_ref().is_some_and(|c| Arc::ptr_eq(c, &core)) {
@@ -291,6 +321,18 @@ mod tests {
         assert_eq!(Screen::new(Some("studio/t2".into()), visible.clone(), true).focused.as_deref(), Some("studio/t2"));
         assert_eq!(Screen::new(Some("t9".into()), visible.clone(), true).focused, None, "hidden behind Fleet or a mod layout");
         assert_eq!(Screen::new(Some("t1".into()), BTreeSet::new(), true).focused, None);
+    }
+
+    #[test]
+    fn a_screen_the_windows_stopped_reporting_loses_the_keyboard() {
+        let screen = Screen::new(Some("t1".into()), ["t1".to_owned()].into(), true);
+        let t0 = Instant::now();
+        assert!(current(&screen, Some(t0), t0 + Duration::from_millis(1_900)).key);
+        assert!(!current(&screen, Some(t0), t0 + SCREEN_STALE).key);
+        assert!(!current(&screen, None, t0).key, "never reported");
+        assert_eq!(current(&screen, Some(t0), t0 + SCREEN_STALE).focused.as_deref(), Some("t1"));
+        let f = fields("m", &current(&screen, Some(t0), t0 + SCREEN_STALE), None, 0);
+        assert!(!f.active);
     }
 
     #[test]

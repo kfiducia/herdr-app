@@ -237,6 +237,7 @@ fn main() {
                     }
                 }
                 mods::finish_shared();
+                presence::quit();
                 telemetry::quit();
                 let _ = update::apply(update::Apply::Automatic);
                 async {}
