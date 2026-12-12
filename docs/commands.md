@@ -93,13 +93,14 @@ Rename a tab (asks the person when no name; an empty name: called by its number 
 
 ## `tab.move`
 
-Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping.
+Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping. With space: into that space on the same machine (at index, default last), keeping its name, splits and running terminals; the shown tab is followed there, and a space left empty closes.
 
 | Argument | Required |
 |---|---|
 | `id` | no |
 | `index` | no |
 | `by` | no |
+| `space` | no |
 
 ## `pane.split`
 
@@ -649,11 +650,23 @@ Show all apps (macOS).
 
 No arguments.
 
+## `window.new`
+
+Open another window showing one space: an existing one (space; one another window shows comes to the front instead), else a new space (name, folder, as space.new). A space is shown in one window at a time. Answers {window, space}.
+
+| Argument | Required |
+|---|---|
+| `space` | no |
+| `name` | no |
+| `folder` | no |
+
 ## `window.close`
 
-Close the window (on Linux, quits).
+Close a window: another window by id (`herdr-app status` lists them; its space goes back to the main window, its terminals keep running), by default the one the key was pressed in. The main window: on Linux, quits.
 
-No arguments.
+| Argument | Required |
+|---|---|
+| `window` | no |
 
 ## `window.minimize`
 

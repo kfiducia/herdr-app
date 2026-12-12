@@ -51,6 +51,12 @@ herdr-app do agent.focus --terminal t7
 herdr-app do agent.select --index 3
 ```
 
+To give a space a window of its own (one per monitor, say), with the same
+terminals: `herdr-app do window.new --space <id>`; without `--space` it
+opens a new space there. `herdr-app status` lists the windows and
+`window.close --window w2` closes one. Commands from a script still act on
+the main window.
+
 `agent.select` uses the same navigation order as `agent.next` (1 = first).
 In `keys.json`, `agent.select:3` selects the third agent in that order.
 
@@ -94,6 +100,15 @@ the same tab. Give `direction` or `target`, not both. Focus stays with the same 
 
 ```sh
 herdr-app do pane.swap '{"pane":"p12","target":"p14"}'
+```
+
+`tab.move {id?, space, index?}` moves a tab into another space on the same machine
+(index 1 = first, default last). It is the same tab: its name, splits and running
+terminals (keep included) come along. A space on another machine is refused. The
+shown tab is followed into its new space; a space left without tabs closes.
+
+```sh
+herdr-app do tab.move '{"id":"tb3","space":"sp2","index":1}'
 ```
 
 `terminal.send_key {keys, terminal?}` sends one key such as `ctrl-b` in keys.json

@@ -800,6 +800,11 @@ The main ones:
   in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
   closes its space and asks first unless confirmed),
   `tab.rename {id?, name}` ("": its number again), `tab.move {id?, index | by}` (by: places left (-) or right (+), skipping settled tabs as `tab.next` does, wrapping),
+  `tab.move {id?, space, index?}` (into another space on the same machine, index default
+  last: the same tab with its name, splits and running terminals, keep included; a space
+  on another machine is refused; the shown tab is followed there; a space left without
+  tabs closes). In the main layout, a tab's menu has Move to space, and a tab dragged
+  from the tab bar onto a space in the sidebar moves there,
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
@@ -922,6 +927,16 @@ The main ones:
   explicitly forget the old identity and pair again with the same name and target.
   Other unreachable machines don't offer this.
 - Window: `window.minimize`, `window.maximize` (or back), `window.close`.
+- More windows: `window.new` (Cmd-Shift-N on macOS) opens another window showing
+  one space: `{space}` for an existing one, else a new space (`name`,
+  `folder`, as space.new). A space is shown in one window at a time: selecting
+  one another window shows brings that window forward, and `space.next` skips
+  it. Keys pressed in a window act on its space. `window.close {window}`
+  closes one (its space goes back to the main window; terminals keep
+  running). `herdr-app status` lists `windows`, `ls` gives each space's
+  `window`, mods read `spaces()[i].window` (absent: the main window). Extra
+  windows reopen on the next start (`windows.json`). They draw a plain tab
+  row, not the layout's mods, and dialogs open in the main window.
 - macOS: `app.quit`, `app.hide`, `app.hide_others`, `app.show_all`.
 
 When the user runs a command without a required name (a key, a click), Herdr
