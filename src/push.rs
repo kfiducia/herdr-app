@@ -18,6 +18,14 @@
 //! ```
 //! `p8` paths are relative to the config folder; the APNs auth token (ES256, Apple's only
 //! choice) authenticates this Mac to Apple and protects nothing in the payload.
+//!
+//! The push relay (herdr-mobile `relay/`): a phone registered with it writes
+//! `relay: {"url": "https://…workers.dev", "send_token": "…"}` into its device record. Pushes to
+//! that phone go to `POST {url}/v1/push` with the token instead of to APNs, so a Mac with no
+//! `push.json` (no APNs keys) still pushes; pushes are on when `push.json` exists or any phone
+//! has a relay entry. Only `https://` hosts under `.workers.dev` get the token, since anyone who
+//! can write the devices doc could otherwise point it elsewhere; `push.json` may list more hosts
+//! in `"relay_hosts": ["…"]` (for testing a relay elsewhere).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -82,14 +90,17 @@ static TOKENS: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(No
 /// The Live Activity sender's inbox: the counts, each time they change.
 static ACTIVITY: OnceLock<Mutex<(mpsc::Sender<Counts>, Option<Counts>)>> = OnceLock::new();
 
-#[derive(serde::Deserialize, Clone)]
+#[derive(serde::Deserialize, Clone, Debug, PartialEq)]
 struct Config {
     team: String,
     topic: String,
     keys: HashMap<String, KeyConfig>,
+    /// Relay hosts allowed besides `*.workers.dev` (exact names).
+    #[serde(default)]
+    relay_hosts: Vec<String>,
 }
 
-#[derive(serde::Deserialize, Clone)]
+#[derive(serde::Deserialize, Clone, Debug, PartialEq)]
 struct KeyConfig {
     key_id: String,
     p8: String,
@@ -118,18 +129,20 @@ fn core_name(core: &Core) -> String {
     core.hello.get("core").and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default().to_owned()
 }
 
-/// Starts publishing this Mac's presence and the Live Activity sender, if pushes are configured.
+/// Starts publishing this Mac's presence and the Live Activity sender, once pushes are on
+/// (`pushes_on`: `push.json`, or a phone with a relay entry, which can appear later).
 pub fn init(core: Arc<Core>) {
-    if config().is_none() {
-        return;
-    }
     *CORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(core.clone());
-    start_activity();
     std::thread::Builder::new()
         .name("push-presence".into())
         .spawn(move || {
             let mut written = 0u64;
             loop {
+                if !pushes_on(&core) {
+                    std::thread::sleep(Duration::from_secs(30));
+                    continue;
+                }
+                start_activity();
                 if let Some(last) = last_input_ms() {
                     // Write when it moved by a minute or more: enough for a 10-minute window.
                     if last >= written + 60_000 {
@@ -164,13 +177,16 @@ pub fn on_toast(note: &Value) {
     if terminal.contains('/') {
         return;
     }
-    let (Some(core), Some(config)) = (current_core(), config()) else { return };
+    let Some(core) = current_core() else { return };
     let title = note.get("title").and_then(Value::as_str).unwrap_or("Herdr").to_owned();
     let body = note.get("body").and_then(Value::as_str).unwrap_or_default().to_owned();
     std::thread::Builder::new()
         .name("push-send".into())
         .spawn(move || {
-            if let Err(e) = push(&core, &config, &terminal, &title, &body) {
+            if !pushes_on(&core) {
+                return;
+            }
+            if let Err(e) = push(&core, config().as_ref(), &terminal, &title, &body) {
                 tracing::warn!("push {terminal}: {e}");
             }
         })
@@ -184,11 +200,15 @@ pub fn on_note(note: &Value) {
     if note.get("system").and_then(Value::as_bool) == Some(false) {
         return;
     }
-    let (Some(core), Some(config)) = (current_core(), config()) else { return };
+    let Some(core) = current_core() else { return };
     let text = |k: &str| note.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
     let terminal = note.get("action").and_then(|a| a.get("args")?.get("terminal")?.as_str()).unwrap_or_default().to_owned();
     let (title, body) = (text("title"), text("body"));
     let send_all = move || -> Result<(), String> {
+        if !pushes_on(&core) {
+            return Ok(());
+        }
+        let config = config();
         if let Some(who) = someone_present(&core) {
             tracing::info!("push note: skipped, {who} is in use");
             return Ok(());
@@ -211,6 +231,13 @@ pub fn on_note(note: &Value) {
             let sent = (|| -> Result<(), String> {
                 let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
                 let environment = text("environment");
+                let config = match route(device, config.as_ref())? {
+                    Route::Relay { url, send_token } => {
+                        let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
+                        return relay_post(&url, &send_token, &relay_alert_body(&note_payload(&message, &ct, &sealed), ""));
+                    }
+                    Route::Direct(config) => config,
+                };
                 let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
                 let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
                 let payload = note_payload(&message, &ct, &sealed);
@@ -221,7 +248,7 @@ pub fn on_note(note: &Value) {
                 let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
                 let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
                 let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
-                apns_post(host, text("token"), &auth_token(&config, key)?, &headers, &payload.to_string())
+                apns_post(host, text("token"), &auth_token(config, key)?, &headers, &payload.to_string())
             })();
             if let Err(e) = sent {
                 tracing::warn!("push note to {id}: {e}");
@@ -366,7 +393,7 @@ mod note_tests {
     }
 }
 
-fn push(core: &Core, config: &Config, terminal: &str, title: &str, body: &str) -> Result<(), String> {
+fn push(core: &Core, config: Option<&Config>, terminal: &str, title: &str, body: &str) -> Result<(), String> {
     if let Some(who) = someone_present(core) {
         tracing::info!("push {terminal}: skipped, {who} is in use");
         return Ok(());
@@ -815,6 +842,9 @@ enum Outcome {
     /// 400 BadTopic / TopicDisallowed: this Mac's APNs setup is wrong, not the token, so it isn't
     /// retired, but it's tried only every `ACTIVITY_SETUP_RETRY_MS` until the setup is fixed.
     Retry { ms: u64 },
+    /// The relay has no activity token for the phone yet (409 `no_activity`): as if the device
+    /// record had none, looked at again after `RELAY_NO_ACTIVITY_RETRY_MS`.
+    NoActivity,
 }
 
 /// How long a Live Activity push waits after APNs said this Mac's own setup (its topic) is wrong.
@@ -882,11 +912,13 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
         // Say this Mac sends pushes, for the other Macs' `activity_sender`.
         if now_ms().saturating_sub(alive) >= ALIVE_EVERY_MS
             && let Some(core) = current_core()
+            && pushes_on(&core)
             && set_doc(&core, SENDER_DOC, None, |_| json!({ "core": core_name(&core), "alive_ms": now_ms() })).is_ok()
         {
             alive = now_ms();
         }
-        let (Some(counts), Some(core), Some(config)) = (latest, current_core(), config()) else { continue };
+        let (Some(counts), Some(core)) = (latest, current_core()) else { continue };
+        let config = config();
         if elected.is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
             let me = activity_sender(&core);
             match (elected.map(|(was, _)| was), me) {
@@ -910,6 +942,12 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
             if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
                 continue;
             }
+            let Ok(route) = route(device, config.as_ref()) else { continue };
+            // Through the relay, a new send token (rotated, or the phone re-registered) starts afresh.
+            let token = &match &route {
+                Route::Relay { send_token, .. } => format!("{token} {send_token}"),
+                Route::Direct(_) => token.to_owned(),
+            };
             running.insert(token.to_owned());
             if dead.contains(token) {
                 continue;
@@ -924,9 +962,15 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                 Next::Send { priority } => (priority, false),
                 Next::End => (5, true),
             };
-            let answer = send_activity(&config, device, token, counts, now, priority, end);
-            let phone_topic = device.get("topic").and_then(Value::as_str).is_some();
-            match outcome(&answer, phone_topic) {
+            let (outcome, answer) = match &route {
+                Route::Relay { url, send_token } => relay_activity(url, send_token, counts, now, priority, end),
+                Route::Direct(config) => {
+                    let answer = send_activity(config, device, token, counts, now, priority, end);
+                    let phone_topic = device.get("topic").and_then(Value::as_str).is_some();
+                    (outcome(&answer, phone_topic), format!("{answer:?}"))
+                }
+            };
+            match outcome {
                 Outcome::Delivered => {
                     failed.remove(token);
                     sent.insert(token.to_owned(), Sent { counts, at_ms: now, ended: end });
@@ -936,14 +980,20 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                         tracing::info!("live activity to {id} updated: {} need you, {} working, {} done", counts.needs_you, counts.working, counts.done);
                     }
                 }
+                Outcome::NoActivity => {
+                    tracing::debug!("live activity to {id}: the relay has no activity token yet; looking again in a minute");
+                    let at = now + RELAY_NO_ACTIVITY_RETRY_MS;
+                    failed.insert(token.to_owned(), at);
+                    due = Some(due.map_or(at, |d| d.min(at)));
+                }
                 Outcome::Dead => {
-                    tracing::info!("live activity to {id}: its token is gone ({answer:?}); waiting for a new one");
+                    tracing::info!("live activity to {id}: its token is gone ({answer}); waiting for a new one");
                     failed.remove(token);
                     sent.remove(token);
                     dead.insert(token.to_owned());
                 }
                 Outcome::Retry { ms } => {
-                    tracing::warn!("live activity to {id}: {answer:?}; trying again in {} s", ms / 1000);
+                    tracing::warn!("live activity to {id}: {answer}; trying again in {} s", ms / 1000);
                     let at = now + ms;
                     failed.insert(token.to_owned(), at);
                     due = Some(due.map_or(at, |d| d.min(at)));
@@ -967,15 +1017,230 @@ fn send_activity(config: &Config, device: &Value, token: &str, counts: Counts, n
     apns_answer(host, token, &auth_token(config, key)?, &headers, &body.to_string())
 }
 
+// ---- The push relay (herdr-mobile `relay/`): `POST {url}/v1/push` with a phone's send token.
+
+/// Whether pushes are on, looked up at most once a minute: `push.json` exists, or a phone in
+/// this core's devices doc has a relay entry.
+static ON: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+const ON_FOR: Duration = Duration::from_secs(60);
+/// The relay has no activity token for a phone: look again this much later.
+const RELAY_NO_ACTIVITY_RETRY_MS: u64 = 60_000;
+/// A 429 without a usable `Retry-After` waits this long; one with it at most `RELAY_RETRY_MAX_MS`
+/// (the relay's longest window is an hour).
+const RELAY_RETRY_DEFAULT_MS: u64 = 60_000;
+const RELAY_RETRY_MAX_MS: u64 = 60 * 60 * 1000;
+/// The longest `thread` the relay takes.
+const RELAY_THREAD_MAX: usize = 64;
+
+fn pushes_on(core: &Core) -> bool {
+    if config().is_some() {
+        return true;
+    }
+    let mut on = ON.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((was, at)) = *on
+        && at.elapsed() < ON_FOR
+    {
+        return was;
+    }
+    let now = core.call("doc.get", json!({ "name": DEVICES_DOC })).ok().is_some_and(|d| push_enabled(false, d.get("value").unwrap_or(&Value::Null)));
+    *on = Some((now, Instant::now()));
+    now
+}
+
+/// Pushes are on with `push.json`, or when any phone in the devices doc has a relay entry.
+fn push_enabled(has_config: bool, devices: &Value) -> bool {
+    has_config || devices.as_object().is_some_and(|d| d.values().any(|device| device.get("relay").is_some_and(|r| r.is_object())))
+}
+
+/// How one phone is pushed.
+#[derive(Clone, Debug, PartialEq)]
+enum Route<'a> {
+    /// Through the relay: its checked base URL (`https://host`) and the phone's send token.
+    Relay { url: String, send_token: String },
+    /// Straight to APNs with this Mac's keys.
+    Direct(&'a Config),
+}
+
+/// The relay when the phone has a usable relay entry, else APNs when this Mac has `push.json`.
+/// A relay entry that fails the checks falls back to APNs (no token leaves this Mac).
+fn route<'a>(device: &Value, config: Option<&'a Config>) -> Result<Route<'a>, String> {
+    let extra = config.map_or(&[][..], |c| c.relay_hosts.as_slice());
+    let relay = device.get("relay").filter(|r| !r.is_null()).map(|relay| {
+        let url = relay_base(relay.get("url").and_then(Value::as_str).unwrap_or_default(), extra)?;
+        let send_token = relay.get("send_token").and_then(Value::as_str).unwrap_or_default();
+        if !send_token_ok(send_token) {
+            return Err("relay send token is missing or has unexpected characters".to_owned());
+        }
+        Ok(Route::Relay { url, send_token: send_token.to_owned() })
+    });
+    match (relay, config) {
+        (Some(Ok(relay)), _) => Ok(relay),
+        (Some(Err(e)), Some(config)) => {
+            tracing::warn!("push: ignoring the phone's relay entry ({e}); sending straight to APNs");
+            Ok(Route::Direct(config))
+        }
+        (Some(Err(e)), None) => Err(e),
+        (None, Some(config)) => Ok(Route::Direct(config)),
+        (None, None) => Err("no relay entry, and no push.json for APNs".into()),
+    }
+}
+
+/// A relay URL from the devices doc, which any herdr client can write: `https://<host>` (a
+/// trailing `/` allowed; no path, port, query or credentials), where the host is under
+/// `.workers.dev` or listed in `push.json`'s `relay_hosts`. So the send token only goes where
+/// the relay can be.
+fn relay_base(url: &str, extra_hosts: &[String]) -> Result<String, String> {
+    let rest = url.strip_prefix("https://").ok_or("relay url is not https://")?;
+    let host = rest.strip_suffix('/').unwrap_or(rest).to_ascii_lowercase();
+    let labels_ok = !host.is_empty() && host.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    if !labels_ok {
+        return Err("relay url must be https://<host> alone".into());
+    }
+    let workers = host.strip_suffix(".workers.dev").is_some_and(|sub| !sub.is_empty());
+    if !workers && !extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+        return Err(format!("relay host {host} is not under .workers.dev nor in push.json's relay_hosts"));
+    }
+    Ok(format!("https://{host}"))
+}
+
+/// A send token is base64url (32 random bytes); anything else could break out of curl's config.
+fn send_token_ok(token: &str) -> bool {
+    (16..=512).contains(&token.len()) && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The relay's alert body for an APNs alert payload built here (`aps` and the sealed `h`): the
+/// relay builds `aps` itself, so only the sealed message, category and thread go.
+fn relay_alert_body(payload: &Value, category: &str) -> Value {
+    let thread: String = payload["aps"]["thread-id"].as_str().unwrap_or_default().chars().take(RELAY_THREAD_MAX).collect();
+    json!({ "kind": "alert", "sealed": payload["h"], "category": category, "thread": thread, "priority": 10 })
+}
+
+/// The relay's body for a Live Activity update or end (`activity_request`'s, in the relay's words).
+fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool) -> Value {
+    let now = now_ms / 1000;
+    let count = |n: u32| n.min(10_000);
+    let mut body = json!({
+        "kind": "activity",
+        "event": if end { "end" } else { "update" },
+        "content_state": {
+            "needsYou": count(counts.needs_you),
+            "working": count(counts.working),
+            "done": count(counts.done),
+            "top": null,
+            "updatedMs": now_ms,
+        },
+        "stale_date": now + ACTIVITY_STALE_S,
+        "priority": priority,
+    });
+    if end {
+        body["dismissal_date"] = json!(now + ACTIVITY_DISMISS_S);
+    }
+    body
+}
+
+/// What the relay answered: HTTP status, `Retry-After`, body.
+#[derive(Debug, Clone, PartialEq)]
+struct RelayAnswer {
+    status: u16,
+    retry_after: Option<String>,
+    body: String,
+}
+
+/// Sends one alert through the relay.
+fn relay_post(url: &str, send_token: &str, body: &Value) -> Result<(), String> {
+    let answer = relay_answer(url, send_token, &body.to_string())?;
+    match answer.status {
+        200 => Ok(()),
+        status => Err(format!("the relay answered {status}: {}", answer.body.trim())),
+    }
+}
+
+/// Sends one Live Activity push through the relay: what it means, and the answer to log.
+fn relay_activity(url: &str, send_token: &str, counts: Counts, now: u64, priority: u8, end: bool) -> (Outcome, String) {
+    let answer = relay_answer(url, send_token, &relay_activity_body(counts, now, priority, end).to_string());
+    (relay_outcome(&answer), format!("{answer:?}"))
+}
+
+/// The relay's answer for a Live Activity push, as `Outcome`: 200 delivered; 410 or `gone`
+/// (APNs refused the token) and 401 (the send token was revoked or rotated) dead; 429 after its
+/// `Retry-After`; 409 `no_activity` as no token; an APNs refusal passed on (`{"apns": …}`) as
+/// APNs's own would be (the relay's topic, not the phone's); anything else after the gap.
+fn relay_outcome(answer: &Result<RelayAnswer, String>) -> Outcome {
+    let Ok(answer) = answer else { return Outcome::Retry { ms: ACTIVITY_GAP_MS } };
+    let body = serde_json::from_str::<Value>(&answer.body).unwrap_or(Value::Null);
+    let error = body.get("error").and_then(Value::as_str);
+    match (answer.status, error) {
+        (200, _) => Outcome::Delivered,
+        (410 | 401, _) | (_, Some("gone")) => Outcome::Dead,
+        (429, _) => Outcome::Retry { ms: retry_after_ms(answer.retry_after.as_deref()) },
+        (409, Some("no_activity")) => Outcome::NoActivity,
+        _ => match body.get("apns").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok()).filter(|&s| s != 200) {
+            Some(apns) => outcome(&Ok((apns, answer.body.clone())), false),
+            None => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+        },
+    }
+}
+
+/// `Retry-After` in seconds, as ms: at least a second, at most an hour; missing or a date, a minute.
+fn retry_after_ms(header: Option<&str>) -> u64 {
+    header
+        .and_then(|h| h.trim().parse::<u64>().ok())
+        .map_or(RELAY_RETRY_DEFAULT_MS, |s| s.saturating_mul(1000).clamp(1000, RELAY_RETRY_MAX_MS))
+}
+
+/// POST one body to `{url}/v1/push`. As with `apns_answer`, the send token and body reach curl
+/// as a config on stdin, never as arguments; only https is allowed and no redirect is followed.
+fn relay_answer(url: &str, send_token: &str, body: &str) -> Result<RelayAnswer, String> {
+    let config = relay_curl_config(url, send_token, body)?;
+    let mut child = Command::new("/usr/bin/curl")
+        // -q first: ignore ~/.curlrc, which could turn on tracing that logs the token.
+        .args(["-q", "-sS", "--proto", "=https", "--max-time", "15", "-w", "\n%header{retry-after}\n%{http_code}", "-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child.stdin.take().ok_or("no stdin")?.write_all(config.as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    relay_answer_of(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| format!("no answer from the relay: {}", String::from_utf8_lossy(&out.stderr).trim()))
+}
+
+/// curl's output with `-w "\n%header{retry-after}\n%{http_code}"`.
+fn relay_answer_of(stdout: &str) -> Option<RelayAnswer> {
+    let mut parts = stdout.rsplitn(3, '\n');
+    let status = parts.next()?.trim().parse::<u16>().ok().filter(|&s| s > 0)?;
+    let retry_after = parts.next()?.trim();
+    Some(RelayAnswer { status, retry_after: (!retry_after.is_empty()).then(|| retry_after.to_owned()), body: parts.next().unwrap_or_default().to_owned() })
+}
+
+/// The curl config for one relay push. `url` is `relay_base`'s; both it and the token are
+/// checked again here, since a quote or newline in either could add curl options.
+fn relay_curl_config(url: &str, send_token: &str, body: &str) -> Result<String, String> {
+    let host = url.strip_prefix("https://").unwrap_or_default();
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return Err("relay url has unexpected characters".into());
+    }
+    if !send_token_ok(send_token) {
+        return Err("relay send token has unexpected characters".into());
+    }
+    Ok(format!(
+        "url = \"https://{host}/v1/push\"\nheader = \"authorization: Bearer {send_token}\"\nheader = \"content-type: application/json\"\ndata-raw = \"{}\"\n",
+        quote_curl(body)
+    ))
+}
+
 // ---- APNs.
 
-fn send(config: &Config, device: &Value, message: &Value, plain: &[u8]) -> Result<(), String> {
+fn send(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) -> Result<(), String> {
     let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
     let (token, environment, notify_key) = (text("token"), text("environment"), text("notify_key"));
-    if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("no valid device token".into());
+    let route = route(device, config)?;
+    if let Route::Direct(config) = route {
+        if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("no valid device token".into());
+        }
+        config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
     }
-    let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
     let notify_key = B64.decode(notify_key).map_err(|e| e.to_string())?;
     let (ct, sealed) = seal(plain, &notify_key)?;
     let state = message["state"].as_str().unwrap_or_default();
@@ -995,6 +1260,15 @@ fn send(config: &Config, device: &Value, message: &Value, plain: &[u8]) -> Resul
         },
         "h": { "v": 1, "ct": B64.encode(ct), "box": B64.encode(sealed) },
     });
+    let config = match route {
+        Route::Relay { url, send_token } => {
+            relay_post(&url, &send_token, &relay_alert_body(&payload, category))?;
+            tracing::info!("pushed {} to a phone (relay)", message["terminal"]);
+            return Ok(());
+        }
+        Route::Direct(config) => config,
+    };
+    let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
     let auth = auth_token(config, key)?;
     let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
     let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
@@ -1541,6 +1815,144 @@ mod tests {
         }
         assert!(curl_config("h", "ab", "tok\"\nx", &[], "{}").is_err());
         assert!(apns_post("h", "not-hex", "tok", &[], "{}").is_err());
+    }
+
+    fn direct_config() -> Config {
+        Config { team: "T".into(), topic: "com.example.herdr".into(), keys: HashMap::new(), relay_hosts: vec!["relay.example.dev".into()] }
+    }
+
+    const SEND_TOKEN: &str = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde";
+
+    #[test]
+    fn a_relay_alert_carries_only_the_sealed_message_category_and_thread() {
+        let payload = json!({
+            "aps": { "alert": { "title": "Herdr", "body": "An agent needs you" }, "mutable-content": 1, "category": "HERDR_PERMISSION", "sound": "default", "thread-id": "studio/t7" },
+            "h": { "v": 1, "ct": "Q1Q=", "box": "Qk9Y" },
+        });
+        assert_eq!(relay_alert_body(&payload, "HERDR_PERMISSION").to_string(), r#"{"kind":"alert","sealed":{"v":1,"ct":"Q1Q=","box":"Qk9Y"},"category":"HERDR_PERMISSION","thread":"studio/t7","priority":10}"#);
+        let note = note_payload(&note_message("studio", "m2air/t3", "Review", "x"), b"ct", b"box");
+        assert_eq!(relay_alert_body(&note, ""), json!({ "kind": "alert", "sealed": { "v": 1, "ct": "Y3Q=", "box": "Ym94" }, "category": "", "thread": "m2air/t3", "priority": 10 }), "a note: no buttons");
+        let long = json!({ "aps": { "thread-id": "c".repeat(100) }, "h": {} });
+        assert_eq!(relay_alert_body(&long, "")["thread"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn a_relay_activity_body_is_built_in_the_relay_s_words() {
+        let update = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false);
+        assert_eq!(update.to_string(), r#"{"kind":"activity","event":"update","content_state":{"needsYou":2,"working":5,"done":1,"top":null,"updatedMs":1797000000123},"stale_date":1797000900,"priority":10}"#);
+        let end = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true);
+        assert_eq!(end, json!({
+            "kind": "activity", "event": "end",
+            "content_state": { "needsYou": 0, "working": 0, "done": 0, "top": null, "updatedMs": 1_797_000_000_123u64 },
+            "stale_date": 1_797_000_900u64, "dismissal_date": 1_797_000_060u64, "priority": 5,
+        }));
+        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false);
+        assert_eq!(many["content_state"]["needsYou"], json!(10_000), "within the relay's range");
+    }
+
+    #[test]
+    fn the_send_token_only_goes_to_https_workers_dev_or_a_listed_host() {
+        assert_eq!(relay_base("https://herdr-push.kf.workers.dev", &[]), Ok("https://herdr-push.kf.workers.dev".into()));
+        assert_eq!(relay_base("https://Herdr-Push.KF.workers.dev/", &[]), Ok("https://herdr-push.kf.workers.dev".into()));
+        let listed = vec!["relay.example.dev".to_owned()];
+        assert_eq!(relay_base("https://relay.example.dev", &listed), Ok("https://relay.example.dev".into()));
+        for bad in [
+            "http://herdr-push.kf.workers.dev",
+            "https://evil.example.com",
+            "https://workers.dev",
+            "https://.workers.dev",
+            "https://evil.com/.workers.dev",
+            "https://evil.com?.workers.dev",
+            "https://evil.com#.workers.dev",
+            "https://user@evil.com@x.workers.dev",
+            "https://x.workers.dev:8443",
+            "https://x.workers.dev/v1",
+            "https://x.workers.dev.evil.com",
+            "https://x..workers.dev",
+            "https://x.workers.dev\"\nurl = \"https://evil",
+            "",
+        ] {
+            assert!(relay_base(bad, &listed).is_err(), "{bad:?}");
+        }
+        assert!(send_token_ok(SEND_TOKEN));
+        for bad in ["", "short", "tok\"\nurl = x-aaaaaaaaaaaaaaa", "has space aaaaaaaaaaaaa", "plus+slash/aaaaaaaaaaaaa"] {
+            assert!(!send_token_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_phone_with_a_relay_entry_goes_through_the_relay_else_apns_with_push_json() {
+        let config = direct_config();
+        let relay = json!({ "token": "abcd", "relay": { "url": "https://herdr-push.kf.workers.dev", "send_token": SEND_TOKEN } });
+        let through = Route::Relay { url: "https://herdr-push.kf.workers.dev".into(), send_token: SEND_TOKEN.into() };
+        assert_eq!(route(&relay, Some(&config)), Ok(through.clone()), "the relay first, even with keys");
+        assert_eq!(route(&relay, None), Ok(through), "no push.json needed");
+        let plain = json!({ "token": "abcd" });
+        assert_eq!(route(&plain, Some(&config)), Ok(Route::Direct(&config)));
+        assert!(route(&plain, None).is_err(), "neither");
+        let elsewhere = json!({ "token": "abcd", "relay": { "url": "https://evil.example.com", "send_token": SEND_TOKEN } });
+        assert_eq!(route(&elsewhere, Some(&config)), Ok(Route::Direct(&config)), "a bad relay entry: APNs, and the token stays here");
+        assert!(route(&elsewhere, None).is_err());
+        let listed = json!({ "relay": { "url": "https://relay.example.dev", "send_token": SEND_TOKEN } });
+        assert!(matches!(route(&listed, Some(&config)), Ok(Route::Relay { .. })), "push.json's relay_hosts");
+        assert!(route(&listed, None).is_err(), "no push.json, no extra hosts");
+        let tokenless = json!({ "relay": { "url": "https://herdr-push.kf.workers.dev" } });
+        assert!(route(&tokenless, None).is_err());
+        assert_eq!(route(&json!({ "relay": null }), Some(&config)), Ok(Route::Direct(&config)));
+    }
+
+    #[test]
+    fn pushes_are_on_with_push_json_or_a_phone_with_a_relay_entry() {
+        let relay = json!({ "d1": { "token": "ab" }, "d2": { "relay": { "url": "https://x.workers.dev", "send_token": SEND_TOKEN } } });
+        assert!(push_enabled(false, &relay), "no push.json: the relay is enough");
+        assert!(!push_enabled(false, &json!({ "d1": { "token": "ab" } })), "no keys, no relay: off");
+        assert!(!push_enabled(false, &Value::Null), "no devices doc");
+        assert!(!push_enabled(false, &json!({ "d1": { "relay": null } })));
+        assert!(push_enabled(true, &Value::Null), "push.json alone, as before");
+    }
+
+    #[test]
+    fn relay_answers_map_onto_outcomes() {
+        let a = |status: u16, retry_after: Option<&str>, body: &str| Ok(RelayAnswer { status, retry_after: retry_after.map(str::to_owned), body: body.to_owned() });
+        assert_eq!(relay_outcome(&a(200, None, r#"{"apns":200}"#)), Outcome::Delivered);
+        assert_eq!(relay_outcome(&a(410, None, r#"{"error":"gone"}"#)), Outcome::Dead);
+        assert_eq!(relay_outcome(&a(400, None, r#"{"error":"gone"}"#)), Outcome::Dead, "gone, whatever the status");
+        assert_eq!(relay_outcome(&a(401, None, r#"{"error":"unauthorized"}"#)), Outcome::Dead, "revoked or rotated");
+        assert_eq!(relay_outcome(&a(429, Some("42"), "")), Outcome::Retry { ms: 42_000 });
+        assert_eq!(relay_outcome(&a(429, Some("0"), "")), Outcome::Retry { ms: 1_000 }, "at least a second");
+        assert_eq!(relay_outcome(&a(429, Some("86400"), "")), Outcome::Retry { ms: RELAY_RETRY_MAX_MS }, "capped at an hour");
+        assert_eq!(relay_outcome(&a(429, None, "")), Outcome::Retry { ms: RELAY_RETRY_DEFAULT_MS });
+        assert_eq!(relay_outcome(&a(429, Some("Wed, 21 Oct 2026 07:28:00 GMT"), "")), Outcome::Retry { ms: RELAY_RETRY_DEFAULT_MS });
+        assert_eq!(relay_outcome(&a(409, None, r#"{"error":"no_activity"}"#)), Outcome::NoActivity);
+        let gap = Outcome::Retry { ms: ACTIVITY_GAP_MS };
+        assert_eq!(relay_outcome(&a(503, None, "")), gap);
+        assert_eq!(relay_outcome(&a(502, None, r#"{"apns":503,"reason":"ServiceUnavailable"}"#)), gap);
+        assert_eq!(relay_outcome(&a(400, None, r#"{"apns":400,"reason":"BadTopic"}"#)), Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS }, "the relay's setup");
+        assert_eq!(relay_outcome(&a(400, None, r#"{"apns":400,"reason":"DeviceTokenNotForTopic"}"#)), Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS });
+        assert_eq!(relay_outcome(&a(400, None, r#"{"error":"bad_request"}"#)), gap);
+        assert_eq!(relay_outcome(&Err("curl: (28) timed out".into())), gap, "no answer");
+    }
+
+    #[test]
+    fn curl_s_relay_output_is_split_into_status_retry_after_and_body() {
+        assert_eq!(relay_answer_of("{\"apns\":200}\n\n200"), Some(RelayAnswer { status: 200, retry_after: None, body: "{\"apns\":200}".into() }));
+        assert_eq!(relay_answer_of("{\"error\":\n\"rate\"}\n30\n429"), Some(RelayAnswer { status: 429, retry_after: Some("30".into()), body: "{\"error\":\n\"rate\"}".into() }));
+        assert_eq!(relay_answer_of("\n\n000"), None, "nothing answered");
+        assert_eq!(relay_answer_of(""), None);
+    }
+
+    #[test]
+    fn relay_curl_config_carries_the_send_token_off_the_command_line() {
+        let config = relay_curl_config("https://herdr-push.kf.workers.dev", SEND_TOKEN, r#"{"kind":"alert"}"#).unwrap();
+        assert_eq!(config, format!(concat!(
+            "url = \"https://herdr-push.kf.workers.dev/v1/push\"\n",
+            "header = \"authorization: Bearer {}\"\n",
+            "header = \"content-type: application/json\"\n",
+            "data-raw = \"{{\\\"kind\\\":\\\"alert\\\"}}\"\n",
+        ), SEND_TOKEN));
+        assert!(relay_curl_config("https://x.workers.dev\"\nurl = \"https://evil", SEND_TOKEN, "{}").is_err());
+        assert!(relay_curl_config("http://x.workers.dev", SEND_TOKEN, "{}").is_err());
+        assert!(relay_curl_config("https://x.workers.dev", "tok\"\nurl = \"https://evil.example", "{}").is_err());
     }
 
     #[test]
