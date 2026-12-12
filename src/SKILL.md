@@ -98,6 +98,15 @@ the same tab. Give `direction` or `target`, not both. Focus stays with the same 
 herdr-app do pane.swap '{"pane":"p12","target":"p14"}'
 ```
 
+`tab.move {id?, space, index?}` moves a tab into another space on the same machine
+(index 1 = first, default last). It is the same tab: its name, splits and running
+terminals (keep included) come along. A space on another machine is refused. The
+shown tab is followed into its new space; a space left without tabs closes.
+
+```sh
+herdr-app do tab.move '{"id":"tb3","space":"sp2","index":1}'
+```
+
 `terminal.send_key {keys, terminal?}` sends one key such as `ctrl-b` in keys.json
 syntax. It defaults to the focused terminal, requires an attached view, and uses
 the program's current keyboard mode and the same connection as typing.

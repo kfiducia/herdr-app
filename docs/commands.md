@@ -93,13 +93,14 @@ Rename a tab (asks the person when no name; an empty name: called by its number 
 
 ## `tab.move`
 
-Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping.
+Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping. With space: into that space on the same machine (at index, default last), keeping its name, splits and running terminals; the shown tab is followed there, and a space left empty closes.
 
 | Argument | Required |
 |---|---|
 | `id` | no |
 | `index` | no |
 | `by` | no |
+| `space` | no |
 
 ## `pane.split`
 

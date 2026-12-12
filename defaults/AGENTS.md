@@ -792,6 +792,11 @@ The main ones:
   in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
   closes its space and asks first unless confirmed),
   `tab.rename {id?, name}` ("": its number again), `tab.move {id?, index | by}` (by: places left (-) or right (+), skipping settled tabs as `tab.next` does, wrapping),
+  `tab.move {id?, space, index?}` (into another space on the same machine, index default
+  last: the same tab with its name, splits and running terminals, keep included; a space
+  on another machine is refused; the shown tab is followed there; a space left without
+  tabs closes). In the main layout, a tab's menu has Move to space, and a tab dragged
+  from the tab bar onto a space in the sidebar moves there,
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).

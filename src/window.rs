@@ -538,6 +538,8 @@ pub struct AppWindow {
     watched: Watched,
     /// Core's terminal records by address.
     live: HashMap<String, Value>,
+    /// The latest `tab.move` label write: the next one waits for it, so moves land in order.
+    relabeling: Option<gpui::Task<()>>,
     listed_once: bool,
     /// Live folders by address (from the shell process).
     cwds: HashMap<String, String>,
@@ -667,6 +669,7 @@ impl AppWindow {
             looked: HashMap::new(),
             watched: Watched::default(),
             live: HashMap::new(),
+            relabeling: None,
             listed_once: false,
             cwds: HashMap::new(),
             folders_checked: HashMap::new(),
@@ -3347,6 +3350,23 @@ impl AppWindow {
         self.kill(held.terminals, cx);
     }
 
+    /// Points moved terminals' `herdr.space` label at their new space (tab.move to a
+    /// space), so a terminal that later loses its pane is adopted there, not in the old
+    /// one. Their tab id, and with it `herdr.tab`, stays; so does core keep.
+    fn relabel_space(&mut self, addresses: Vec<String>, space: &str, cx: &mut Context<Self>) {
+        // Every terminal of the tab, listed yet or not (one just started isn't in `live`).
+        let labels: Vec<(String, Value)> = addresses.into_iter().map(|addr| {
+            let local = crate::mirror::local(space, addr.split_once('/').map(|(m, _)| m)).to_owned();
+            if let Some(labels) = self.live.get_mut(&addr).and_then(|r| r.get_mut("labels")).and_then(Value::as_object_mut) {
+                labels.insert("herdr.space".into(), json!(local));
+            }
+            (addr, json!({ "herdr.space": local }))
+        }).collect();
+        // After the previous move's writes: A→B→C quickly must end on C.
+        let after = self.relabeling.take();
+        self.relabeling = Some(self.write_labels(labels, after, cx));
+    }
+
     /// Writes labels on terminals, off the UI thread, after `after` (an earlier write) is done.
     fn write_labels(&self, labels: Vec<(String, Value)>, after: Option<gpui::Task<()>>, cx: &mut Context<Self>) -> gpui::Task<()> {
         let core = self.core.clone();
@@ -3356,7 +3376,7 @@ impl AppWindow {
             cx.background_executor().spawn(async move {
                 for (t, l) in labels {
                     if let Err(e) = core.call("terminal.label", json!({ "terminal": t, "labels": l })) {
-                        tracing::warn!(terminal = t, "held close label: {e}");
+                        tracing::warn!(terminal = t, "terminal label: {e}");
                     }
                 }
             }).await;
@@ -3387,6 +3407,12 @@ impl AppWindow {
             back |= self.model.restore(held.index, held.space, &held.panes);
             for t in &held.terminals {
                 self.closing_terminals.remove(t);
+            }
+            // A pane goes back into its tab where that is now (it may have moved to another space).
+            for (t, labels) in &mut held.labels {
+                if let Some(space) = self.model.pane_of(t).and_then(|p| self.model.space_of(&p)) {
+                    labels["herdr.space"] = json!(crate::mirror::local(&space.id, t.split_once('/').map(|(m, _)| m)));
+                }
             }
             let after = held.blank.take();
             let task = self.write_labels(std::mem::take(&mut held.labels), after, cx);
@@ -3719,6 +3745,19 @@ impl AppWindow {
             }
             "tab.move" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
+                if let Some(space) = Self::owned(a, "space") {
+                    if a.get("by").is_some_and(|v| !v.is_null()) { return self.fail("tab.move to a space takes index, not by"); }
+                    let index = match a.get("index") {
+                        None | Some(Value::Null) => None,
+                        Some(i) => match i.as_u64() {
+                            Some(i) => Some(i as usize),
+                            None => return self.fail(format!("tab.move index is a whole number (1 = first), not {i}")),
+                        },
+                    };
+                    let addresses = self.model.tab(&id).map(|c| model::addresses(&c.root)).unwrap_or_default();
+                    if let Err(error) = self.model.move_tab_to_space(&id, &space, index) { return self.fail(error); }
+                    return self.relabel_space(addresses, &space, cx);
+                }
                 let moved = match (a.get("index").and_then(Value::as_u64), a.get("by").and_then(Value::as_i64)) {
                     (Some(i), None) => self.model.move_tab(&id, i as usize),
                     (None, Some(by)) => self.model.shift_tab(&id, by),
@@ -9535,6 +9574,92 @@ export default class Probe extends View {
                 assert!(out.get("error").is_some(), "{args}: {out}");
                 assert_eq!(order(this), ["t1", "t2", "t3"]);
             }
+        });
+    }
+
+    /// `tab.move {space}`: the same tab and terminals in another space on its machine.
+    #[test]
+    fn tab_move_to_another_space() {
+        in_own_process("tab_move_space");
+    }
+
+    #[gpui::test]
+    fn tab_move_space(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("tab_move_space") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "context", "type": "block", "content": { "tab": "active" }
+        }));
+        let tabs = |this: &super::AppWindow, s: &str| this.model.space(s).map(|p| p.tabs.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+        view.update_in(cx, |this, window, cx| {
+            let mut split = super::Tab::new("t1", "server", "a", "term-a");
+            split.root.split("a", super::Axis::Row, crate::model::pane("b", "term-b"), "row".into());
+            this.model.add_space("one", "one", "/", split);
+            this.model.add_tab_unselected("one", super::Tab::new("t2", "", "c", "term-c"));
+            this.model.add_space_unshown("two", "two", "/", super::Tab::new("t3", "", "d", "term-d"));
+            this.model.add_space_unshown("vps/three", "three", "/", super::Tab::new("vps/t4", "", "vps/e", "vps/term-e"));
+            this.model.space_mut("vps/three").unwrap().machine = Some("vps".into());
+            // term-b isn't listed yet (just started): its label is written all the same.
+            for t in ["term-a", "term-c"] {
+                this.live.insert(t.into(), json!({ "address": t, "keep": true, "labels": { "herdr.space": "one", "herdr.tab": if t == "term-c" { "t2" } else { "t1" } } }));
+            }
+            this.documents.entry(String::new()).or_default().available = true;
+            this.documents.entry("vps".into()).or_default().available = true;
+            this.sync(window, cx);
+        });
+        let (core, sent) = crate::hc::recording();
+        // The labels each terminal was sent, in order.
+        let written = |t: &str| sent.lock().unwrap().iter()
+            .filter(|r| r["method"] == "terminal.label" && r["params"]["terminal"] == t)
+            .map(|r| r["params"]["labels"].clone()).collect::<Vec<_>>();
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
+
+            // The shown tab (no id), first in "two": its splits and terminals come along, and it's followed.
+            let out = this.run_as("tab.move", json!({ "space": "two", "index": 1 }), false, window, cx);
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(tabs(this, "one").unwrap(), ["t2"]);
+            assert_eq!(tabs(this, "two").unwrap(), ["t1", "t3"]);
+            assert_eq!(this.model.tab("t1").unwrap().name, "server");
+            assert_eq!(this.model.pane_of("term-b").as_deref(), Some("b"));
+            assert_eq!(this.model.active_tab().unwrap().id, "t1");
+            assert_eq!(this.live["term-a"]["labels"]["herdr.space"], "two");
+            assert_eq!(this.live["term-a"]["labels"]["herdr.tab"], "t1");
+            assert_eq!(this.live["term-c"]["labels"]["herdr.space"], "one", "the tab left behind keeps its label");
+        });
+        cx.run_until_parked();
+        for t in ["term-a", "term-b"] {
+            assert_eq!(written(t), [json!({ "herdr.space": "two" })], "{t} is adopted into its new space if it loses its pane");
+        }
+        assert!(written("term-c").is_empty());
+        view.update_in(cx, |this, window, cx| {
+            // Back and forth at once: the writes land in order, so core ends where the tab is.
+            for space in ["one", "two"] {
+                let out = this.run_as("tab.move", json!({ "id": "t1", "space": space }), false, window, cx);
+                assert!(out.get("error").is_none(), "{out}");
+            }
+
+        });
+        cx.run_until_parked();
+        assert_eq!(written("term-a").last(), Some(&json!({ "herdr.space": "two" })));
+        assert_eq!(written("term-a").len(), 3);
+        view.update_in(cx, |this, window, cx| {
+            // Another machine's space, a bad space, by or a bad index with space: refused, nothing moves.
+            for args in [json!({ "id": "t2", "space": "vps/three" }), json!({ "id": "t2", "space": "nope" }),
+                json!({ "id": "t2", "space": "two", "by": 1 }), json!({ "id": "t2", "space": 3 }),
+                json!({ "id": "t2", "space": "two", "index": -1 }), json!({ "id": "t2", "space": "two", "index": "2" }),
+                json!({ "id": "t2", "space": "two", "index": 1.5 })] {
+                let out = this.run_as("tab.move", args.clone(), false, window, cx);
+                assert!(out.get("error").is_some(), "{args}: {out}");
+                assert_eq!(tabs(this, "one").unwrap(), ["t2"], "{args}");
+            }
+
+            // The last tab of a space: the space closes, its tab lives on in the other.
+            let out = this.run_as("tab.move", json!({ "id": "t2", "space": "two" }), false, window, cx);
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(tabs(this, "one"), None);
+            assert_eq!(tabs(this, "two").unwrap(), ["t3", "t1", "t2"], "t1 came back last");
+            assert_eq!(this.model.active.as_deref(), Some("two"));
         });
     }
 

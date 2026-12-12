@@ -7,6 +7,8 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
+// A tab dragged out of the bar: { id, space }, for the sidebar to drop into a space.
+const TAB_DRAG = "sheet.tab-drag";
 
 // A tab Herdr named (unnamed, or after its program) follows its agent's live
 // title, as the agents list does; a name the person gave stays.
@@ -58,6 +60,9 @@ export default class Tabs extends View {
       return;
     }
     this.pressed = null;
+    // A drag a quit cut short may have left its tab in shared state: the first move
+    // with no button held clears it, so it can't move a tab on a later release over a space.
+    this.draggedOut = true;
     this.scroll = ScrollHandle.new();
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     this.shown = [];
@@ -349,8 +354,23 @@ export default class Tabs extends View {
         this.rowWidth = width;
         cx.notify();
       })
-      .on_window_mouse_move(e => { if (e.pressed_button !== "left") this.pressed = null; })
-      .on_mouse_up("left", () => { this.pressed = null; })
+      .on_window_mouse_move(e => {
+        if (e.pressed_button !== "left") {
+          this.pressed = null;
+          if (this.draggedOut) { this.draggedOut = false; setShared(TAB_DRAG, null); }
+          return;
+        }
+        // Out of the bar with a tab held: the sidebar's spaces can take it (tab.move {space}).
+        const at = e.local_position, box = e.bounds;
+        if (this.pressed && space && !this.draggedOut && box && (at.x < 0 || at.y < 0 || at.x > box.width || at.y > box.height)) {
+          this.draggedOut = true;
+          setShared(TAB_DRAG, { id: this.pressed, space: space.id });
+        }
+      })
+      .on_mouse_up("left", () => {
+        this.pressed = null;
+        if (this.draggedOut) { this.draggedOut = false; setShared(TAB_DRAG, null); }
+      })
       .on_scroll_wheel((e, cx) => { this.wheel(e); this.measure(cx); })
       .when(Boolean(sidebar?.hidden), el => el.child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         .child(Button.new("restore-sidebar").size(28).flex_none().flex().items_center().justify_center().rounded(6)
