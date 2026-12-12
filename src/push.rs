@@ -556,13 +556,13 @@ fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) 
 
 /// The headers and body of a Live Activity update (ActivityKit push-to-update), or of its end.
 /// The title of the agent waiting (`top`) stays on the phone: Apple sees this in the clear.
-fn activity_request(topic: &str, counts: Counts, now_ms: u64, priority: u8, end: bool) -> (Vec<String>, Value) {
+fn activity_request(topic: &str, counts: Counts, now_ms: u64, priority: u8, end: bool) -> (Vec<(&'static str, String)>, Value) {
     let headers = vec![
-        format!("apns-topic: {topic}.push-type.liveactivity"),
-        "apns-push-type: liveactivity".to_owned(),
-        format!("apns-priority: {priority}"),
+        ("apns-topic", format!("{topic}.push-type.liveactivity")),
+        ("apns-push-type", "liveactivity".to_owned()),
+        ("apns-priority", priority.to_string()),
         // Apple keeps it for a phone that's off this long, then drops it (an update that old is stale).
-        format!("apns-expiration: {}", now_ms / 1000 + ACTIVITY_STALE_S),
+        ("apns-expiration", (now_ms / 1000 + ACTIVITY_STALE_S).to_string()),
     ];
     let now = now_ms / 1000;
     let mut body = json!({
@@ -757,7 +757,9 @@ fn send_activity(config: &Config, device: &Value, token: &str, counts: Counts, n
     let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
     let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
     let (headers, body) = activity_request(topic, counts, now, priority, end);
-    post(&auth_token(config, key)?, environment, token, &headers, &body)
+    let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
+    let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
+    apns_answer(host, token, &auth_token(config, key)?, &headers, &body.to_string())
 }
 
 // ---- APNs.
@@ -791,54 +793,85 @@ fn send(config: &Config, device: &Value, message: &Value, plain: &[u8]) -> Resul
     let auth = auth_token(config, key)?;
     let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
     let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
-    // curl speaks HTTP/2, which APNs requires; the body goes on stdin, the token in a header.
-    let mut child = Command::new("/usr/bin/curl")
-        .args(["-sS", "--http2", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}"])
-        .args(["-H", &format!("authorization: bearer {auth}")])
-        .args(["-H", &format!("apns-topic: {topic}"), "-H", "apns-push-type: alert", "-H", "apns-priority: 10"])
-        .args(["--data-binary", "@-", &format!("https://{host}/3/device/{token}")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    child.stdin.take().ok_or("no stdin")?.write_all(payload.to_string().as_bytes()).map_err(|e| e.to_string())?;
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let status = String::from_utf8_lossy(&out.stdout);
-    if status != "200" {
-        return Err(format!("APNs answered {status}: {}", String::from_utf8_lossy(&out.stderr)));
-    }
+    let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
+    apns_post(host, token, &auth, &headers, &payload.to_string())?;
     tracing::info!("pushed {} to a phone ({environment})", message["terminal"]);
     Ok(())
 }
 
-/// One APNs request with these headers (Live Activity updates; `send` keeps its own for
-/// alerts): its HTTP status and response body (APNs's `reason`), or why curl got no answer.
-/// curl speaks HTTP/2, which APNs requires; the body goes on stdin, the token in a header.
-fn post(auth: &str, environment: &str, token: &str, headers: &[String], body: &Value) -> Result<(u16, String), String> {
-    let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
-    let mut command = Command::new("/usr/bin/curl");
-    command
-        .args(["-sS", "--http2", "--max-time", "15", "-w", "\n%{http_code}"])
-        .args(["-H", &format!("authorization: bearer {auth}")]);
-    for header in headers {
-        command.args(["-H", header]);
+/// POST one push to APNs. curl speaks HTTP/2, which APNs requires. The provider
+/// token, headers and body all reach curl as a config on stdin (`-K -`), never as
+/// arguments: anything in argv can be read by every local process (`ps`), and the
+/// token stays valid for 40 minutes.
+fn apns_post(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<(), String> {
+    match apns_answer(host, device_token, auth, headers, body)? {
+        (200, _) => Ok(()),
+        (status, reason) => Err(format!("APNs answered {status}: {}", reason.trim())),
     }
-    let mut child = command
-        .args(["--data-binary", "@-", &format!("https://{host}/3/device/{token}")])
+}
+
+/// `apns_post`, keeping what APNs answered: its HTTP status and response body (a JSON
+/// `reason` when refused), or why curl got no answer. Live Activity pushes tell a dead
+/// token (410, BadDeviceToken) from one worth trying again.
+fn apns_answer(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<(u16, String), String> {
+    if device_token.is_empty() || !device_token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("no valid device token".into());
+    }
+    let config = curl_config(host, device_token, auth, headers, body)?;
+    let mut child = Command::new("/usr/bin/curl")
+        // -q first: ignore ~/.curlrc, which could turn on tracing that logs the token.
+        .args(["-q", "-sS", "--http2", "--max-time", "15", "-w", "\n%{http_code}", "-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
-    child.stdin.take().ok_or("no stdin")?.write_all(body.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    child.stdin.take().ok_or("no stdin")?.write_all(config.as_bytes()).map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let (answer, status) = stdout.rsplit_once('\n').unwrap_or(("", &stdout));
-    match status.trim().parse::<u16>() {
-        Ok(status) if status > 0 => Ok((status, answer.to_owned())),
-        _ => Err(format!("no answer from APNs: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    answer_of(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| format!("no answer from APNs: {}", String::from_utf8_lossy(&out.stderr).trim()))
+}
+
+/// curl's output with `-w "\n%{http_code}"`: the response body, then the status on the last
+/// line (`000` when nothing answered).
+fn answer_of(stdout: &str) -> Option<(u16, String)> {
+    let (body, status) = stdout.rsplit_once('\n').unwrap_or(("", stdout));
+    status.trim().parse::<u16>().ok().filter(|&s| s > 0).map(|s| (s, body.to_owned()))
+}
+
+/// The curl config for one push. Header values come partly from the devices doc,
+/// which any herdr client can write, so they're limited to safe characters: a
+/// quote or newline there could otherwise add curl options of its own.
+fn curl_config(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<String, String> {
+    let safe = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !safe(auth) {
+        return Err("provider token has unexpected characters".into());
     }
+    let mut config = format!("url = \"https://{host}/3/device/{device_token}\"\nheader = \"authorization: bearer {auth}\"\n");
+    for (name, value) in headers {
+        if !safe(name) || !safe(value) {
+            return Err(format!("refusing unsafe APNs header {name}"));
+        }
+        config += &format!("header = \"{name}: {value}\"\n");
+    }
+    // data-raw, not data-binary: a body starting with `@` must never name a local file to upload.
+    config += &format!("data-raw = \"{}\"\n", quote_curl(body));
+    Ok(config)
+}
+
+/// Escape text for a double-quoted curl config value.
+fn quote_curl(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Wire format v1: (ML-KEM-1024 ciphertext, nonce || AES-256-GCM ciphertext || tag).
@@ -1203,8 +1236,8 @@ mod tests {
     #[test]
     fn an_activity_end_is_built_for_activitykit() {
         let (headers, body) = activity_request("com.example.herdr", Counts::default(), 1_797_000_000_123, 5, true);
-        assert_eq!(headers[1], "apns-push-type: liveactivity");
-        assert_eq!(headers[3], "apns-expiration: 1797000900", "15 minutes");
+        assert_eq!(headers[1], ("apns-push-type", "liveactivity".to_owned()));
+        assert_eq!(headers[3], ("apns-expiration", "1797000900".to_owned()), "15 minutes");
         assert_eq!(body, json!({ "aps": {
             "timestamp": 1_797_000_000u64,
             "event": "end",
@@ -1217,10 +1250,10 @@ mod tests {
     fn a_live_activity_update_is_built_for_activitykit() {
         let (headers, body) = activity_request("com.example.herdr", Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false);
         assert_eq!(headers, vec![
-            "apns-topic: com.example.herdr.push-type.liveactivity".to_owned(),
-            "apns-push-type: liveactivity".to_owned(),
-            "apns-priority: 10".to_owned(),
-            "apns-expiration: 1797000900".to_owned(),
+            ("apns-topic", "com.example.herdr.push-type.liveactivity".to_owned()),
+            ("apns-push-type", "liveactivity".to_owned()),
+            ("apns-priority", "10".to_owned()),
+            ("apns-expiration", "1797000900".to_owned()),
         ]);
         assert_eq!(body, json!({ "aps": {
             "timestamp": 1_797_000_000u64,
@@ -1228,7 +1261,7 @@ mod tests {
             "content-state": { "needsYou": 2, "working": 5, "done": 1, "top": null, "updatedMs": 1_797_000_000_123u64 },
             "stale-date": 1_797_000_900u64,
         }}));
-        assert_eq!(activity_request("x", Counts::default(), 0, 5, false).0[2], "apns-priority: 5");
+        assert_eq!(activity_request("x", Counts::default(), 0, 5, false).0[2], ("apns-priority", "5".to_owned()));
     }
 
     #[test]
@@ -1268,5 +1301,49 @@ mod tests {
         assert!(sends_activity("sixteen", &[json!({ "core": "m2air", "alive_ms": now - ALIVE_FOR_MS })], now), "m2air's Herdr stopped");
         assert!(sends_activity("sixteen", &[json!({ "last_input_ms": now })], now), "an older Herdr that sends no activity");
         assert!(sends_activity("m2air", &[alive("m2air")], now), "itself, seen through another core");
+    }
+
+    #[test]
+    fn curl_config_carries_token_and_body_off_the_command_line() {
+        let body = r#"{"aps":{"alert":{"title":"Herdr"}},"h":{"box":"a\\b"}}"#;
+        let config = curl_config("api.push.apple.com", "abcd12", "eyJ.eyJ.sig-_", &[("apns-topic", "dev.example.herdr"), ("apns-priority", "10")], body).unwrap();
+        assert_eq!(config, concat!(
+            "url = \"https://api.push.apple.com/3/device/abcd12\"\n",
+            "header = \"authorization: bearer eyJ.eyJ.sig-_\"\n",
+            "header = \"apns-topic: dev.example.herdr\"\n",
+            "header = \"apns-priority: 10\"\n",
+            "data-raw = \"{\\\"aps\\\":{\\\"alert\\\":{\\\"title\\\":\\\"Herdr\\\"}},\\\"h\\\":{\\\"box\\\":\\\"a\\\\\\\\b\\\"}}\"\n",
+        ));
+    }
+
+    #[test]
+    fn curl_config_refuses_values_that_could_add_options() {
+        for topic in ["dev.x\"\nurl = \"https://evil", "dev x", "dev.x\n", ""] {
+            assert!(curl_config("h", "ab", "tok", &[("apns-topic", topic)], "{}").is_err(), "{topic:?}");
+        }
+        assert!(curl_config("h", "ab", "tok\"\nx", &[], "{}").is_err());
+        assert!(apns_post("h", "not-hex", "tok", &[], "{}").is_err());
+    }
+
+    #[test]
+    fn quote_curl_escapes_quotes_backslashes_and_line_breaks() {
+        assert_eq!(quote_curl("a\"b\\c\nd\re\tf"), "a\\\"b\\\\c\\nd\\re\\tf");
+    }
+
+    #[test]
+    fn curl_s_output_is_split_into_status_and_apns_reason() {
+        assert_eq!(answer_of("\n200"), Some((200, String::new())));
+        assert_eq!(answer_of("{\"reason\":\"BadDeviceToken\"}\n400"), Some((400, r#"{"reason":"BadDeviceToken"}"#.to_owned())));
+        assert_eq!(answer_of("\n000"), None, "nothing answered");
+        assert_eq!(answer_of(""), None);
+    }
+
+    #[test]
+    fn live_activity_headers_pass_the_curl_config_check() {
+        let (headers, body) = activity_request("com.kfiducia.herdr", Counts { needs_you: 1, working: 0, done: 0 }, 1_797_000_000_000, 10, false);
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let config = curl_config("api.push.apple.com", "abcd12", "eyJ.eyJ.sig-_", &headers, &body.to_string()).unwrap();
+        assert!(config.contains("header = \"apns-topic: com.kfiducia.herdr.push-type.liveactivity\"\n"));
+        assert!(config.contains("header = \"apns-expiration: 1797000900\"\n"));
     }
 }
