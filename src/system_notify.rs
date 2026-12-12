@@ -56,8 +56,13 @@ fn remembered(tag: &str) -> Option<Value> {
 /// Posts `note` (a toast's notification) to the system when it asks for that,
 /// the window isn't in front and the person is at this computer.
 pub fn post(note: &Value, overlay: &str, window_active: bool, cx: &App) {
-    // Phones get it when nobody is at any Mac (push.rs decides, and only for this core's agents).
-    crate::push::on_toast(note);
+    // Phones get it when nobody is at any Mac (push.rs decides, and only for this core's agents;
+    // a `notification.show` note goes as a note, whoever it's about).
+    if note.get("note").and_then(Value::as_bool) == Some(true) {
+        crate::push::on_note(note);
+    } else {
+        crate::push::on_toast(note);
+    }
     if window_active || note.get("system").and_then(Value::as_bool) != Some(true) || !present() {
         return;
     }
@@ -80,6 +85,87 @@ pub fn post(note: &Value, overlay: &str, window_active: bool, cx: &App) {
         body: text("body").into(),
         actions: Vec::new(),
     });
+}
+
+/// What `notification.show` posts: the toast's notification and the attention sound to play.
+#[derive(Debug, PartialEq)]
+pub struct Shown {
+    pub note: Value,
+    pub sound: Option<&'static str>,
+}
+
+/// Reads `notification.show`'s arguments into the notification a toast takes,
+/// rejecting what the toast would silently drop (a wrong level, a click that
+/// runs no command).
+pub fn from_command(args: &Value) -> Result<Shown, String> {
+    let text = |k: &str| match args.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("notification.show {k} must be a string")),
+    };
+    let title = text("title")?.filter(|t| !t.trim().is_empty()).ok_or("notification.show needs title")?;
+    let body = text("body")?.unwrap_or_default();
+    let level = text("level")?.unwrap_or_else(|| "info".into());
+    if !matches!(level.as_str(), "info" | "success" | "warning" | "error") {
+        return Err(format!("notification.show level is info, success, warning or error, not {level:?}"));
+    }
+    // `note`: pushed to phones as a note, not as an agent's alert.
+    let mut note = json!({ "title": title, "body": body, "level": level, "note": true });
+    if let Some(icon) = text("icon")?.filter(|i| !i.is_empty()) {
+        note["icon"] = json!(icon);
+    }
+    match args.get("timeout") {
+        None | Some(Value::Null) => {}
+        Some(t) => match t.as_f64() {
+            Some(ms) if ms > 0.0 && ms.is_finite() => note["timeout"] = json!(ms),
+            _ => return Err("notification.show timeout is a number of milliseconds above 0".into()),
+        },
+    }
+    match args.get("action") {
+        None | Some(Value::Null) => {}
+        Some(action) => note["action"] = check_action(action)?,
+    }
+    note["system"] = match args.get("system") {
+        None | Some(Value::Null) => json!(true),
+        Some(Value::Bool(b)) => json!(b),
+        Some(_) => return Err("notification.show system is true or false".into()),
+    };
+    let urgent = matches!(level.as_str(), "error" | "warning");
+    let sound = match args.get("sound") {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => Some(if urgent { "blocked" } else { "done" }),
+        Some(Value::Bool(false)) => None,
+        Some(Value::String(s)) if s == "done" => Some("done"),
+        Some(Value::String(s)) if s == "blocked" => Some("blocked"),
+        Some(_) => return Err("notification.show sound is \"done\", \"blocked\" or false".into()),
+    };
+    Ok(Shown { note, sound })
+}
+
+/// A notification's click: an app command with arguments it takes, or a mod's `<mod>.<command>`.
+fn check_action(action: &Value) -> Result<Value, String> {
+    let name = action.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty())
+        .ok_or("notification.show action is {name, args}: name is a command")?;
+    let args = match action.get("args") {
+        None | Some(Value::Null) => json!({}),
+        Some(a @ Value::Object(_)) => a.clone(),
+        Some(_) => return Err("notification.show action args must be an object".into()),
+    };
+    let current = crate::keys::current(name);
+    let base = current.split_once(':').map_or(current.as_str(), |(n, _)| n);
+    match crate::commands::find(base) {
+        Some(c) => {
+            crate::commands::validate_args(c, &args)?;
+            if !current.contains(':')
+                && let Some(arg) = crate::commands::missing(c, &args)
+            {
+                return Err(format!("notification.show action {name} needs {arg}"));
+            }
+        }
+        // `<mod>.<command>`: the mod checks it when clicked.
+        None if current.contains('.') => {}
+        None => return Err(format!("notification.show action: unknown command {name:?}")),
+    }
+    Ok(json!({ "name": name, "args": args }))
 }
 
 /// Takes back what was posted about a terminal: the person went to it.
@@ -198,6 +284,50 @@ mod tests {
         assert_eq!(remembered("ask:t2g"), Some(json!({ "name": "agent.focus", "args": { "terminal": "t2g" } })));
         assert_eq!(remembered("o17"), None);
         assert_eq!(remembered("agent:"), None);
+    }
+
+    #[test]
+    fn notification_show_posts_what_a_toast_takes_with_herdr_s_sound() {
+        let shown = from_command(&json!({ "title": "Review ready", "body": "PR 12" })).unwrap();
+        assert_eq!(shown.note, json!({ "title": "Review ready", "body": "PR 12", "level": "info", "note": true, "system": true }));
+        assert_eq!(shown.sound, Some("done"));
+        let shown = from_command(&json!({
+            "title": "Chat down", "level": "error", "icon": "icons/x.svg", "timeout": 9000, "system": false,
+            "action": { "name": "agent.focus", "args": { "terminal": "t7" } },
+        })).unwrap();
+        assert_eq!(shown.sound, Some("blocked"), "error and warning ring as needing you");
+        assert_eq!(shown.note["system"], json!(false));
+        assert_eq!(shown.note["timeout"], json!(9000.0));
+        assert_eq!(shown.note["icon"], json!("icons/x.svg"));
+        assert_eq!(shown.note["action"], json!({ "name": "agent.focus", "args": { "terminal": "t7" } }));
+        assert_eq!(from_command(&json!({ "title": "x", "sound": false })).unwrap().sound, None);
+        assert_eq!(from_command(&json!({ "title": "x", "sound": "blocked" })).unwrap().sound, Some("blocked"));
+        // A click with no args, a key's shorthand, and a mod's own command.
+        assert_eq!(from_command(&json!({ "title": "x", "action": { "name": "app.help" } })).unwrap().note["action"], json!({ "name": "app.help", "args": {} }));
+        assert!(from_command(&json!({ "title": "x", "action": { "name": "tab.select:2" } })).is_ok());
+        assert!(from_command(&json!({ "title": "x", "action": { "name": "fleet.refresh" } })).is_ok());
+    }
+
+    #[test]
+    fn notification_show_refuses_what_the_toast_would_drop() {
+        for (args, error) in [
+            (json!({ "body": "no title" }), "needs title"),
+            (json!({ "title": "  " }), "needs title"),
+            (json!({ "title": 3 }), "title must be a string"),
+            (json!({ "title": "x", "level": "fatal" }), "level is info"),
+            (json!({ "title": "x", "timeout": 0 }), "timeout"),
+            (json!({ "title": "x", "timeout": "5s" }), "timeout"),
+            (json!({ "title": "x", "system": "yes" }), "system is true or false"),
+            (json!({ "title": "x", "sound": "ding" }), "sound is"),
+            (json!({ "title": "x", "action": "agent.focus" }), "name is a command"),
+            (json!({ "title": "x", "action": { "name": "nope" } }), "unknown command"),
+            (json!({ "title": "x", "action": { "name": "agent.focus" } }), "needs terminal"),
+            (json!({ "title": "x", "action": { "name": "agent.focus", "args": { "pane": "p1" } } }), "unknown argument"),
+            (json!({ "title": "x", "action": { "name": "agent.focus", "args": [] } }), "args must be an object"),
+        ] {
+            let e = from_command(&args).unwrap_err();
+            assert!(e.contains(error), "{args}: {e}");
+        }
     }
 
     #[test]

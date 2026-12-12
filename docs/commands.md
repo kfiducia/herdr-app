@@ -177,6 +177,15 @@ Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pi
 | `terminal` | yes |
 | `pinned` | yes |
 
+## `terminal.mute`
+
+Mute a terminal's attention alerts (muted true) or let it ring again (false): no sound, toast, system notification or phone push when it finishes or needs you; its status, done dot and place in the lists stay. Kept with the terminal as the label herdr.mute=1, so every Herdr client honors it, and ends with it.
+
+| Argument | Required |
+|---|---|
+| `terminal` | yes |
+| `muted` | yes |
+
 ## `terminal.kill`
 
 End a terminal and its sub-agents. Spare branches whose first sub-agent has a pane or a herdr.space label. Core still applies parent-lifetime rules.
@@ -522,6 +531,21 @@ Close an overlay (default: the top dialog or popup).
 | Argument | Required |
 |---|---|
 | `id` | no |
+
+## `notification.show`
+
+Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: "done" or "blocked"; default "blocked" for level error or warning, else "done"; false for none; off when settings turn sounds off or in quiet hours) and, while Herdr is behind other apps, a system notification (system false: the toast only). level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id.
+
+| Argument | Required |
+|---|---|
+| `title` | yes |
+| `body` | no |
+| `level` | no |
+| `icon` | no |
+| `timeout` | no |
+| `action` | no |
+| `system` | no |
+| `sound` | no |
 
 ## `app.help`
 

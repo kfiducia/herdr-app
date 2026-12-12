@@ -887,7 +887,16 @@ The main ones:
   Selection is null when absent or when no terminal view is attached.
   `terminal.pin {terminal, pinned}` (pins an agent to the top of the agent lists;
   kept on the terminal as `herdr.pinned`, so every Herdr client shows it, and
-  gone when the terminal ends; read it as `agents()` `pinned`). Copy, paste, paste-image and implicit
+  gone when the terminal ends; read it as `agents()` `pinned`).
+  `terminal.mute {terminal, muted}` mutes one terminal's attention alerts: when it
+  finishes or needs you there is no sound, no toast, no system notification and no
+  phone push, while its status, done dot, place in the lists and a settled tab
+  coming back stay. Kept on the terminal as the core label `herdr.mute=1` (only `1`
+  mutes; unmute writes it empty), so every Herdr client and the phone honor it; the terminal menu
+  has Mute alerts / Unmute alerts. Mute agents from the start with the label, e.g.
+  workers of an agent team that only the lead and the agent you talk to should ring for:
+  `hc run --label herdr.mute=1 -- claude`, and `hc label t7 herdr.mute=` to let it ring again.
+  Read it from `terminals()` `labels["herdr.mute"]`. Copy, paste, paste-image and implicit
   right-click targeting follow keyboard focus, including peek and floating terminals;
   with no terminal holding keyboard focus, they use the focused pane or block.
   Dragging a text selection past the terminal's top or bottom scrolls while held;
@@ -898,6 +907,26 @@ The main ones:
   Terminals display Kitty graphics, including Unicode placeholder images used by
   programs such as yazi; partial images and scrolling follow the placeholder cells.
 - Agents: `agent.next`, `agent.prev`, `agent.select {index}`, `agent.focus {terminal}`.
+- Notifications: `notification.show {title, body?, level?, icon?, timeout?, action?, system?, sound?}`
+  posts one the way Herdr's own agent alerts do, from a script, an agent or a key:
+  a toast drawn by the layout's notification mod (the same props as `notify()`),
+  the attention sound (`sound`: `"done"` or `"blocked"`; by default `"blocked"` for
+  level `error`/`warning`, else `"done"`; `false` for none; silent when settings
+  turn sounds off and in quiet hours) and, while Herdr is behind other apps and
+  someone is at this computer, a system notification (`system: false`: the toast
+  only). `level`: `info` (default), `success`, `warning`, `error`; `timeout` in ms;
+  `action: {name, args}` runs when the toast or system notification is clicked
+  (checked like any command), e.g. `{"name": "agent.focus", "args": {"terminal": "t7"}}`
+  to go to an agent. It replies `{overlay}`, the toast's id for `overlay.close`.
+  `herdr-app do notification.show --title "Review ready" --body "PR 12" --level success`.
+  When nobody is at any Mac, it is also pushed to Herdr mobile phones (`system: false`
+  doesn't), unless `action.args.terminal` names a muted terminal (or one whose labels
+  can't be read). On the desktop it shows either way: muting silences only automatic alerts.
+- Links: `herdr://terminal/<address>` (`open 'herdr://terminal/m2air/t2g'` on macOS;
+  a bare `t2g` is this computer's, and `/` may be written `%2F`) brings Herdr forward
+  and shows that terminal as `agent.focus` does, starting Herdr if needed;
+  `herdr://space/<id>` shows a space. No other command runs from a link. The
+  installed app registers `herdr://`; a build run from source doesn't.
 - Layout: `layout.switch {name?}`, `layout.toggle {id}`, `layout.show {id}`, `layout.hide {id}`,
   `layout.resize {id, px | weight}`, `layout.select {stack, child}`, `layout.set {layout}`
   (personal tree edits; on shipped layouts only click/look fields change),
