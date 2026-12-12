@@ -51,6 +51,12 @@ herdr-app do agent.focus --terminal t7
 herdr-app do agent.select --index 3
 ```
 
+To give a space a window of its own (one per monitor, say), with the same
+terminals: `herdr-app do window.new --space <id>`; without `--space` it
+opens a new space there. `herdr-app status` lists the windows and
+`window.close --window w2` closes one. Commands from a script still act on
+the main window.
+
 `agent.select` uses the same navigation order as `agent.next` (1 = first).
 In `keys.json`, `agent.select:3` selects the third agent in that order.
 

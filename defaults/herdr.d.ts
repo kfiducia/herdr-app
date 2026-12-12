@@ -148,6 +148,8 @@ export interface SpaceInfo {
   branch: string | null;
   /** The shown space. */
   active: boolean;
+  /** The other window showing it (`window.new`); absent when the main window can. */
+  window?: string;
   /** Most urgent agent status in it (blocked > done > working > idle), or null. */
   status: Status | null;
   tabs: TabInfo[];

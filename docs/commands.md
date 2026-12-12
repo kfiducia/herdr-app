@@ -648,11 +648,23 @@ Show all apps (macOS).
 
 No arguments.
 
+## `window.new`
+
+Open another window showing one space: an existing one (space; one another window shows comes to the front instead), else a new space (name, folder, as space.new). A space is shown in one window at a time. Answers {window, space}.
+
+| Argument | Required |
+|---|---|
+| `space` | no |
+| `name` | no |
+| `folder` | no |
+
 ## `window.close`
 
-Close the window (on Linux, quits).
+Close a window: another window by id (`herdr-app status` lists them; its space goes back to the main window, its terminals keep running), by default the one the key was pressed in. The main window: on Linux, quits.
 
-No arguments.
+| Argument | Required |
+|---|---|
+| `window` | no |
 
 ## `window.minimize`
 

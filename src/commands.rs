@@ -112,7 +112,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.hide", &[], "Hide the app (macOS)."),
     cmd("app.hide_others", &[], "Hide other apps (macOS)."),
     cmd("app.show_all", &[], "Show all apps (macOS)."),
-    cmd("window.close", &[], "Close the window (on Linux, quits)."),
+    cmd("window.new", &[opt("space"), opt("name"), opt("folder")], "Open another window showing one space: an existing one (space; one another window shows comes to the front instead), else a new space (name, folder, as space.new). A space is shown in one window at a time. Answers {window, space}."),
+    cmd("window.close", &[opt("window")], "Close a window: another window by id (`herdr-app status` lists them; its space goes back to the main window, its terminals keep running), by default the one the key was pressed in. The main window: on Linux, quits."),
     cmd("window.minimize", &[], "Minimize the window."),
     cmd("window.maximize", &[], "Maximize the window, or back."),
 ];

@@ -304,7 +304,9 @@ impl AppWindow {
         }
         let scale = window.scale_factor();
         let active = self.model.active_tab().map(|t| t.id.clone());
-        for tab in self.model.tabs().filter(|t| Some(&t.id) != active.as_ref()) {
+        // Another window's tabs are sized by that window.
+        let elsewhere = |t: &Tab| self.model.space_of(&t.id).is_some_and(|s| self.window_of_space(&s.id).is_some());
+        for tab in self.model.tabs().filter(|t| Some(&t.id) != active.as_ref() && !elsewhere(t)) {
             for pane in tab.shown().panes() {
                 if let Some(t) = self.terms.get(&pane.id)
                     && let Some((cols, rows)) = self.shown_size(tab, &pane.id, window)
