@@ -1147,8 +1147,14 @@ fn send_token_ok(token: &str) -> bool {
 /// The relay's alert body for an APNs alert payload built here (`aps` and the sealed `h`): the
 /// relay builds `aps` itself, so only the sealed message, category and thread go.
 fn relay_alert_body(payload: &Value, category: &str) -> Value {
-    let thread: String = payload["aps"]["thread-id"].as_str().unwrap_or_default().chars().take(RELAY_THREAD_MAX).collect();
+    let thread = relay_thread(payload["aps"]["thread-id"].as_str().unwrap_or_default());
     json!({ "kind": "alert", "sealed": payload["h"], "category": category, "thread": thread, "priority": 10 })
+}
+
+/// A thread id as the relay takes it: `[A-Za-z0-9._-]`, at most 64. Anything else (the `/` in
+/// `core/terminal`) becomes `.`, so `studio/twenty7/t9` stays distinct as `studio.twenty7.t9`.
+fn relay_thread(thread: &str) -> String {
+    thread.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '.' }).take(RELAY_THREAD_MAX).collect()
 }
 
 /// The relay's body for a Live Activity update or end (`activity_request`'s, in the relay's words).
@@ -1865,9 +1871,15 @@ mod tests {
             "aps": { "alert": { "title": "Herdr", "body": "An agent needs you" }, "mutable-content": 1, "category": "HERDR_PERMISSION", "sound": "default", "thread-id": "studio/t7" },
             "h": { "v": 1, "ct": "Q1Q=", "box": "Qk9Y" },
         });
-        assert_eq!(relay_alert_body(&payload, "HERDR_PERMISSION").to_string(), r#"{"kind":"alert","sealed":{"v":1,"ct":"Q1Q=","box":"Qk9Y"},"category":"HERDR_PERMISSION","thread":"studio/t7","priority":10}"#);
+        assert_eq!(relay_alert_body(&payload, "HERDR_PERMISSION").to_string(), r#"{"kind":"alert","sealed":{"v":1,"ct":"Q1Q=","box":"Qk9Y"},"category":"HERDR_PERMISSION","thread":"studio.t7","priority":10}"#);
+        assert_eq!(payload["aps"]["thread-id"], json!("studio/t7"), "APNs keeps its own thread id");
         let note = note_payload(&note_message("studio", "m2air/t3", "Review", "x"), b"ct", b"box");
-        assert_eq!(relay_alert_body(&note, ""), json!({ "kind": "alert", "sealed": { "v": 1, "ct": "Y3Q=", "box": "Ym94" }, "category": "", "thread": "m2air/t3", "priority": 10 }), "a note: no buttons");
+        assert_eq!(relay_alert_body(&note, ""), json!({ "kind": "alert", "sealed": { "v": 1, "ct": "Y3Q=", "box": "Ym94" }, "category": "", "thread": "m2air.t3", "priority": 10 }), "a note: no buttons");
+        assert_eq!(relay_thread("studio/t5x"), "studio.t5x");
+        assert_eq!(relay_thread("studio/twenty7/t9"), "studio.twenty7.t9");
+        assert_eq!(relay_thread("my mac é/t_1-2"), "my.mac...t_1-2", "spaces and non-ASCII too");
+        assert_eq!(relay_thread(&format!("{}/t1", "é".repeat(70))), ".".repeat(64), "cut at 64");
+        assert_eq!(relay_thread(""), "");
         let long = json!({ "aps": { "thread-id": "c".repeat(100) }, "h": {} });
         assert_eq!(relay_alert_body(&long, "")["thread"].as_str().unwrap().len(), 64);
     }
