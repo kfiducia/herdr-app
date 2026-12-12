@@ -49,7 +49,9 @@ function items(p, git) {
               toProgram
                 ? ["Use Herdr right-click menu", "terminal.right_click", { terminal: term.address, to: "menu" }]
                 : ["Send right-clicks to pane", "terminal.right_click", { terminal: term.address, to: "program" }],
-              // Muted: no sound or toast when it finishes or needs you (herdr.mute).
+              // Muted (herdr.mute=1): its automatic done/needs-you alerts are fully silenced (sound,
+              // toast, system notification, push); a notification.show posted about it still shows
+              // on the desktop but is never pushed.
               term.labels?.["herdr.mute"] === "1"
                 ? ["Unmute alerts", "terminal.mute", { terminal: term.address, muted: false }]
                 : ["Mute alerts", "terminal.mute", { terminal: term.address, muted: true }],

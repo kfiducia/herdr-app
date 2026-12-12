@@ -135,8 +135,10 @@ herdr-app do notification.show '{"title":"Review ready","body":"PR 12","level":"
 
 Agents you start for the person but report on yourself (workers of a team)
 can stay quiet: `hc run --label herdr.mute=1 ...` or `terminal.mute
-{terminal, muted: true}` stops their done/needs-you sound, toast and push,
-while their status still shows. Only mute when asked or when you report
+{terminal, muted: true}` fully silences their automatic done/needs-you
+alerts (no sound, toast, system notification or phone push), while their
+status still shows. A `notification.show` you post about a muted terminal is
+still shown on the desktop, but never pushed. Only mute when asked or when you report
 their results yourself.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)

@@ -907,7 +907,8 @@ The main ones:
   to go to an agent. It replies `{overlay}`, the toast's id for `overlay.close`.
   `herdr-app do notification.show --title "Review ready" --body "PR 12" --level success`.
   When nobody is at any Mac, it is also pushed to Herdr mobile phones (`system: false`
-  doesn't), unless `action.args.terminal` names a muted terminal.
+  doesn't), unless `action.args.terminal` names a muted terminal (or one whose labels
+  can't be read). On the desktop it shows either way: muting silences only automatic alerts.
 - Links: `herdr://terminal/<address>` (`open 'herdr://terminal/m2air/t2g'` on macOS;
   a bare `t2g` is this computer's, and `/` may be written `%2F`) brings Herdr forward
   and shows that terminal as `agent.focus` does, starting Herdr if needed;

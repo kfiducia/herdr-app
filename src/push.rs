@@ -137,7 +137,8 @@ pub fn on_toast(note: &Value) {
 }
 
 /// A `notification.show` note: push it (state "note", no buttons) when nobody is at any Mac.
-/// `terminal` is the address its click opens, or "". A `herdr.mute` terminal is never pushed.
+/// `terminal` is the address its click opens, or "". A note about a `herdr.mute=1` terminal, or
+/// one whose labels can't be read, is never pushed (the desktop still shows it: it was asked for).
 pub fn on_note(note: &Value) {
     if note.get("system").and_then(Value::as_bool) == Some(false) {
         return;
@@ -151,10 +152,9 @@ pub fn on_note(note: &Value) {
             tracing::info!("push note: skipped, {who} is in use");
             return Ok(());
         }
-        if !terminal.is_empty()
-            && let Ok(t) = core.call("terminal.get", json!({ "terminal": terminal }))
-            && t.pointer("/labels/herdr.mute").and_then(Value::as_str) == Some("1")
-        {
+        // About a terminal: pushed only once it's known not to be muted (a failed look stays quiet).
+        if !terminal.is_empty() && note_held(&core.call("terminal.get", json!({ "terminal": terminal })).map_err(|e| e.to_string())) {
+            tracing::info!("push note: not pushed, {terminal} is muted or can't be read");
             return Ok(());
         }
         let allowed = NOTE_THROTTLE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(NoteThrottle::default).allow(&terminal, &title, Instant::now());
@@ -226,6 +226,12 @@ fn note_message(this_core: &str, terminal: &str, title: &str, body: &str) -> Val
     json!({ "core": core, "terminal": terminal, "title": cut(title, NOTE_TITLE), "body": cut(body, NOTE_BODY), "state": "note", "turn": 0 })
 }
 
+/// Whether a note about a terminal stays off the phone: it's muted (`herdr.mute=1`), or its
+/// `terminal.get` failed, so whether it's muted is unknown.
+fn note_held(found: &Result<Value, String>) -> bool {
+    found.as_ref().map_or(true, |t| t.pointer("/labels/herdr.mute").and_then(Value::as_str) == Some("1"))
+}
+
 /// Notes pushed lately: a script posting in a loop mustn't flood the phone.
 static NOTE_THROTTLE: Mutex<Option<NoteThrottle>> = Mutex::new(None);
 /// One push per (terminal, title) in this long, and at most `NOTE_PER_MINUTE` a minute in all.
@@ -291,6 +297,14 @@ mod note_tests {
         assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("t7")));
         let m = note_message("studio", "", "x", "");
         assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("")), "about no terminal");
+    }
+
+    #[test]
+    fn a_note_about_a_muted_or_unreadable_terminal_stays_off_the_phone() {
+        assert!(note_held(&Ok(json!({ "labels": { "herdr.mute": "1" } }))));
+        assert!(note_held(&Err("no such terminal".into())), "fails closed");
+        assert!(!note_held(&Ok(json!({ "labels": {} }))));
+        assert!(!note_held(&Ok(json!({ "labels": { "herdr.mute": "" } }))));
     }
 
     #[test]
