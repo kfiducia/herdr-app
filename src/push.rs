@@ -719,7 +719,8 @@ pub fn on_terminals(core: &Arc<Core>, list: &Value) {
 }
 
 /// Across live terminals: blocked ones (the root or a sub-agent) need you unless muted,
-/// whether or not snoozed (a blocked agent is never hidden); the rest count by their status.
+/// whether or not snoozed (a blocked agent is never hidden); the rest count by their status,
+/// and a finished one counts as done only until someone looks at it (`finished_unseen`).
 fn counts(list: &Value) -> Counts {
     let mut counts = Counts::default();
     for t in list.get("terminals").and_then(Value::as_array).into_iter().flatten() {
@@ -734,11 +735,24 @@ fn counts(list: &Value) -> Counts {
             counts.needs_you += 1;
         } else if word == Some("working") {
             counts.working += 1;
-        } else if word == Some("done") {
+        } else if finished_unseen(t, word) {
             counts.done += 1;
         }
     }
     counts
+}
+
+/// The window's "done" (`Model::status`): an agent that stopped (not working, blocked or in
+/// error) on a turn nobody has looked at yet. Once a client shares `herdr.seen` for it, the
+/// turn decides, whatever the core's word (an idle agent with an unseen turn is done, a
+/// "done" one that was looked at is idle). Without the label, the core's "done" stands.
+fn finished_unseen(t: &Value, word: Option<&str>) -> bool {
+    let Some(word) = word.filter(|w| !matches!(*w, "working" | "blocked" | "error")) else { return false };
+    let seen = t.pointer("/labels/herdr.seen").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
+    match seen {
+        Some(seen) => t.get("turn").and_then(Value::as_u64).unwrap_or(0) > seen,
+        None => word == "done",
+    }
 }
 
 /// The last update sent to one activity.
@@ -761,7 +775,10 @@ enum Next {
 }
 
 /// Whether an activity gets `counts` now: on change only, at most every 30 s, except at once
-/// (and at priority 10) when more agents need you. Once the counts have all been zero since
+/// when more agents need you. Changes go at priority 10, so a locked phone shows them now
+/// rather than when iOS gets round to it. Apple budgets priority-10 Live Activity pushes (the
+/// app doesn't ask for frequent updates) and throttles silently, the reply still 200: if updates
+/// start lagging, send only the more-need-you ones at 10 again, or widen the 30 s gap. Once the counts have all been zero since
 /// `zero_since` for 2 minutes, it's ended, and an ended activity's token gets nothing more (a
 /// new activity comes with a new token). Only a push can end it while the phone is in the
 /// background. Unchanged non-zero counts go again every 10 minutes (priority 5), with a fresh
@@ -786,7 +803,7 @@ fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) 
     } else {
         match last {
             Some(s) if now < s.at_ms + ACTIVITY_GAP_MS => Next::At(s.at_ms + ACTIVITY_GAP_MS),
-            _ => Next::Send { priority: 5 },
+            _ => Next::Send { priority: 10 },
         }
     };
     match (update, end_at) {
@@ -1689,6 +1706,25 @@ mod tests {
     }
 
     #[test]
+    fn done_counts_only_turns_nobody_has_seen() {
+        let at = |status: &str, turn: u64, seen: Option<&str>| {
+            let labels = seen.map_or(json!({}), |s| json!({ "herdr.seen": s }));
+            json!({ "address": "t1", "state": "live", "status": { "state": status }, "turn": turn, "labels": labels })
+        };
+        let done = |t: Value| counts(&json!({ "terminals": [t] })).done;
+        assert_eq!(done(at("done", 4, Some("4"))), 0, "looked at since it finished: idle, as in the window");
+        assert_eq!(done(at("done", 4, Some("3"))), 1, "finished after the last look");
+        assert_eq!(done(at("idle", 4, Some("3"))), 1, "the turn decides, not the core's word");
+        assert_eq!(done(at("idle", 4, Some("4"))), 0);
+        assert_eq!(done(at("done", 4, None)), 1, "no client shares herdr.seen: the core's word");
+        assert_eq!(done(at("idle", 4, None)), 0);
+        assert_eq!(done(at("done", 4, Some("junk"))), 1, "an unreadable label is no label");
+        assert_eq!(done(at("working", 9, Some("1"))), 0, "working is working");
+        assert_eq!(done(at("error", 9, Some("1"))), 0);
+        assert_eq!(done(json!({ "address": "t2", "state": "live", "turn": 9, "labels": { "herdr.seen": "1" } })), 0, "not an agent");
+    }
+
+    #[test]
     fn counts_cover_live_terminals_local_and_remote() {
         let now = now_ms();
         let list = json!({ "terminals": [
@@ -1711,11 +1747,11 @@ mod tests {
     fn activity_updates_go_on_change_at_most_every_30_seconds_unless_more_need_you() {
         let c = |needs_you, working, done| Counts { needs_you, working, done };
         let at = 1_000_000u64;
-        assert_eq!(next(None, c(0, 1, 0), at, None), Next::Send { priority: 5 }, "a new activity gets the counts");
+        assert_eq!(next(None, c(0, 1, 0), at, None), Next::Send { priority: 10 }, "a new activity gets the counts");
         assert_eq!(next(None, c(1, 0, 0), at, None), Next::Send { priority: 10 });
         let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
         assert_eq!(next(Some(&last), c(1, 1, 1), at + 5_000, None), Next::At(at + 30_000), "too soon");
-        assert_eq!(next(Some(&last), c(1, 1, 1), at + 30_000, None), Next::Send { priority: 5 });
+        assert_eq!(next(Some(&last), c(1, 1, 1), at + 30_000, None), Next::Send { priority: 10 }, "a change is urgent too");
         assert_eq!(next(Some(&last), c(2, 1, 0), at + 5_000, None), Next::Send { priority: 10 }, "more need you: at once");
         assert_eq!(next(Some(&last), c(0, 3, 0), at + 5_000, None), Next::At(at + 30_000), "fewer need you waits");
     }
@@ -1743,7 +1779,7 @@ mod tests {
         let since = Some(at + 10_000);
         // The zeros go out as an update first (after the gap), then the end is due 2 min on.
         assert_eq!(next(Some(&last), zero, at + 10_000, since), Next::At(at + 30_000));
-        assert_eq!(next(Some(&last), zero, at + 30_000, since), Next::Send { priority: 5 });
+        assert_eq!(next(Some(&last), zero, at + 30_000, since), Next::Send { priority: 10 });
         let zeros = Sent { counts: zero, at_ms: at + 30_000, ended: false };
         assert_eq!(next(Some(&zeros), zero, at + 60_000, since), Next::At(at + 130_000), "wake when it's due");
         assert_eq!(next(Some(&zeros), zero, at + 130_000, since), Next::End);
@@ -1751,7 +1787,7 @@ mod tests {
         let ended = Sent { counts: zero, at_ms: at + 130_000, ended: true };
         assert_eq!(next(Some(&ended), zero, at + 900_000, since), Next::Nothing, "nothing more to that token");
         assert_eq!(next(Some(&ended), Counts { needs_you: 1, working: 0, done: 0 }, at + 900_000, None), Next::Nothing, "not even when agents come back");
-        assert_eq!(next(Some(&zeros), Counts { needs_you: 0, working: 0, done: 1 }, at + 200_000, None), Next::Send { priority: 5 }, "something to show again: no end");
+        assert_eq!(next(Some(&zeros), Counts { needs_you: 0, working: 0, done: 1 }, at + 200_000, None), Next::Send { priority: 10 }, "something to show again: no end");
     }
 
     #[test]
