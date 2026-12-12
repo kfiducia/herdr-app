@@ -362,7 +362,7 @@ fn read_loop() {
         let wait = if poked { MOBILE_GAP } else { MOBILE_EVERY };
         let due = read_at.map_or(Instant::now(), |at| at + wait);
         if Instant::now() < due {
-            std::thread::park_timeout(due - Instant::now());
+            std::thread::park_timeout(due.saturating_duration_since(Instant::now()));
             continue;
         }
         let Some(core) = core else {
@@ -559,7 +559,10 @@ mod tests {
         assert_eq!(next_wake(t0, Some(t0), false, Some(t0 + s(2)), None, None), t0 + s(2), "retry");
         // Never busy-loops, never sleeps past a heartbeat.
         assert_eq!(next_wake(t0, None, false, None, None, None), t0 + Duration::from_millis(50));
-        assert_eq!(next_wake(t0, Some(t0 - s(600)), false, None, None, None), t0 + Duration::from_millis(50));
+        // Written long ago (built forward from it: an Instant can't go before boot on Windows).
+        let long_ago = t0;
+        let later = long_ago + s(600);
+        assert_eq!(next_wake(later, Some(long_ago), false, None, None, None), later + Duration::from_millis(50));
     }
 
     #[test]
