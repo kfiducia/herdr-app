@@ -9562,12 +9562,21 @@ export default class Probe extends View {
             this.model.add_space_unshown("two", "two", "/", super::Tab::new("t3", "", "d", "term-d"));
             this.model.add_space_unshown("vps/three", "three", "/", super::Tab::new("vps/t4", "", "vps/e", "vps/term-e"));
             this.model.space_mut("vps/three").unwrap().machine = Some("vps".into());
-            for t in ["term-a", "term-b", "term-c"] {
+            // term-b isn't listed yet (just started): its label is written all the same.
+            for t in ["term-a", "term-c"] {
                 this.live.insert(t.into(), json!({ "address": t, "keep": true, "labels": { "herdr.space": "one", "herdr.tab": if t == "term-c" { "t2" } else { "t1" } } }));
             }
             this.documents.entry(String::new()).or_default().available = true;
             this.documents.entry("vps".into()).or_default().available = true;
             this.sync(window, cx);
+        });
+        let (core, sent) = crate::hc::recording();
+        // The labels each terminal was sent, in order.
+        let written = |t: &str| sent.lock().unwrap().iter()
+            .filter(|r| r["method"] == "terminal.label" && r["params"]["terminal"] == t)
+            .map(|r| r["params"]["labels"].clone()).collect::<Vec<_>>();
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
 
             // The shown tab (no id), first in "two": its splits and terminals come along, and it's followed.
             let out = this.run_as("tab.move", json!({ "space": "two", "index": 1 }), false, window, cx);
@@ -9577,15 +9586,32 @@ export default class Probe extends View {
             assert_eq!(this.model.tab("t1").unwrap().name, "server");
             assert_eq!(this.model.pane_of("term-b").as_deref(), Some("b"));
             assert_eq!(this.model.active_tab().unwrap().id, "t1");
-            for t in ["term-a", "term-b"] {
-                assert_eq!(this.live[t]["labels"]["herdr.space"], "two", "{t} is adopted into its new space if it loses its pane");
-                assert_eq!(this.live[t]["labels"]["herdr.tab"], "t1");
-            }
+            assert_eq!(this.live["term-a"]["labels"]["herdr.space"], "two");
+            assert_eq!(this.live["term-a"]["labels"]["herdr.tab"], "t1");
             assert_eq!(this.live["term-c"]["labels"]["herdr.space"], "one", "the tab left behind keeps its label");
+        });
+        cx.run_until_parked();
+        for t in ["term-a", "term-b"] {
+            assert_eq!(written(t), [json!({ "herdr.space": "two" })], "{t} is adopted into its new space if it loses its pane");
+        }
+        assert!(written("term-c").is_empty());
+        view.update_in(cx, |this, window, cx| {
+            // Back and forth at once: the writes land in order, so core ends where the tab is.
+            for space in ["one", "two"] {
+                let out = this.run_as("tab.move", json!({ "id": "t1", "space": space }), false, window, cx);
+                assert!(out.get("error").is_none(), "{out}");
+            }
 
-            // Another machine's space, a bad space and by with space: refused, nothing moves.
+        });
+        cx.run_until_parked();
+        assert_eq!(written("term-a").last(), Some(&json!({ "herdr.space": "two" })));
+        assert_eq!(written("term-a").len(), 3);
+        view.update_in(cx, |this, window, cx| {
+            // Another machine's space, a bad space, by or a bad index with space: refused, nothing moves.
             for args in [json!({ "id": "t2", "space": "vps/three" }), json!({ "id": "t2", "space": "nope" }),
-                json!({ "id": "t2", "space": "two", "by": 1 }), json!({ "id": "t2", "space": 3 })] {
+                json!({ "id": "t2", "space": "two", "by": 1 }), json!({ "id": "t2", "space": 3 }),
+                json!({ "id": "t2", "space": "two", "index": -1 }), json!({ "id": "t2", "space": "two", "index": "2" }),
+                json!({ "id": "t2", "space": "two", "index": 1.5 })] {
                 let out = this.run_as("tab.move", args.clone(), false, window, cx);
                 assert!(out.get("error").is_some(), "{args}: {out}");
                 assert_eq!(tabs(this, "one").unwrap(), ["t2"], "{args}");
@@ -9595,7 +9621,7 @@ export default class Probe extends View {
             let out = this.run_as("tab.move", json!({ "id": "t2", "space": "two" }), false, window, cx);
             assert!(out.get("error").is_none(), "{out}");
             assert_eq!(tabs(this, "one"), None);
-            assert_eq!(tabs(this, "two").unwrap(), ["t1", "t3", "t2"]);
+            assert_eq!(tabs(this, "two").unwrap(), ["t3", "t1", "t2"], "t1 came back last");
             assert_eq!(this.model.active.as_deref(), Some("two"));
         });
     }

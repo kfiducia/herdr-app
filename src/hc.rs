@@ -742,6 +742,31 @@ pub fn offline() -> Arc<Core> {
     })
 }
 
+/// A core that answers every call with `{}` and keeps each request it got
+/// (`{method, params, ...}`), in order, for tests that check what was sent.
+#[cfg(test)]
+pub fn recording() -> (Arc<Core>, Arc<Mutex<Vec<Value>>>) {
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
+    let routes = Arc::new(Mutex::new(Routes::default()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (answer, got) = (routes.clone(), seen.clone());
+    std::thread::spawn(move || {
+        for frame in frames {
+            let Some(req) = frame.get(HEADER..).and_then(|b| serde_json::from_slice::<Value>(b).ok()) else { continue };
+            let id = req["id"].as_u64();
+            got.lock().unwrap().push(req);
+            if let Some(tx) = id.and_then(|id| answer.lock().unwrap().replies.remove(&id)) {
+                let _ = tx.send(Ok(json!({})));
+            }
+        }
+    });
+    let (lost_tx, lost) = async_channel::bounded(1);
+    std::mem::forget(lost_tx);
+    let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let core = Arc::new(Core { hello: Value::Null, writer, routes, next_id: AtomicU64::new(1), child: Mutex::new(child), lost });
+    (core, seen)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
