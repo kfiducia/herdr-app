@@ -70,7 +70,7 @@ const ACTIVITY_REFRESH_MS: u64 = 10 * 60 * 1000;
 /// Each Mac sending pushes says so in `SENDER_DOC` this often...
 const ALIVE_EVERY_MS: u64 = 5 * 60 * 1000;
 /// ...and counts as one for this long after.
-const ALIVE_FOR_MS: u64 = 12 * 60 * 1000;
+const ALIVE_FOR_MS: u64 = 8 * 60 * 1000;
 /// Which Mac sends Live Activity updates is worked out again after this long.
 const ELECTED_FOR: Duration = Duration::from_secs(60);
 
@@ -290,28 +290,44 @@ fn final_answer(t: &Value) -> Option<String> {
 }
 
 /// The transcript of the Claude Code process in front of a terminal: its session record
-/// (`~/.claude/sessions/<pid>.json`, rewritten on /clear and /resume) names it. Without one,
-/// the newest transcript of the terminal's folder, if it was written in the last few minutes.
+/// (`~/.claude/sessions/<pid>.json`, rewritten on /clear and /resume) names it, and a record
+/// that is this process's decides (its file missing means no answer, not a guess). Without
+/// one, and only when the program in front is Claude Code, the terminal folder's one
+/// transcript written in the last few minutes; two or more could be anyone's, so none.
 fn transcript_of(home: &Path, t: &Value) -> Option<PathBuf> {
     let front = t.get("foreground");
     let pid = front.and_then(|f| f.get("pid")).and_then(Value::as_u64);
     if let Some(pid) = pid
         && let Ok(text) = std::fs::read_to_string(home.join(".claude").join("sessions").join(format!("{pid}.json")))
         && let Ok(record) = serde_json::from_str::<Value>(&text)
-        && let Some(file) = session_transcript(home, &record, pid)
-        && file.is_file()
+        && record.get("pid").and_then(Value::as_u64) == Some(pid)
     {
-        return Some(file);
+        return session_transcript(home, &record, pid).filter(|file| file.is_file());
+    }
+    if !runs_claude(front?) {
+        return None;
     }
     let cwd = front.and_then(|f| f.get("cwd")).or_else(|| t.get("cwd")).and_then(Value::as_str)?;
     let folder = home.join(".claude").join("projects").join(project_dir(cwd));
-    let newest = std::fs::read_dir(folder)
+    let mut fresh = std::fs::read_dir(folder)
         .ok()?
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .max_by_key(|(at, _)| *at)?;
-    (newest.0.elapsed().unwrap_or(Duration::MAX) < TRANSCRIPT_FRESH).then_some(newest.1)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && p.is_file())
+        .filter(|p| p.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().unwrap_or(Duration::MAX) < TRANSCRIPT_FRESH));
+    let only = fresh.next()?;
+    fresh.next().is_none().then_some(only)
+}
+
+/// Whether the program in front of a terminal is Claude Code (its name or command; as Fleet's
+/// `kindOf` tells).
+fn runs_claude(front: &Value) -> bool {
+    let named = |s: &str| {
+        let base = s.rsplit(['/', '\\']).next().unwrap_or(s).to_ascii_lowercase();
+        base.match_indices("claude").any(|(i, _)| i == 0 || !base.as_bytes()[i - 1].is_ascii_alphabetic())
+    };
+    let argv0 = front.get("argv").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str);
+    [front.get("name").and_then(Value::as_str), argv0].into_iter().flatten().any(named)
 }
 
 /// Where a session record's conversation is written, if the record is this process's.
@@ -349,26 +365,34 @@ fn base36(mut n: u64) -> String {
     digits.iter().rev().collect()
 }
 
-/// The last `most` bytes of a file, from its first whole line.
+/// The whole lines among the last `most` bytes of a file: a line cut at the start, or one
+/// still being written at the end, is left out.
 fn read_tail(path: &Path, most: u64) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let from = len.saturating_sub(most);
     file.seek(SeekFrom::Start(from))?;
-    let mut bytes = Vec::with_capacity((len - from) as usize);
-    file.read_to_end(&mut bytes)?;
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(if from == 0 { text } else { text.split_once('\n').map(|(_, rest)| rest.to_owned()).unwrap_or_default() })
+    let text = if from == 0 { text.as_str() } else { text.split_once('\n').map_or("", |(_, rest)| rest) };
+    Ok(text.rfind('\n').map_or("", |end| &text[..=end]).to_owned())
 }
 
 /// The last assistant text of the latest turn in transcript lines (JSONL), whitespace
 /// collapsed and cut to `ANSWER_MAX` characters. One reply can span several lines (one per
-/// content block, same message id); a person's prompt ends the search.
+/// content block, same message id); a person's prompt ends the search. When the last line
+/// doesn't parse (written as it was read), there's no answer rather than an older one.
 fn last_answer(lines: &str) -> Option<String> {
     let mut reply: Option<String> = None;
     let mut parts: Vec<String> = Vec::new();
-    for line in lines.lines().rev() {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
+    let mut first = true;
+    for line in lines.lines().rev().filter(|l| !l.trim().is_empty()) {
+        let parsed = serde_json::from_str::<Value>(line);
+        if std::mem::take(&mut first) && parsed.is_err() {
+            return None;
+        }
+        let Ok(entry) = parsed else { continue };
         if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) || entry.get("isMeta").and_then(Value::as_bool) == Some(true) {
             continue;
         }
@@ -537,6 +561,8 @@ fn activity_request(topic: &str, counts: Counts, now_ms: u64, priority: u8, end:
         format!("apns-topic: {topic}.push-type.liveactivity"),
         "apns-push-type: liveactivity".to_owned(),
         format!("apns-priority: {priority}"),
+        // Apple keeps it for a phone that's off this long, then drops it (an update that old is stale).
+        format!("apns-expiration: {}", now_ms / 1000 + ACTIVITY_STALE_S),
     ];
     let now = now_ms / 1000;
     let mut body = json!({
@@ -588,6 +614,34 @@ fn activity_sender(core: &Core) -> bool {
     sends_activity(&core_name(core), &presences, now_ms())
 }
 
+/// What APNs's answer to a Live Activity push means for its token.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Delivered,
+    /// 410 (the activity ended) or 400 BadDeviceToken: never again, until the phone registers a new token.
+    Dead,
+    /// No answer, a timeout or a server error: try again after the gap.
+    Retry,
+}
+
+/// `answer`: APNs's HTTP status and response body, or why curl got none.
+fn outcome(answer: &Result<(u16, String), String>) -> Outcome {
+    match answer {
+        Ok((200, _)) => Outcome::Delivered,
+        Ok((410, _)) => Outcome::Dead,
+        Ok((400, body)) if serde_json::from_str::<Value>(body).is_ok_and(|b| b.get("reason").and_then(Value::as_str) == Some("BadDeviceToken")) => Outcome::Dead,
+        _ => Outcome::Retry,
+    }
+}
+
+/// `next`, but a token whose last push failed waits out the gap first.
+fn next_try(last: Option<&Sent>, failed_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
+    match failed_at {
+        Some(at) if now < at + ACTIVITY_GAP_MS => Next::At(at + ACTIVITY_GAP_MS),
+        _ => next(last, counts, now, zero_since),
+    }
+}
+
 /// Starts the Live Activity sender (from `init`, once pushes are configured).
 fn start_activity() {
     let (tx, rx) = mpsc::channel();
@@ -602,6 +656,9 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
     // Since when every count has been zero.
     let mut zero_since: Option<u64> = None;
     let mut sent: HashMap<String, Sent> = HashMap::new();
+    // Tokens whose last push failed (when), and tokens APNs refused for good.
+    let mut failed: HashMap<String, u64> = HashMap::new();
+    let mut dead: HashSet<String> = HashSet::new();
     let mut elected: Option<(bool, Instant)> = None;
     let mut due: Option<u64> = None;
     loop {
@@ -628,13 +685,17 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
         let (Some(counts), Some(core), Some(config)) = (latest, current_core(), config()) else { continue };
         if elected.is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
             let me = activity_sender(&core);
-            if elected.is_none_or(|(was, _)| was != me) {
-                tracing::info!("push: this Mac {} Live Activity updates", if me { "sends" } else { "leaves to another Mac" });
+            match (elected.map(|(was, _)| was), me) {
+                (Some(false), true) => tracing::info!("push: this Mac takes over Live Activity updates (no earlier-named Mac sends any more)"),
+                (Some(true), false) => tracing::info!("push: another Mac takes over Live Activity updates"),
+                (None, me) => tracing::info!("push: this Mac {} Live Activity updates", if me { "sends" } else { "leaves to another Mac" }),
+                _ => {}
             }
             elected = Some((me, Instant::now()));
         }
         if elected.is_some_and(|(me, _)| !me) {
             sent.clear();
+            failed.clear();
             continue;
         }
         let Ok(devices) = core.call("doc.get", json!({ "name": DEVICES_DOC })) else { continue };
@@ -646,8 +707,11 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                 continue;
             }
             running.insert(token.to_owned());
+            if dead.contains(token) {
+                continue;
+            }
             let now = now_ms();
-            let (priority, end) = match next(sent.get(token), counts, now, zero_since) {
+            let (priority, end) = match next_try(sent.get(token), failed.get(token).copied(), counts, now, zero_since) {
                 Next::Nothing => continue,
                 Next::At(at) => {
                     due = Some(due.map_or(at, |d| d.min(at)));
@@ -656,28 +720,44 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                 Next::Send { priority } => (priority, false),
                 Next::End => (5, true),
             };
-            if let Err(e) = send_activity(&config, device, token, counts, now, priority, end) {
-                tracing::warn!("live activity to {id}: {e}");
+            let answer = send_activity(&config, device, token, counts, now, priority, end);
+            match outcome(&answer) {
+                Outcome::Delivered => {
+                    failed.remove(token);
+                    sent.insert(token.to_owned(), Sent { counts, at_ms: now, ended: end });
+                    if end {
+                        tracing::info!("live activity to {id} ended: nothing to show");
+                    } else {
+                        tracing::info!("live activity to {id} updated: {} need you, {} working, {} done", counts.needs_you, counts.working, counts.done);
+                    }
+                }
+                Outcome::Dead => {
+                    tracing::info!("live activity to {id}: its token is gone ({answer:?}); waiting for a new one");
+                    failed.remove(token);
+                    sent.remove(token);
+                    dead.insert(token.to_owned());
+                }
+                Outcome::Retry => {
+                    tracing::warn!("live activity to {id}: {answer:?}; trying again in 30 s");
+                    failed.insert(token.to_owned(), now);
+                    let at = now + ACTIVITY_GAP_MS;
+                    due = Some(due.map_or(at, |d| d.min(at)));
+                }
             }
-            // Sent or refused (an ended activity answers 410): try again after the gap.
-            sent.insert(token.to_owned(), Sent { counts, at_ms: now, ended: end });
         }
         sent.retain(|token, _| running.contains(token));
+        failed.retain(|token, _| running.contains(token));
+        dead.retain(|token| running.contains(token));
     }
 }
 
-fn send_activity(config: &Config, device: &Value, token: &str, counts: Counts, now: u64, priority: u8, end: bool) -> Result<(), String> {
+/// APNs's status and body for one Live Activity push, or why there's none.
+fn send_activity(config: &Config, device: &Value, token: &str, counts: Counts, now: u64, priority: u8, end: bool) -> Result<(u16, String), String> {
     let environment = device.get("environment").and_then(Value::as_str).unwrap_or_default();
     let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
     let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
     let (headers, body) = activity_request(topic, counts, now, priority, end);
-    post(&auth_token(config, key)?, environment, token, &headers, &body)?;
-    if end {
-        tracing::info!("live activity ended ({environment}): nothing to show");
-        return Ok(());
-    }
-    tracing::info!("live activity updated ({environment}): {} need you, {} working, {} done", counts.needs_you, counts.working, counts.done);
-    Ok(())
+    post(&auth_token(config, key)?, environment, token, &headers, &body)
 }
 
 // ---- APNs.
@@ -733,13 +813,13 @@ fn send(config: &Config, device: &Value, message: &Value, plain: &[u8]) -> Resul
 }
 
 /// One APNs request with these headers (Live Activity updates; `send` keeps its own for
-/// alerts). curl speaks HTTP/2, which APNs requires; the body goes on stdin, the token in a
-/// header.
-fn post(auth: &str, environment: &str, token: &str, headers: &[String], body: &Value) -> Result<(), String> {
+/// alerts): its HTTP status and response body (APNs's `reason`), or why curl got no answer.
+/// curl speaks HTTP/2, which APNs requires; the body goes on stdin, the token in a header.
+fn post(auth: &str, environment: &str, token: &str, headers: &[String], body: &Value) -> Result<(u16, String), String> {
     let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
     let mut command = Command::new("/usr/bin/curl");
     command
-        .args(["-sS", "--http2", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}"])
+        .args(["-sS", "--http2", "--max-time", "15", "-w", "\n%{http_code}"])
         .args(["-H", &format!("authorization: bearer {auth}")]);
     for header in headers {
         command.args(["-H", header]);
@@ -753,11 +833,12 @@ fn post(auth: &str, environment: &str, token: &str, headers: &[String], body: &V
         .map_err(|e| e.to_string())?;
     child.stdin.take().ok_or("no stdin")?.write_all(body.to_string().as_bytes()).map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let status = String::from_utf8_lossy(&out.stdout);
-    if status != "200" {
-        return Err(format!("APNs answered {status}: {}", String::from_utf8_lossy(&out.stderr)));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (answer, status) = stdout.rsplit_once('\n').unwrap_or(("", &stdout));
+    match status.trim().parse::<u16>() {
+        Ok(status) if status > 0 => Ok((status, answer.to_owned())),
+        _ => Err(format!("no answer from APNs: {}", String::from_utf8_lossy(&out.stderr).trim())),
     }
-    Ok(())
 }
 
 /// Wire format v1: (ML-KEM-1024 ciphertext, nonce || AES-256-GCM ciphertext || tag).
@@ -937,6 +1018,7 @@ mod tests {
     #[test]
     fn the_final_answer_is_the_last_reply_of_the_turn() {
         let lines = [
+            "{ not json".to_owned(),
             prompt("first question"),
             reply("m1", json!([{ "type": "text", "text": "old answer" }])),
             prompt("second question"),
@@ -947,10 +1029,16 @@ mod tests {
             reply("m3", json!([{ "type": "text", "text": "- two" }])),
             line(json!({ "type": "system", "subtype": "turn_duration" })),
             line(json!({ "type": "assistant", "isSidechain": true, "message": { "id": "s", "content": [{ "type": "text", "text": "a sub-agent" }] } })),
-            "{ not json".to_owned(),
+            String::new(),
         ]
         .join("\n");
         assert_eq!(last_answer(&lines).as_deref(), Some("All done: - one - two"));
+    }
+
+    #[test]
+    fn a_last_line_that_does_not_parse_gives_no_answer() {
+        let lines = [reply("m1", json!([{ "type": "text", "text": "an older answer" }])), "{\"type\":\"assistant\",\"mess".to_owned()].join("\n");
+        assert_eq!(last_answer(&lines), None, "not the older answer: the fallback body is used");
     }
 
     #[test]
@@ -985,6 +1073,10 @@ mod tests {
         std::fs::write(&file, "aaaa\nbbbb\ncccc\n").unwrap();
         assert_eq!(read_tail(&file, 7).unwrap(), "cccc\n");
         assert_eq!(read_tail(&file, 100).unwrap(), "aaaa\nbbbb\ncccc\n");
+        // A line still being written is left out.
+        std::fs::write(&file, "aaaa\nbbbb\n{\"type\":\"assi").unwrap();
+        assert_eq!(read_tail(&file, 100).unwrap(), "aaaa\nbbbb\n");
+        assert_eq!(read_tail(&file, 12).unwrap(), "", "no whole line in the tail");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -998,12 +1090,34 @@ mod tests {
         std::fs::write(home.join(".claude/sessions/42.json"), json!({ "pid": 42, "sessionId": "abc-123", "cwd": "/src/app.x" }).to_string()).unwrap();
         let t = json!({ "foreground": { "pid": 42, "cwd": "/elsewhere" } });
         assert_eq!(transcript_of(&home, &t), Some(projects.join("abc-123.jsonl")));
-        // Another process's record: the folder's newest transcript, fresh, instead.
+        // This process's record, but its file is missing: no answer, not another file's.
+        std::fs::write(home.join(".claude/sessions/45.json"), json!({ "pid": 45, "sessionId": "gone", "cwd": "/src/app.x" }).to_string()).unwrap();
+        let claude = |pid: u64| json!({ "foreground": { "pid": pid, "name": "claude", "argv": ["claude", "--resume"], "cwd": "/src/app.x" } });
+        assert_eq!(transcript_of(&home, &claude(45)), None);
+        // Another process's record: the folder's one fresh transcript, but only for Claude Code.
         std::fs::write(home.join(".claude/sessions/43.json"), json!({ "pid": 7, "sessionId": "zzz", "cwd": "/src/app.x" }).to_string()).unwrap();
-        assert_eq!(transcript_of(&home, &json!({ "foreground": { "pid": 43, "cwd": "/src/app.x" } })), Some(projects.join("abc-123.jsonl")));
+        assert_eq!(transcript_of(&home, &claude(43)), Some(projects.join("abc-123.jsonl")));
+        assert_eq!(transcript_of(&home, &json!({ "foreground": { "pid": 43, "name": "vim", "argv": ["vim"], "cwd": "/src/app.x" } })), None, "not Claude Code");
+        assert_eq!(transcript_of(&home, &json!({ "foreground": { "pid": 43, "cwd": "/src/app.x" } })), None, "can't tell what runs");
+        // Two fresh transcripts in the folder: could be either session's.
+        std::fs::write(projects.join("def-456.jsonl"), "").unwrap();
+        assert_eq!(transcript_of(&home, &claude(43)), None, "ambiguous");
+        std::fs::create_dir_all(projects.join("dir.jsonl")).unwrap();
+        std::fs::remove_file(projects.join("def-456.jsonl")).unwrap();
+        assert_eq!(transcript_of(&home, &claude(43)), Some(projects.join("abc-123.jsonl")), "a folder named .jsonl isn't a transcript");
         assert_eq!(session_transcript(&home, &json!({ "pid": 42, "sessionId": "../x", "cwd": "/" }), 42), None);
-        assert_eq!(transcript_of(&home, &json!({ "foreground": { "pid": 44, "cwd": "/nowhere" } })), None);
+        assert_eq!(transcript_of(&home, &json!({ "foreground": { "pid": 44, "name": "claude", "cwd": "/nowhere" } })), None);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn claude_code_is_told_by_its_program_name() {
+        assert!(runs_claude(&json!({ "name": "claude" })));
+        assert!(runs_claude(&json!({ "argv": ["/opt/homebrew/bin/claude", "-c"] })));
+        assert!(runs_claude(&json!({ "name": "node", "argv": ["claude-code"] })));
+        assert!(!runs_claude(&json!({ "name": "zsh", "argv": ["-zsh"] })));
+        assert!(!runs_claude(&json!({ "name": "myclaude" })), "a word that merely contains it");
+        assert!(!runs_claude(&json!({})));
     }
 
     #[test]
@@ -1090,6 +1204,7 @@ mod tests {
     fn an_activity_end_is_built_for_activitykit() {
         let (headers, body) = activity_request("com.example.herdr", Counts::default(), 1_797_000_000_123, 5, true);
         assert_eq!(headers[1], "apns-push-type: liveactivity");
+        assert_eq!(headers[3], "apns-expiration: 1797000900", "15 minutes");
         assert_eq!(body, json!({ "aps": {
             "timestamp": 1_797_000_000u64,
             "event": "end",
@@ -1105,6 +1220,7 @@ mod tests {
             "apns-topic: com.example.herdr.push-type.liveactivity".to_owned(),
             "apns-push-type: liveactivity".to_owned(),
             "apns-priority: 10".to_owned(),
+            "apns-expiration: 1797000900".to_owned(),
         ]);
         assert_eq!(body, json!({ "aps": {
             "timestamp": 1_797_000_000u64,
@@ -1113,6 +1229,33 @@ mod tests {
             "stale-date": 1_797_000_900u64,
         }}));
         assert_eq!(activity_request("x", Counts::default(), 0, 5, false).0[2], "apns-priority: 5");
+    }
+
+    #[test]
+    fn apns_answers_decide_whether_a_token_is_tried_again() {
+        assert_eq!(outcome(&Ok((200, String::new()))), Outcome::Delivered);
+        assert_eq!(outcome(&Ok((410, r#"{"reason":"Unregistered"}"#.into()))), Outcome::Dead, "the activity ended");
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadDeviceToken"}"#.into()))), Outcome::Dead);
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadPriority"}"#.into()))), Outcome::Retry, "our mistake, not the token's");
+        assert_eq!(outcome(&Ok((503, String::new()))), Outcome::Retry);
+        assert_eq!(outcome(&Ok((429, String::new()))), Outcome::Retry);
+        assert_eq!(outcome(&Err("curl: (28) timed out".into())), Outcome::Retry, "no answer");
+    }
+
+    #[test]
+    fn a_failed_push_is_tried_again_after_the_gap_and_an_end_until_delivered() {
+        let zero = Counts::default();
+        let at = 1_000_000u64;
+        let since = Some(at);
+        // The end push failed at +130 s: not ended, tried again 30 s later.
+        let zeros = Sent { counts: zero, at_ms: at, ended: false };
+        assert_eq!(next_try(Some(&zeros), Some(at + 130_000), zero, at + 140_000, since), Next::At(at + 160_000));
+        assert_eq!(next_try(Some(&zeros), Some(at + 130_000), zero, at + 160_000, since), Next::End);
+        // An update that failed goes again after the gap, even when more agents need you.
+        let one = Counts { needs_you: 1, working: 0, done: 0 };
+        assert_eq!(next_try(None, Some(at), one, at + 1_000, None), Next::At(at + 30_000));
+        assert_eq!(next_try(None, Some(at), one, at + 30_000, None), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, None, one, at, None), Next::Send { priority: 10 }, "no failure: as before");
     }
 
     #[test]
