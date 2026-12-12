@@ -5,7 +5,7 @@
 // opens this menu again with args as its props (Move to space's list).
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec } from "herdr";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
@@ -21,6 +21,9 @@ async function checkout(folder, on) {
   if (top.code !== 0 || common.code !== 0) return null;
   return common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
 }
+
+// The tallest a menu gets before its items scroll (the popup fits shorter ones).
+const MAX_HEIGHT = 310;
 
 // The spaces a tab can move to: the others on its machine (its terminals stay there).
 function moveTargets(tg) {
@@ -158,6 +161,8 @@ export default class Menu extends View {
     this.git = null;
     this.handle = cx.focus_handle();
     this.handle.focus();
+    // A long list (Move to space with many spaces) scrolls; the keyboard's row stays in view.
+    this.scroll = ScrollHandle.new();
     const p = props();
     const space = p?.tab === "space" && spaces().find((s) => s.id === p.target?.id);
     const folder = space && place(space);
@@ -172,7 +177,7 @@ export default class Menu extends View {
     const it = items(props(), this.git)[i];
     if (!it) return;
     closeOverlay(props()?.overlay);
-    if (it[1] === "submenu") openOverlay({ mod: "menu", kind: "popup", width: 220, height: Math.min(310, items(it[2]).length * 31 + 10), props: it[2] });
+    if (it[1] === "submenu") openOverlay({ mod: "menu", kind: "popup", width: 220, height: MAX_HEIGHT, props: it[2] });
     else if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
     else run(it[1], it[2]);
   }
@@ -184,7 +189,10 @@ export default class Menu extends View {
       .id("menu")
       .track_focus(this.handle)
       .w_full()
+      .max_h(MAX_HEIGHT)
       .min_h(0)
+      .overflow_y_scrollbar()
+      .track_scroll(this.scroll)
       .p(5)
       .bg(t.popover)
       .text_size(12.8)
@@ -194,6 +202,7 @@ export default class Menu extends View {
         else if (e.key === "enter") this.choose(this.at, cx);
         else if (e.key === "escape") closeOverlay(props().overlay);
         else return;
+        this.scroll.scroll_to_item(this.at);
         cx.notify();
       })
       .children(
