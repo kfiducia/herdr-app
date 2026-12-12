@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -38,6 +39,9 @@ const READ_WAIT: Duration = Duration::from_millis(1_500);
 /// The windows report every 400 ms; a screen not reported for this long (the app hung or is
 /// going away) no longer has the keyboard.
 const SCREEN_STALE: Duration = Duration::from_secs(2);
+/// Whether any phone is registered (`herdr-mobile-devices`) is checked again this often; with
+/// none, no phone documents are read.
+const PHONES_EVERY: Duration = Duration::from_secs(60);
 /// How long a quitting app waits to say it's gone.
 const QUIT_WAIT: Duration = Duration::from_millis(500);
 
@@ -74,7 +78,8 @@ struct Shared {
 }
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
-static STARTED: OnceLock<()> = OnceLock::new();
+/// The writer and the phones' reader, woken by `note_screen` and `poke`.
+static STARTED: OnceLock<(Option<Thread>, Option<Thread>)> = OnceLock::new();
 
 fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
@@ -83,22 +88,28 @@ fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
 
 /// The windows' current screen (each poll). Starts the writer and the phones' reader on first use.
 pub fn note_screen(core: &Arc<Core>, screen: Screen) {
-    with(|s| {
-        if !s.core.as_ref().is_some_and(|c| Arc::ptr_eq(c, core)) {
+    let changed = with(|s| {
+        let changed = !s.core.as_ref().is_some_and(|c| Arc::ptr_eq(c, core)) || s.screen != screen;
+        if changed {
             s.core = Some(core.clone());
+            s.screen = screen;
         }
-        s.screen = screen;
         s.screen_at = Some(Instant::now());
+        changed
     });
     // Tests open windows on fake cores that record every call: they mustn't see these.
     if cfg!(test) {
         return;
     }
-    STARTED.get_or_init(|| {
-        std::thread::Builder::new().name("presence".into()).spawn(run).ok();
+    let (writer, _) = STARTED.get_or_init(|| {
+        let writer = std::thread::Builder::new().name("presence".into()).spawn(run).ok().map(|h| h.thread().clone());
         // Its own thread: a slow machine mustn't hold back this Mac's writes.
-        std::thread::Builder::new().name("presence-phones".into()).spawn(read_loop).ok();
+        let reader = std::thread::Builder::new().name("presence-phones".into()).spawn(read_loop).ok().map(|h| h.thread().clone());
+        (writer, reader)
     });
+    if changed && let Some(w) = writer {
+        w.unpark();
+    }
 }
 
 /// `screen` as of `now`: one the windows stopped reporting no longer has the keyboard, so
@@ -123,9 +134,21 @@ pub fn quit() {
     }
 }
 
-/// A document changed on some core: a phone may have opened or left a terminal.
-pub fn poke() {
+/// Documents changed (`hc::Pushed::doc_names`): when a phone may have opened or left a
+/// terminal, its documents are read again within a second.
+pub fn poke(names: &[String]) {
+    if !wants_read(names) {
+        return;
+    }
     with(|s| s.poked = true);
+    if let Some((_, Some(reader))) = STARTED.get() {
+        reader.unpark();
+    }
+}
+
+/// A phone's document changed, or one that can't be told apart ("": events were missed).
+fn wants_read(names: &[String]) -> bool {
+    names.iter().any(|n| n.is_empty() || n == MOBILE_DOC)
 }
 
 /// Whether a phone has this terminal open now: its toast, sound and system notification are
@@ -214,10 +237,15 @@ fn run() {
     let mut written: Option<(Fields, Instant)> = None;
     let mut written_to: Option<Arc<Core>> = None;
     let mut retry_at: Option<Instant> = None;
+    let mut wake = Instant::now();
     loop {
-        std::thread::sleep(Duration::from_millis(500));
-        let (core, screen) = with(|s| (s.core.clone(), current(&s.screen, s.screen_at, Instant::now())));
-        let Some(core) = core else { continue };
+        // Woken by a new screen, else at the next time something could change (see `next_wake`).
+        std::thread::park_timeout(wake.saturating_duration_since(Instant::now()));
+        let (core, screen, screen_at) = with(|s| (s.core.clone(), current(&s.screen, s.screen_at, Instant::now()), s.screen_at));
+        let Some(core) = core else {
+            wake = Instant::now() + HEARTBEAT;
+            continue;
+        };
         // A new core (the app reconnected) gets the whole value at once.
         if !written_to.as_ref().is_some_and(|c| Arc::ptr_eq(c, &core)) {
             (written, retry_at) = (None, None);
@@ -227,7 +255,7 @@ fn run() {
         let f = fields(&crate::push::core_name(&core), &screen, last_input, now);
         if retry_at.is_none_or(|at| tick >= at) && due(written.as_ref(), &f, tick) {
             match crate::push::set_doc(&core, APP_DOC, None, |old| merge(old, value(&f, last_input, now))) {
-                Ok(()) => (written, retry_at) = (Some((f, tick)), None),
+                Ok(()) => (written, retry_at) = (Some((f.clone(), tick)), None),
                 Err(e) => {
                     tracing::debug!("presence: {e}");
                     // Again after the gap, not every half second.
@@ -235,24 +263,71 @@ fn run() {
                 }
             }
         }
+        let pending = written.as_ref().is_some_and(|(w, _)| *w != f);
+        let idle_in = last_input.map(|t| Duration::from_millis((t + ACTIVE_INPUT_MS).saturating_sub(now)));
+        wake = next_wake(tick, written.as_ref().map(|(_, at)| *at), pending, retry_at, screen.key.then_some(screen_at).flatten(), f.active.then_some(idle_in).flatten());
     }
+}
+
+/// When the writer looks again: the heartbeat, the end of the 2 s gap for a change waiting
+/// on it, a retry, the moment a reported screen goes stale, and the moment the Mac counts as
+/// idle (`idle_in`, while active). Never later than a heartbeat, never sooner than 50 ms.
+fn next_wake(now: Instant, written_at: Option<Instant>, pending: bool, retry_at: Option<Instant>, keyed_screen_at: Option<Instant>, idle_in: Option<Duration>) -> Instant {
+    let mut at = written_at.map_or(now, |w| w + HEARTBEAT).min(now + HEARTBEAT);
+    if pending && let Some(w) = written_at {
+        at = at.min(w + WRITE_GAP);
+    }
+    for t in [retry_at, keyed_screen_at.map(|s| s + SCREEN_STALE), idle_in.map(|d| now + d)].into_iter().flatten() {
+        at = at.min(t);
+    }
+    at.max(now + Duration::from_millis(50))
 }
 
 /// Reads the phones' documents: every 5 s, or within a second of a document changing.
 fn read_loop() {
     let mut read_at: Option<Instant> = None;
+    // Whether any core has a phone registered, and when that was checked.
+    let mut registered: Option<(bool, Instant)> = None;
     loop {
-        std::thread::sleep(Duration::from_millis(250));
         let (core, poked) = with(|s| (s.core.clone(), s.poked));
-        let Some(core) = core else { continue };
         let wait = if poked { MOBILE_GAP } else { MOBILE_EVERY };
-        if read_at.is_none_or(|at| at.elapsed() >= wait) {
-            with(|s| s.poked = false);
-            let phones = read_phones(&core);
-            with(|s| s.phones = phones);
-            read_at = Some(Instant::now());
+        let due = read_at.map_or(Instant::now(), |at| at + wait);
+        if Instant::now() < due {
+            std::thread::park_timeout(due - Instant::now());
+            continue;
         }
+        let Some(core) = core else {
+            std::thread::park_timeout(MOBILE_EVERY);
+            continue;
+        };
+        with(|s| s.poked = false);
+        read_at = Some(Instant::now());
+        if registered.is_none_or(|(_, at)| at.elapsed() >= PHONES_EVERY) {
+            registered = Some((any_phone(&core), Instant::now()));
+        }
+        let phones = if registered.is_some_and(|(any, _)| any) { read_phones(&core) } else { HashMap::new() };
+        with(|s| s.phones = phones);
     }
+}
+
+/// Whether a phone is registered (`herdr-mobile-devices`) on this core or one it reaches.
+fn any_phone(core: &Core) -> bool {
+    let has = |params: Value| {
+        core.call_timeout("doc.get", params, READ_WAIT).ok().is_some_and(|d| d.get("value").and_then(Value::as_object).is_some_and(|o| !o.is_empty()))
+    };
+    if has(json!({ "name": crate::push::DEVICES_DOC })) {
+        return true;
+    }
+    let own = crate::push::core_name(core);
+    let machines = core.call_timeout("machine.list", json!({}), READ_WAIT).ok();
+    machines
+        .as_ref()
+        .and_then(|m| m.get("machines"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != own))
+        .any(|name| has(json!({ "name": crate::push::DEVICES_DOC, "on": name })))
 }
 
 /// Every phone's open terminal, from this core's document and each machine's it reaches.
@@ -346,6 +421,32 @@ mod tests {
         assert_eq!(current(&screen, Some(t0), t0 + SCREEN_STALE).focused.as_deref(), Some("t1"));
         let f = fields("m", &current(&screen, Some(t0), t0 + SCREEN_STALE), None, 0);
         assert!(!f.active);
+    }
+
+    #[test]
+    fn only_a_phones_document_or_missed_events_wake_the_reader() {
+        assert!(wants_read(&["herdr-app".into(), MOBILE_DOC.into()]));
+        assert!(wants_read(&[String::new()]), "missed events: can't tell");
+        assert!(!wants_read(&["herdr-app".into(), APP_DOC.into()]));
+        assert!(!wants_read(&[]));
+    }
+
+    #[test]
+    fn the_writer_wakes_for_the_next_thing_that_could_change() {
+        let t0 = Instant::now();
+        let s = |n: u64| Duration::from_secs(n);
+        // Nothing pending: the heartbeat.
+        assert_eq!(next_wake(t0, Some(t0), false, None, None, None), t0 + HEARTBEAT);
+        // A change waiting on the 2 s gap.
+        assert_eq!(next_wake(t0 + s(1), Some(t0), true, None, None, None), t0 + WRITE_GAP);
+        // A keyed screen goes stale 2 s after it was reported.
+        assert_eq!(next_wake(t0, Some(t0), false, None, Some(t0), None), t0 + SCREEN_STALE);
+        // The Mac turns idle in 30 s.
+        assert_eq!(next_wake(t0, Some(t0), false, None, None, Some(s(30))), t0 + s(30));
+        assert_eq!(next_wake(t0, Some(t0), false, Some(t0 + s(2)), None, None), t0 + s(2), "retry");
+        // Never busy-loops, never sleeps past a heartbeat.
+        assert_eq!(next_wake(t0, None, false, None, None, None), t0 + Duration::from_millis(50));
+        assert_eq!(next_wake(t0, Some(t0 - s(600)), false, None, None, None), t0 + Duration::from_millis(50));
     }
 
     #[test]

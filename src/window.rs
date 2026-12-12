@@ -868,7 +868,7 @@ impl AppWindow {
                             if let crate::hc::Stream::Data(bytes) = event {
                                 let pushed = event_lines.push(&bytes);
                                 refresh |= pushed.docs;
-                                if pushed.docs { crate::presence::poke(); }
+                                crate::presence::poke(&pushed.doc_names);
                                 terminals |= pushed.terminals;
                                 core.credit(*channel, bytes.len());
                             } else { (refresh, closed) = (true, true); }
