@@ -118,7 +118,9 @@ is dropped. Quitting does not count as closing (windows reopen next start).
   snapshot too, plus several `Core` connections. Not attempted.
 - Tearing off a single tab, drag between windows (PR #1511 covers tabs).
 - Dialogs, popups and toasts inside extra windows (they open in the main one).
-- Pane grip drags and floats in extra windows; chrome terminal blocks or an
-  agent block showing a pane that an extra window shows (shown empty in the
-  main window).
+- Pane grip drags and floats in extra windows. A layout terminal block or
+  agent block showing a pane that an extra window shows stays empty in the
+  main window.
+- While an extra window's command runs, mods briefly see its space as the
+  shown one (the snapshot is republished when it ends).
 - Per-window title from mods (`setWindowTitle` names the main window).

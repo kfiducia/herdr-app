@@ -1006,7 +1006,6 @@ impl AppWindow {
         self.open_overlay(mods::new_overlay_id(), spec, window, cx);
     }
 
-    /// Tells the updater which core this is and who owns it (off the UI thread).
     /// Runs `f` in the main window. Not `WeakEntity::update_in`, which picks the
     /// window that last drew this entity: an extra window draws its views too (extra.rs).
     fn in_main<C: AppContext, R>(this: &WeakEntity<Self>, cx: &mut C, f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> R) -> anyhow::Result<R> {
@@ -1016,6 +1015,7 @@ impl AppWindow {
         }
     }
 
+    /// Tells the updater which core this is and who owns it (off the UI thread).
     fn note_core(core: &Arc<Core>) {
         let core = core.clone();
         std::thread::spawn(move || {
@@ -5354,7 +5354,10 @@ impl AppWindow {
 
     fn render_block(&self, n: &Node, content: &Content, focused: &HashSet<String>, scope: corners::Scope<'_>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         match content {
-            Content::Terminal { .. } => match self.pane_term(&n.id) {
+            // A layout block whose pane another window shows stays empty here (one view, one place).
+            Content::Terminal { terminal } => match self.pane_term(&n.id).filter(|_| {
+                self.model.tab_of(&n.id).is_some() || !self.block_pane(&n.id, terminal).is_some_and(|p| self.pane_elsewhere(&p))
+            }) {
                 Some(t) => {
                     let id = n.id.clone();
                     div()

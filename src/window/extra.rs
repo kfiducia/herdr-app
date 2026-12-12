@@ -38,6 +38,8 @@ pub(super) struct Extras {
     pub(super) list: Vec<Extra>,
     /// Saved windows whose space's machine hasn't loaded yet.
     pub(super) waiting: Vec<Saved>,
+    /// Saved windows that failed to open this run: kept in the file, not retried.
+    failed: Vec<Saved>,
     acting: Option<Acting>,
     /// What the main window showed before the command running now (`run_as`):
     /// one that selected a space another window shows brings that window forward.
@@ -116,7 +118,7 @@ impl Extras {
 
     fn saved(&self) -> Vec<Saved> {
         self.list.iter().map(|e| Saved { id: e.id.clone(), space: e.space.clone(), place: e.place.clone() })
-            .chain(self.waiting.iter().cloned()).collect()
+            .chain(self.waiting.iter().cloned()).chain(self.failed.iter().cloned()).collect()
     }
 
     /// Writes windows.json when it changed (never while quitting: the windows
@@ -204,7 +206,7 @@ impl AppWindow {
                 && let Some(handle) = self.extras.holder(&active).map(|h| h.handle)
             {
                 // Selected from here (sidebar, link, script): that window comes forward.
-                if let Some(Some(before)) = self.extras.before.take() {
+                if let Some(Some(before)) = self.extras.before.take().filter(|b| b.as_deref().is_some_and(|b| self.model.space(b).is_some())) {
                     if let Some(handle) = handle {
                         cx.defer(move |cx| { let _ = handle.update(cx, |_, window, _| window.activate_window()); });
                     }
@@ -231,7 +233,7 @@ impl AppWindow {
 
     fn open_extra(&mut self, id: String, space: String, place: Option<Place>, activate: bool, cx: &mut Context<Self>) {
         let Some(main) = self.extras.main else { return };
-        self.extras.list.push(Extra { id: id.clone(), space, handle: None, place: place.clone() });
+        self.extras.list.push(Extra { id: id.clone(), space: space.clone(), handle: None, place: place.clone() });
         let owner = cx.weak_entity();
         // GPUI draws a new window before returning: open it after this update,
         // so its first frame can read the model.
@@ -268,8 +270,14 @@ impl AppWindow {
                 Err(error) => {
                     let _ = main.update(cx, |this, window, cx| {
                         this.extras.list.retain(|e| e.id != id);
+                        if activate {
+                            this.command_error("window.new", &error.to_string(), window, cx);
+                        } else {
+                            // A saved window that can't open now stays saved for the next start.
+                            tracing::warn!("cannot open window {id}: {error:#}");
+                            this.extras.failed.push(Saved { id, space, place });
+                        }
                         this.extras.save(false, cx);
-                        this.command_error("window.new", &error.to_string(), window, cx);
                         this.sync(window, cx);
                     });
                 }
@@ -306,7 +314,7 @@ impl AppWindow {
                 }
             }
         };
-        let id = next_id(self.extras.list.iter().map(|e| e.id.as_str()).chain(self.extras.waiting.iter().map(|s| s.id.as_str())));
+        let id = next_id(self.extras.list.iter().map(|e| e.id.as_str()).chain(self.extras.waiting.iter().chain(&self.extras.failed).map(|s| s.id.as_str())));
         if let Some(acting) = &self.extras.acting
             && acting.main_active.as_deref() == Some(space.as_str())
         {
@@ -352,10 +360,11 @@ impl AppWindow {
 
     /// Runs a key's command for an extra window, in that window: what it shows
     /// stands in for the main window's space until `done_acting`.
-    fn act_for(&mut self, id: &str, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(space) = self.extras.get(id).map(|e| e.space.clone()) else { return };
+    /// False when it didn't start (then there is nothing for `done_acting` to end).
+    fn act_for(&mut self, id: &str, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(space) = self.extras.get(id).map(|e| e.space.clone()) else { return false };
         if self.extras.acting.is_some() {
-            return;
+            return false;
         }
         let modals = self.overlays.iter().filter(|o| o.kind.modal_keys()).count();
         self.extras.acting = Some(Acting { id: id.to_owned(), main_active: self.model.active.clone(), modals });
@@ -364,9 +373,11 @@ impl AppWindow {
         self.synced_model_pane = self.focused_pane.clone();
         self.focused_block = None;
         if crate::keys::current(name) == "window.close" && args.get("window").is_none() {
-            return self.window_close(&json!({ "window": id }), cx);
+            self.window_close(&json!({ "window": id }), cx);
+        } else {
+            self.run_key(name, args, window, cx);
         }
-        self.run_key(name, args, window, cx);
+        true
     }
 
     /// After `act_for`, in the main window: the extra window takes the space
@@ -405,6 +416,11 @@ impl AppWindow {
             window.activate_window();
             self.restore_focus(window, cx);
         }
+    }
+
+    /// A pane another window shows: never drawn here too (one view, one place).
+    pub(super) fn pane_elsewhere(&self, pane: &str) -> bool {
+        self.extras.acting.is_none() && self.model.space_of(pane).is_some_and(|s| self.extras.holder(&s.id).is_some())
     }
 
     /// A click on a pane another window shows focuses it there, without
@@ -568,8 +584,9 @@ impl ExtraWindow {
     pub(super) fn forward(&mut self, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) {
         let Some(owner) = self.owner.upgrade() else { return };
         let id = self.id.clone();
-        owner.update(cx, |owner, cx| owner.act_for(&id, name, args, window, cx));
-        let _ = self.main.update(cx, |owner, window, cx| owner.done_acting(window, cx));
+        if owner.update(cx, |owner, cx| owner.act_for(&id, name, args, window, cx)) {
+            let _ = self.main.update(cx, |owner, window, cx| owner.done_acting(window, cx));
+        }
         self.refocus(window, cx);
         cx.notify();
     }
