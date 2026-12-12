@@ -177,6 +177,195 @@ pub fn on_toast(note: &Value) {
         .ok();
 }
 
+/// A `notification.show` note: push it (state "note", no buttons) when nobody is at any Mac.
+/// `terminal` is the address its click opens, or "". A note about a `herdr.mute=1` terminal, or
+/// one whose labels can't be read, is never pushed (the desktop still shows it: it was asked for).
+pub fn on_note(note: &Value) {
+    if note.get("system").and_then(Value::as_bool) == Some(false) {
+        return;
+    }
+    let (Some(core), Some(config)) = (current_core(), config()) else { return };
+    let text = |k: &str| note.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let terminal = note.get("action").and_then(|a| a.get("args")?.get("terminal")?.as_str()).unwrap_or_default().to_owned();
+    let (title, body) = (text("title"), text("body"));
+    let send_all = move || -> Result<(), String> {
+        if let Some(who) = someone_present(&core) {
+            tracing::info!("push note: skipped, {who} is in use");
+            return Ok(());
+        }
+        // About a terminal: pushed only once it's known not to be muted (a failed look stays quiet).
+        if !terminal.is_empty() && note_held(&core.call("terminal.get", json!({ "terminal": terminal })).map_err(|e| e.to_string())) {
+            tracing::info!("push note: not pushed, {terminal} is muted or can't be read");
+            return Ok(());
+        }
+        let allowed = NOTE_THROTTLE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(NoteThrottle::default).allow(&terminal, &title, Instant::now());
+        if !allowed {
+            tracing::debug!("push note: dropped, too many ({terminal:?}, {title:?})");
+            return Ok(());
+        }
+        let name = core.hello.get("core").and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default();
+        let message = note_message(name, &terminal, &title, &body);
+        let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+        let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
+        for (id, device) in devices.get("value").and_then(Value::as_object).into_iter().flatten() {
+            let sent = (|| -> Result<(), String> {
+                let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
+                let environment = text("environment");
+                let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+                let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
+                let payload = note_payload(&message, &ct, &sealed);
+                let size = payload.to_string().len();
+                if size > APNS_MAX {
+                    return Err(format!("payload is {size} bytes, over APNs' {APNS_MAX}"));
+                }
+                let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
+                let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
+                let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
+                apns_post(host, text("token"), &auth_token(&config, key)?, &headers, &payload.to_string())
+            })();
+            if let Err(e) = sent {
+                tracing::warn!("push note to {id}: {e}");
+            }
+        }
+        Ok(())
+    };
+    std::thread::Builder::new()
+        .name("push-note".into())
+        .spawn(move || {
+            if let Err(e) = send_all() {
+                tracing::warn!("push note: {e}");
+            }
+        })
+        .ok();
+}
+
+/// A note's message for the phone. Another machine's terminal (`m2air/t7`) is `t7` on core
+/// `m2air`, as the phone finds it (`core` first); a local `t7` is on this core.
+fn note_message(this_core: &str, terminal: &str, title: &str, body: &str) -> Value {
+    let (core, terminal) = match terminal.split_once('/') {
+        Some((machine, t)) if !machine.is_empty() => (machine, t),
+        _ => (this_core, terminal),
+    };
+    json!({ "core": core, "terminal": terminal, "title": cut(title, NOTE_TITLE), "body": cut(body, NOTE_BODY), "state": "note", "turn": 0 })
+}
+
+/// Whether a note about a terminal stays off the phone: it's muted (`muted`, as alert pushes
+/// decide), or its `terminal.get` failed, so whether it's muted is unknown.
+fn note_held(found: &Result<Value, String>) -> bool {
+    found.as_ref().map_or(true, |t| muted(t.get("labels").unwrap_or(&Value::Null)))
+}
+
+/// Notes pushed lately: a script posting in a loop mustn't flood the phone.
+static NOTE_THROTTLE: Mutex<Option<NoteThrottle>> = Mutex::new(None);
+/// One push per (terminal, title) in this long, and at most `NOTE_PER_MINUTE` a minute in all.
+const NOTE_REPEAT: Duration = Duration::from_secs(30);
+const NOTE_PER_MINUTE: usize = 10;
+
+#[derive(Default)]
+struct NoteThrottle {
+    last: HashMap<(String, String), Instant>,
+    recent: std::collections::VecDeque<Instant>,
+}
+
+impl NoteThrottle {
+    /// Whether a note may be pushed `now`; counts it if so.
+    fn allow(&mut self, terminal: &str, title: &str, now: Instant) -> bool {
+        self.last.retain(|_, at| now.saturating_duration_since(*at) < NOTE_REPEAT);
+        while self.recent.front().is_some_and(|at| now.saturating_duration_since(*at) >= Duration::from_secs(60)) {
+            self.recent.pop_front();
+        }
+        let key = (terminal.to_owned(), title.to_owned());
+        if self.last.contains_key(&key) || self.recent.len() >= NOTE_PER_MINUTE {
+            return false;
+        }
+        self.last.insert(key, now);
+        self.recent.push_back(now);
+        true
+    }
+}
+
+/// APNs refuses a payload over 4 KB, and the ML-KEM ciphertext alone takes about 2.1 KB of it.
+const APNS_MAX: usize = 4096;
+const NOTE_TITLE: usize = 120;
+const NOTE_BODY: usize = 400;
+
+/// What APNs carries for a note: a generic alert the notification extension replaces with the
+/// sealed message, and no category, so no Approve/Deny buttons.
+fn note_payload(message: &Value, ct: &[u8], sealed: &[u8]) -> Value {
+    let thread = format!("{}/{}", message["core"].as_str().unwrap_or_default(), message["terminal"].as_str().unwrap_or_default());
+    json!({
+        "aps": { "alert": { "title": "Herdr", "body": "New notification" }, "mutable-content": 1, "sound": "default", "thread-id": thread },
+        "h": { "v": 1, "ct": B64.encode(ct), "box": B64.encode(sealed) },
+    })
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+    use ml_kem::{DecapsulationKey, KeyExport, MlKem1024};
+
+    #[test]
+    fn a_note_names_the_core_its_terminal_is_on() {
+        let m = note_message("studio", "m2air/t7", "Review ready", "PR 12");
+        assert_eq!(m, json!({ "core": "m2air", "terminal": "t7", "title": "Review ready", "body": "PR 12", "state": "note", "turn": 0 }));
+        let m = note_message("studio", "t7", "x", "");
+        assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("t7")));
+        let m = note_message("studio", "", "x", "");
+        assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("")), "about no terminal");
+    }
+
+    #[test]
+    fn a_note_about_a_muted_or_unreadable_terminal_stays_off_the_phone() {
+        assert!(note_held(&Ok(json!({ "labels": { "herdr.mute": "1" } }))));
+        assert!(note_held(&Err("no such terminal".into())), "fails closed");
+        assert!(!note_held(&Ok(json!({ "labels": {} }))));
+        assert!(!note_held(&Ok(json!({ "labels": { "herdr.mute": "" } }))));
+    }
+
+    #[test]
+    fn notes_are_pushed_once_per_terminal_and_title_per_30_s_and_ten_a_minute() {
+        let mut t = NoteThrottle::default();
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        assert!(t.allow("t7", "Review ready", at(0)));
+        assert!(!t.allow("t7", "Review ready", at(29)), "the same note again within 30 s");
+        assert!(t.allow("t7", "Chat down", at(29)), "another title");
+        assert!(t.allow("t8", "Review ready", at(29)), "another terminal");
+        assert!(t.allow("t7", "Review ready", at(30)), "30 s later");
+        // Four so far; six more fit in the minute, the eleventh doesn't.
+        for i in 0..6 {
+            assert!(t.allow("", &format!("job {i}"), at(40)));
+        }
+        assert!(!t.allow("", "job 6", at(40)), "ten a minute in all");
+        assert!(t.allow("", "job 6", at(61)), "the first ones aged out");
+    }
+
+    #[test]
+    fn a_long_note_is_cut_to_fit_apns_with_no_buttons() {
+        let body = "x".repeat(5000);
+        let title = "t".repeat(500);
+        let m = note_message("studio", "t7", &title, &body);
+        let shown = m["body"].as_str().unwrap();
+        assert_eq!(shown.chars().count(), 400);
+        assert!(shown.ends_with('…'));
+        assert_eq!(m["title"].as_str().unwrap().chars().count(), 120);
+        assert_eq!(cut("short", 400), "short", "what fits stays whole");
+        assert_eq!(cut("ééé", 2), "é…", "counted in characters, not bytes");
+        // Sealed to a real notify key, the whole payload stays under APNs' limit.
+        let seed: [u8; 64] = std::array::from_fn(|i| i as u8);
+        let dk = DecapsulationKey::<MlKem1024>::from_seed(seed.into());
+        let ek = dk.encapsulation_key().to_bytes();
+        let (ct, sealed) = seal(&serde_json::to_vec(&m).unwrap(), ek.as_slice()).unwrap();
+        let payload = note_payload(&m, &ct, &sealed);
+        assert!(payload.to_string().len() <= APNS_MAX, "{} bytes", payload.to_string().len());
+        assert!(payload["aps"].get("category").is_none(), "no Approve/Deny");
+        assert_eq!(payload["aps"]["alert"], json!({ "title": "Herdr", "body": "New notification" }));
+        assert_eq!(payload["aps"]["mutable-content"], json!(1));
+        assert_eq!(payload["aps"]["thread-id"], json!("studio/t7"));
+        assert_eq!(payload["h"]["v"], json!(1));
+    }
+}
+
 fn push(core: &Core, config: &Config, terminal: &str, title: &str, body: &str) -> Result<(), String> {
     if let Some(who) = someone_present(core) {
         tracing::info!("push {terminal}: skipped, {who} is in use");
