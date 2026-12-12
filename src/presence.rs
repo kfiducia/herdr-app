@@ -26,9 +26,9 @@ pub const APP_DOC: &str = crate::push::PRESENCE_DOC;
 /// A Mac whose window has the keyboard counts as active while it was used this recently.
 const ACTIVE_INPUT_MS: u64 = 2 * 60 * 1000;
 /// A changed screen is written at most this often...
-const WRITE_GAP_MS: u64 = 2_000;
+const WRITE_GAP: Duration = Duration::from_secs(2);
 /// ...and an unchanged one again this often, so readers can tell it's current.
-const HEARTBEAT_MS: u64 = 60_000;
+const HEARTBEAT: Duration = Duration::from_secs(60);
 /// Phones' documents are read again this often, or at once (at most every second) when a
 /// document changed.
 const MOBILE_EVERY: Duration = Duration::from_secs(5);
@@ -167,37 +167,38 @@ fn value(f: &Fields, last_input: Option<u64>, now: u64) -> Value {
 }
 
 /// Whether to write `now_fields`: when they changed (but not within 2 s of the last write), and
-/// every 60 s regardless.
-fn due(last: Option<&(Fields, u64)>, now_fields: &Fields, now: u64) -> bool {
+/// every 60 s regardless. Scheduled on the monotonic clock: a wall clock set back or forward
+/// mustn't stop or flood the writes (epoch ms are only what's written).
+fn due(last: Option<&(Fields, Instant)>, now_fields: &Fields, now: Instant) -> bool {
     match last {
         None => true,
-        Some((f, at)) => now >= at + HEARTBEAT_MS || (f != now_fields && now >= at + WRITE_GAP_MS),
+        Some((f, at)) => now >= *at + HEARTBEAT || (f != now_fields && now >= *at + WRITE_GAP),
     }
 }
 
 fn run() {
-    let mut written: Option<(Fields, u64)> = None;
+    let mut written: Option<(Fields, Instant)> = None;
     let mut written_to: Option<Arc<Core>> = None;
     let mut read_at: Option<Instant> = None;
-    let mut retry_at = 0u64;
+    let mut retry_at: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let (core, screen, poked) = with(|s| (s.core.clone(), s.screen.clone(), s.poked));
         let Some(core) = core else { continue };
         // A new core (the app reconnected) gets the whole value at once.
         if !written_to.as_ref().is_some_and(|c| Arc::ptr_eq(c, &core)) {
-            (written, retry_at) = (None, 0);
+            (written, retry_at) = (None, None);
             written_to = Some(core.clone());
         }
-        let (now, last_input) = (crate::push::now_ms(), crate::push::last_input_ms());
+        let (now, last_input, tick) = (crate::push::now_ms(), crate::push::last_input_ms(), Instant::now());
         let f = fields(&crate::push::core_name(&core), &screen, last_input, now);
-        if now >= retry_at && due(written.as_ref(), &f, now) {
+        if retry_at.is_none_or(|at| tick >= at) && due(written.as_ref(), &f, tick) {
             match crate::push::set_doc(&core, APP_DOC, None, |old| merge(old, value(&f, last_input, now))) {
-                Ok(()) => written = Some((f, now)),
+                Ok(()) => (written, retry_at) = (Some((f, tick)), None),
                 Err(e) => {
                     tracing::debug!("presence: {e}");
                     // Again after the gap, not every half second.
-                    retry_at = now + WRITE_GAP_MS;
+                    retry_at = Some(tick + WRITE_GAP);
                 }
             }
         }
@@ -330,34 +331,38 @@ mod tests {
     fn going_idle_or_losing_the_keyboard_is_written_within_the_2_second_gap() {
         let screen = Screen { focused: Some("t7".into()), visible: ["t7".to_owned()].into(), key: true };
         let input = 1_000_000u64;
+        let t0 = Instant::now();
+        let tick = |ms: u64| t0 + Duration::from_millis(ms - input);
         // Written while active, just after the last input.
         let at = input + 1_000;
         let was = fields("m", &screen, Some(input), at);
         assert!(was.active);
-        let last = (was, at);
+        let last = (was, tick(at));
         // Two minutes without input: inactive, written on the next check (well before the heartbeat).
         let idle_at = input + ACTIVE_INPUT_MS;
         let idle = fields("m", &screen, Some(input), idle_at);
         assert!(!idle.active);
-        assert!(due(Some(&last), &idle, idle_at));
+        assert!(due(Some(&last), &idle, tick(idle_at)));
         // The window loses the keyboard a moment after a write: written once the 2 s gap is up.
         let unkeyed = fields("m", &Screen { key: false, ..screen.clone() }, Some(input), at + 500);
         assert!(!unkeyed.active);
-        assert!(!due(Some(&last), &unkeyed, at + 500));
-        assert!(due(Some(&last), &unkeyed, at + WRITE_GAP_MS));
-        assert!(at + WRITE_GAP_MS < at + HEARTBEAT_MS);
+        assert!(!due(Some(&last), &unkeyed, tick(at + 500)));
+        assert!(due(Some(&last), &unkeyed, tick(at) + WRITE_GAP));
+        assert!(WRITE_GAP < HEARTBEAT);
     }
 
     #[test]
     fn presence_is_written_on_change_at_most_every_2_seconds_and_every_minute() {
         let a = Fields { machine: "m".into(), focused: Some("t1".into()), visible: vec!["t1".into()], active: true };
         let b = Fields { focused: Some("t2".into()), ..a.clone() };
-        assert!(due(None, &a, 0));
-        let last = (a.clone(), 10_000);
-        assert!(!due(Some(&last), &a, 11_000), "unchanged");
-        assert!(!due(Some(&last), &b, 11_000), "changed, but too soon");
-        assert!(due(Some(&last), &b, 12_000));
-        assert!(!due(Some(&last), &a, 69_999));
-        assert!(due(Some(&last), &a, 70_000), "heartbeat");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert!(due(None, &a, t0));
+        let last = (a.clone(), at(10_000));
+        assert!(!due(Some(&last), &a, at(11_000)), "unchanged");
+        assert!(!due(Some(&last), &b, at(11_000)), "changed, but too soon");
+        assert!(due(Some(&last), &b, at(12_000)));
+        assert!(!due(Some(&last), &a, at(69_999)));
+        assert!(due(Some(&last), &a, at(70_000)), "heartbeat");
     }
 }
