@@ -885,6 +885,18 @@ The main ones:
   Terminals display Kitty graphics, including Unicode placeholder images used by
   programs such as yazi; partial images and scrolling follow the placeholder cells.
 - Agents: `agent.next`, `agent.prev`, `agent.select {index}`, `agent.focus {terminal}`.
+- Notifications: `notification.show {title, body?, level?, icon?, timeout?, action?, system?, sound?}`
+  posts one the way Herdr's own agent alerts do, from a script, an agent or a key:
+  a toast drawn by the layout's notification mod (the same props as `notify()`),
+  the attention sound (`sound`: `"done"` or `"blocked"`; by default `"blocked"` for
+  level `error`/`warning`, else `"done"`; `false` for none; silent when settings
+  turn sounds off and in quiet hours) and, while Herdr is behind other apps and
+  someone is at this computer, a system notification (`system: false`: the toast
+  only). `level`: `info` (default), `success`, `warning`, `error`; `timeout` in ms;
+  `action: {name, args}` runs when the toast or system notification is clicked
+  (checked like any command), e.g. `{"name": "agent.focus", "args": {"terminal": "t7"}}`
+  to go to an agent. It replies `{overlay}`, the toast's id for `overlay.close`.
+  `herdr-app do notification.show --title "Review ready" --body "PR 12" --level success`.
 - Layout: `layout.switch {name?}`, `layout.toggle {id}`, `layout.show {id}`, `layout.hide {id}`,
   `layout.resize {id, px | weight}`, `layout.select {stack, child}`, `layout.set {layout}`
   (personal tree edits; on shipped layouts only click/look fields change),

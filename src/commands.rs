@@ -91,6 +91,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("layout.reset", &[opt("name")], "Reset a shipped layout and its clicks (the old file is kept aside)."),
     cmd("mod.open", &[req("name")], "Toggle a mod as the overlay its mod.json describes; calling again closes it."),
     cmd("overlay.close", &[opt("id")], "Close an overlay (default: the top dialog or popup)."),
+    cmd("notification.show", &[req("title"), opt("body"), opt("level"), opt("icon"), opt("timeout"), opt("action"), opt("system"), opt("sound")],
+        "Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: \"done\" or \"blocked\"; default \"blocked\" for level error or warning, else \"done\"; false for none; off when settings turn sounds off or in quiet hours) and, while Herdr is behind other apps, a system notification (system false: the toast only). level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id."),
     // The app.
     cmd("app.help", &[], "Toggle the keys dialog."),
     cmd("app.welcome", &[], "Show the welcome again."),

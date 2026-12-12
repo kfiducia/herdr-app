@@ -136,6 +136,80 @@ pub fn on_toast(note: &Value) {
         .ok();
 }
 
+/// A `notification.show` note: push it (state "note", no buttons) when nobody is at any Mac.
+/// `terminal` is the address its click opens, or "". A `herdr.mute` terminal is never pushed.
+pub fn on_note(note: &Value) {
+    if note.get("system").and_then(Value::as_bool) == Some(false) {
+        return;
+    }
+    let (Some(core), Some(config)) = (CORE.get().cloned(), config()) else { return };
+    let text = |k: &str| note.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let terminal = note.get("action").and_then(|a| a.get("args")?.get("terminal")?.as_str()).unwrap_or_default().to_owned();
+    let (title, body) = (text("title"), text("body"));
+    let send_all = move || -> Result<(), String> {
+        if let Some(who) = someone_present(&core) {
+            tracing::info!("push note: skipped, {who} is in use");
+            return Ok(());
+        }
+        if !terminal.is_empty()
+            && let Ok(t) = core.call("terminal.get", json!({ "terminal": terminal }))
+            && t.pointer("/labels/herdr.mute").and_then(Value::as_str).is_some_and(|m| !m.is_empty())
+        {
+            return Ok(());
+        }
+        let name = core.hello.get("core").and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default();
+        let message = json!({ "core": name, "terminal": terminal, "title": title, "body": body, "state": "note", "turn": 0 });
+        let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+        let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
+        for (id, device) in devices.get("value").and_then(Value::as_object).into_iter().flatten() {
+            let sent = (|| -> Result<(), String> {
+                let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
+                let token = text("token");
+                if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("no valid device token".into());
+                }
+                let environment = text("environment");
+                let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+                let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
+                let payload = json!({
+                    "aps": { "alert": { "title": "Herdr", "body": "New notification" }, "mutable-content": 1, "sound": "default", "thread-id": format!("{name}/{terminal}") },
+                    "h": { "v": 1, "ct": B64.encode(ct), "box": B64.encode(sealed) },
+                });
+                let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
+                let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
+                let mut child = Command::new("/usr/bin/curl")
+                    .args(["-sS", "--http2", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}"])
+                    .args(["-H", &format!("authorization: bearer {}", auth_token(&config, key)?)])
+                    .args(["-H", &format!("apns-topic: {topic}"), "-H", "apns-push-type: alert", "-H", "apns-priority: 10"])
+                    .args(["--data-binary", "@-", &format!("https://{host}/3/device/{token}")])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                child.stdin.take().ok_or("no stdin")?.write_all(payload.to_string().as_bytes()).map_err(|e| e.to_string())?;
+                let out = child.wait_with_output().map_err(|e| e.to_string())?;
+                match String::from_utf8_lossy(&out.stdout) {
+                    s if s == "200" => Ok(()),
+                    s => Err(format!("APNs answered {s}: {}", String::from_utf8_lossy(&out.stderr))),
+                }
+            })();
+            if let Err(e) = sent {
+                tracing::warn!("push note to {id}: {e}");
+            }
+        }
+        Ok(())
+    };
+    std::thread::Builder::new()
+        .name("push-note".into())
+        .spawn(move || {
+            if let Err(e) = send_all() {
+                tracing::warn!("push note: {e}");
+            }
+        })
+        .ok();
+}
+
 fn push(core: &Core, config: &Config, terminal: &str, title: &str, body: &str) -> Result<(), String> {
     if let Some(who) = someone_present(core) {
         tracing::info!("push {terminal}: skipped, {who} is in use");

@@ -3881,6 +3881,20 @@ impl AppWindow {
                     })
                     .detach();
             }
+            "notification.show" => {
+                let shown = match crate::system_notify::from_command(a) {
+                    Ok(shown) => shown,
+                    Err(e) => return self.fail(e),
+                };
+                if let Some(sound) = shown.sound
+                    && settings::get().sounds.enabled
+                {
+                    crate::sound::play(sound);
+                }
+                let id = mods::new_overlay_id();
+                self.open_overlay(id.clone(), json!({ "kind": "toast", "notification": shown.note }), window, cx);
+                self.answer(Ok(json!({ "overlay": id })));
+            }
             "terminal.pin" => {
                 let Some(pinned) = a.get("pinned").and_then(Value::as_bool) else { return self.fail("terminal.pin pinned is true or false") };
                 let t = Self::arg(a, "terminal").unwrap_or_default().to_owned();

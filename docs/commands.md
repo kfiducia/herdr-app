@@ -521,6 +521,21 @@ Close an overlay (default: the top dialog or popup).
 |---|---|
 | `id` | no |
 
+## `notification.show`
+
+Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: "done" or "blocked"; default "blocked" for level error or warning, else "done"; false for none; off when settings turn sounds off or in quiet hours) and, while Herdr is behind other apps, a system notification (system false: the toast only). level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id.
+
+| Argument | Required |
+|---|---|
+| `title` | yes |
+| `body` | no |
+| `level` | no |
+| `icon` | no |
+| `timeout` | no |
+| `action` | no |
+| `system` | no |
+| `sound` | no |
+
 ## `app.help`
 
 Toggle the keys dialog.
