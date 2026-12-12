@@ -104,7 +104,7 @@ Move a tab (the active one if no id) to a position in its space (1 = first), or 
 
 ## `pane.split`
 
-Split a pane (default: the focused one) "right" or "down" with a new terminal, or with a mod (`mod`, its `props`) beside it.
+Split a pane (default: the focused one) "right" or "down" with a new terminal, or with a mod (`mod`, its `props`) beside it. The terminal runs on the split pane's machine, or on `machine` (`hc machine ls`; empty string: this computer): another machine than the space's makes a mixed tab, its layout still kept by the space's machine.
 
 | Argument | Required |
 |---|---|
@@ -113,6 +113,7 @@ Split a pane (default: the focused one) "right" or "down" with a new terminal, o
 | `argv` | no |
 | `mod` | no |
 | `props` | no |
+| `machine` | no |
 
 ## `pane.close`
 

@@ -6,7 +6,15 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, machines } from "herdr";
+
+// A split on each other machine with its layout ready (a mixed tab): "" is this computer.
+function splitsElsewhere(pane, address) {
+  const own = address?.includes("/") ? address.split("/")[0] : null;
+  return machines()
+    .filter((m) => m.layout === "ready" && m.name !== own)
+    .map((m) => [`Split right on ${m.name ?? "this computer"}`, "pane.split", { direction: "right", pane, machine: m.name ?? "" }]);
+}
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -53,6 +61,7 @@ function items(p, git) {
               ["Rename", "pane.rename", { pane: tg.pane }],
               ["Split right", "pane.split", { direction: "right", pane: tg.pane }],
               ["Split down", "pane.split", { direction: "down", pane: tg.pane }],
+              ...(term && !term.address.startsWith("@") ? splitsElsewhere(tg.pane, term.address) : []),
               ["Zoom", "pane.zoom", { pane: tg.pane }],
             ]
           : []),
