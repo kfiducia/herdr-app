@@ -47,6 +47,8 @@ const UNTIL_CAP_MS: u64 = 90_000;
 /// ...and not at all once its `until_ms` has stayed the same this long by this Mac's monotonic
 /// clock: a phone with the terminal open moves it every 20 s.
 const UNCHANGED_FOR: Duration = Duration::from_secs(90);
+/// An alert held back for a phone checks that phone's document once more, this briefly.
+const RECHECK_WAIT: Duration = Duration::from_secs(1);
 /// How long a quitting app waits to say it's gone.
 const QUIT_WAIT: Duration = Duration::from_millis(500);
 
@@ -210,6 +212,20 @@ impl Tracker {
         self.0.retain(|(m, d), _| m != machine || present.contains(d));
         out
     }
+}
+
+/// Whether a phone still has `addr` open, read fresh from its core's document (an alert about
+/// to be held back for it: the cache can be seconds old, and the phone may just have left).
+/// A read that fails or is slow says no, so the alert goes out. Blocks up to a second.
+pub fn still_reading(core: &Core, addr: &str) -> bool {
+    let (machine, terminal) = addr.split_once('/').unwrap_or(("", addr));
+    let mut params = json!({ "name": MOBILE_DOC });
+    if !machine.is_empty() {
+        params["on"] = json!(machine);
+    }
+    let Ok(doc) = core.call_timeout("doc.get", params, RECHECK_WAIT) else { return false };
+    let doc = doc.get("value").cloned().unwrap_or(Value::Null);
+    !devices_reading(machine, &doc, terminal, crate::push::now_ms()).is_empty()
 }
 
 /// The phones (device ids, as in `herdr-mobile-devices`) that have `terminal` open now, from
@@ -522,6 +538,17 @@ mod tests {
         // Never busy-loops, never sleeps past a heartbeat.
         assert_eq!(next_wake(t0, None, false, None, None, None), t0 + Duration::from_millis(50));
         assert_eq!(next_wake(t0, Some(t0 - s(600)), false, None, None, None), t0 + Duration::from_millis(50));
+    }
+
+    #[test]
+    fn the_last_look_before_holding_an_alert_back_fails_open() {
+        // No core: the alert goes out.
+        assert!(!still_reading(&crate::hc::offline(), "t7"));
+        assert!(!still_reading(&crate::hc::offline(), "studio/t7"));
+        // A core whose document has no such entry (the phone left): the alert goes out.
+        let (core, sent) = crate::hc::recording();
+        assert!(!still_reading(&core, "studio/t7"));
+        assert_eq!(sent.lock().unwrap()[0]["params"], json!({"name": MOBILE_DOC, "on": "studio"}));
     }
 
     #[test]

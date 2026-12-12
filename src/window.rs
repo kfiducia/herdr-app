@@ -2752,9 +2752,25 @@ impl AppWindow {
             "system": alert == model::Alert::Blocked, "tag": format!("agent:{addr}"),
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
         });
-        // Other phones still get the push the toast would have sent (push.rs skips the reading one).
+        // The phone may have left since its document was last read: look once more (up to a
+        // second, off this thread), and alert after all unless it's still there. Other phones
+        // get the push the toast would have sent either way (push.rs skips the reading one).
         if phone {
-            return crate::push::on_toast(&notification);
+            let (core, addr) = (self.core.clone(), addr.to_owned());
+            cx.spawn_in(window, async move |this, cx| {
+                let reading = cx.background_executor().spawn(async move { crate::presence::still_reading(&core, &addr) }).await;
+                if reading {
+                    return crate::push::on_toast(&notification);
+                }
+                let _ = Self::in_main(&this, cx, |this, window, cx| {
+                    if settings::get().sounds.enabled {
+                        crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
+                    }
+                    this.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
+                });
+            })
+            .detach();
+            return;
         }
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
     }
