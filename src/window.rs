@@ -1801,9 +1801,11 @@ impl AppWindow {
         // Except another machine's off-screen ones that fill their window: shown again,
         // they attach afresh (`TerminalView::set_shown`), losing local scrollback past
         // the short replay and their kitty images, to spare the link the backlog.
+        // A terminal on a machine this computer can't place isn't attached (see `mirror::Peers`).
+        terms.retain(|(_, a)| !crate::mirror::is_unplaced(a));
         for c in self.model.tabs() {
             for n in c.root.terminals() {
-                if let Some(a) = n.terminal()
+                if let Some(a) = n.terminal().filter(|a| !crate::mirror::is_unplaced(a))
                     && !terms.iter().any(|(id, _)| *id == n.id)
                 {
                     terms.push((n.id.clone(), a.to_owned()));
@@ -2431,6 +2433,10 @@ impl AppWindow {
             d.iter().map(|(m, s)| (m.clone(), s.connected, s.available, s.blocked, s.error.clone(), s.layout())).collect::<Vec<_>>()
         };
         let (listing, was) = (results.is_empty(), shown(&self.documents));
+        // Which machine is which, before documents name other machines' terminals by core id.
+        let peers = crate::mirror::Peers::from_core(&self.core.hello, machines.as_ref(), &self.model.peers);
+        let new_peers = peers != self.model.peers;
+        self.model.peers = peers;
         for (machine, result) in results {
             let Some(slot) = self.documents.get_mut(&machine) else { continue };
             let first = slot.document.is_none();
@@ -2509,6 +2515,10 @@ impl AppWindow {
             let before = self.model.spaces.len();
             self.model.spaces.retain(|s| s.machine.as_deref().is_none_or(|m| states.contains_key(m)));
             changed |= before != self.model.spaces.len();
+        }
+        if new_peers {
+            let peers = self.model.peers.clone();
+            changed |= peers.place(&mut self.model);
         }
         if !listing || changed || shown(&self.documents) != was {
             self.publish(cx);
@@ -2725,7 +2735,7 @@ impl AppWindow {
             return false;
         }
         let missing = self.model.tabs().flat_map(|c| c.root.terminals()).chain(self.chrome.terminals())
-            .filter_map(|n| n.terminal().filter(|a| !self.live.contains_key(*a) && !self.just_born(a)).map(|a| (n.id.clone(), a.to_owned())))
+            .filter_map(|n| n.terminal().filter(|a| !self.live.contains_key(*a) && !self.just_born(a) && !crate::mirror::is_unplaced(a)).map(|a| (n.id.clone(), a.to_owned())))
             .collect::<Vec<_>>();
         if !missing.is_empty() && !self.checking_closed {
             self.check_closed(missing, window, cx);
@@ -2969,7 +2979,7 @@ impl AppWindow {
     fn spawn(&mut self, argv: Option<Vec<String>>, cwd: String, follow: bool, space: &str, ctx: &str, on: Option<&str>, size: Option<(u16, u16)>, window: &Window) -> Result<(String, String), String> {
         let argv = argv.unwrap_or_default();
         self.require_document(on)?;
-        let labels = json!({ "herdr.space": crate::mirror::local(space, on), "herdr.tab": crate::mirror::local(ctx, on), "herdr.seen": "0" });
+        let labels = spawn_labels(&self.model, space, ctx, on);
         let (addr, cwd) = run_following_folder(cwd, follow, on, |cwd| match self.core.run(argv.clone(), cwd.clone(), labels.clone(), on, size, crate::terminal::initial_display(window)) {
             // An agent on a machine without `sh` (Windows): in its PowerShell instead.
             Err(e) if on.is_some() && argv.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => {
@@ -3077,16 +3087,27 @@ impl AppWindow {
         Ok(json!({ "space": space, "tab": ctx, "pane": pane }))
     }
 
-    fn split(&mut self, pane: Option<String>, axis: Axis, argv: Option<Vec<String>>, folder: Option<String>, window: &Window) -> Result<Value, String> {
+    /// `machine`: where the new terminal runs (`hc machine ls`; "" this computer). Without
+    /// it, a split stays on the machine of the pane it splits (a mod pane: its space's).
+    /// Another machine than the space's makes a mixed tab: the layout stays on the space's.
+    fn split(&mut self, pane: Option<String>, axis: Axis, argv: Option<Vec<String>>, folder: Option<String>, machine: Option<String>, window: &Window) -> Result<Value, String> {
         let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to split")?;
         let (Some(p), Some(c)) = (self.model.space_of(&target), self.model.tab_of(&target)) else { return Err(format!("no pane {target:?}")) };
-        let (space, ctx, fallback) = (p.id.clone(), c.id.clone(), p.folder.clone());
+        let (space, ctx, home, space_folder) = (p.id.clone(), c.id.clone(), p.machine.clone(), p.folder.clone());
         let target_addr = self.model.address_of(&target);
+        let (target_machine, on) = split_machine(target_addr.as_deref(), home.as_deref(), machine)?;
+        if on != home && self.model.peers.id_of(on.as_deref()).is_none() {
+            return Err("this computer's core has no id yet: try again in a moment".into());
+        }
         let follow = folder.is_none();
-        let cwd = folder.unwrap_or_else(|| target_addr.as_ref().and_then(|a| self.cwds.get(a).cloned()).unwrap_or(fallback));
-        // A split stays on the machine of the pane it splits (else its space's).
-        let on = target_addr.and_then(|a| a.split_once('/').map(|(m, _)| m.to_owned())).or_else(|| self.machine_of(&space));
-        let new = self.model.fresh_id_on("p", on.as_deref());
+        // The split pane's folder, else the space's, only mean something on their own machine.
+        let cwd = folder.unwrap_or_else(|| {
+            let from_target = (on == target_machine).then(|| target_addr.as_ref().and_then(|a| self.cwds.get(a).cloned())).flatten();
+            from_target.or_else(|| (on == home).then_some(space_folder))
+                .unwrap_or_else(|| if on.is_some() { String::new() } else { self::home() })
+        });
+        // The pane belongs to the space's layout document, wherever its terminal runs.
+        let new = self.model.fresh_id_on("p", home.as_deref());
         let mut root = self.model.tab(&ctx).expect("target tab").root.clone();
         root.split(&target, axis, Node::block(new.clone(), Content::Terminal { terminal: String::new() }), "initial-size".into());
         let size = self.model.active_tab().filter(|tab| tab.id == ctx)
@@ -3748,7 +3769,7 @@ impl AppWindow {
                 };
                 let r = match Self::owned(a, "mod") {
                     Some(name) => self.split_mod(Self::owned(a, "pane"), axis, name, a.get("props").cloned().unwrap_or(Value::Null)),
-                    None => self.split(Self::owned(a, "pane"), axis, Self::argv(a), None, window),
+                    None => self.split(Self::owned(a, "pane"), axis, Self::argv(a), None, Self::owned(a, "machine"), window),
                 };
                 self.answer(r);
             }
@@ -3843,8 +3864,8 @@ impl AppWindow {
             "terminal.open" => {
                 let argv = Self::argv(a);
                 let r = match Self::arg(a, "place").unwrap_or("tab") {
-                    "right" => self.split(None, Axis::Row, argv, Self::owned(a, "folder"), window),
-                    "down" => self.split(None, Axis::Column, argv, Self::owned(a, "folder"), window),
+                    "right" => self.split(None, Axis::Row, argv, Self::owned(a, "folder"), None, window),
+                    "down" => self.split(None, Axis::Column, argv, Self::owned(a, "folder"), None, window),
                     _ => {
                         let name = Self::owned(a, "name")
                             .or_else(|| argv.as_ref().and_then(|v| v.first()).map(|p| p.rsplit('/').next().unwrap_or(p).to_owned()))
@@ -5347,7 +5368,17 @@ impl AppWindow {
                         .child(shown_terminal(&t.view, cx))
                         .into_any_element()
                 }
-                None => div().into_any_element(),
+                None => match content {
+                    Content::Terminal { terminal } if crate::mirror::is_unplaced(terminal) => div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(c("dim"))
+                        .child("a terminal on a machine this computer doesn't know (hc machine ls)")
+                        .into_any_element(),
+                    _ => div().into_any_element(),
+                },
             },
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
@@ -6248,6 +6279,38 @@ fn sized(slot: Div, n: &Node, axis: Axis, total_weight: f32) -> Div {
     slot
 }
 
+/// Where a split's terminal runs: (the split pane's machine, the new one's). `machine`
+/// ("" this computer) wins; else the split pane's terminal's machine, a mod pane's space's.
+fn split_machine(target: Option<&str>, home: Option<&str>, machine: Option<String>) -> Result<(Option<String>, Option<String>), String> {
+    if machine.is_none() && target.is_some_and(crate::mirror::is_unplaced) {
+        return Err("that pane's machine isn't known here: pass machine".into());
+    }
+    let target_machine = match target {
+        Some(a) => a.split_once('/').map(|(m, _)| m.to_owned()),
+        None => home.map(str::to_owned),
+    };
+    let on = match machine {
+        Some(m) => (!m.is_empty()).then_some(m),
+        None => target_machine.clone(),
+    };
+    Ok((target_machine, on))
+}
+
+/// Labels for a terminal Herdr starts for a space and tab. One on another machine than
+/// its space's (a mixed tab) gets empty `herdr.space`/`herdr.tab`, as a parked terminal
+/// has: every Herdr adopts labeled terminals it can't find in a layout, and that machine's
+/// own window would make a space of it. `herdr.home` (`<core id>/<space>/<tab>`) says where it is.
+fn spawn_labels(model: &Model, space: &str, tab: &str, on: Option<&str>) -> Value {
+    match model.space(space).map(|p| p.machine.as_deref()) {
+        Some(home) if home != on => {
+            let id = model.peers.id_of(home).unwrap_or_default();
+            let (space, tab) = (crate::mirror::local(space, home), crate::mirror::local(tab, home));
+            json!({ "herdr.space": "", "herdr.tab": "", "herdr.home": format!("{id}/{space}/{tab}"), "herdr.seen": "0" })
+        }
+        _ => json!({ "herdr.space": crate::mirror::local(space, on), "herdr.tab": crate::mirror::local(tab, on), "herdr.seen": "0" }),
+    }
+}
+
 /// What a terminal runs now (core's `foreground`), else what it started with.
 fn legacy_terminal_core(address: &str, hello: &Value, documents: &BTreeMap<String, crate::mirror_sync::Slot>) -> bool {
     match address.split_once('/') {
@@ -6732,6 +6795,43 @@ mod tests {
         let error = super::run_following_folder("deleted".into(), true, None, |_| { calls += 1; Err(failed(if calls == 1 { "first" } else { "second" })) }).unwrap_err();
         assert_eq!(calls, 2);
         assert!(error.to_string().contains("second"));
+    }
+
+    #[test]
+    fn a_split_follows_its_pane_or_the_named_machine() {
+        let m = |s: &str| Some(s.to_owned());
+        // Today's rule: the split pane's machine; a mod pane (no terminal): the space's.
+        assert_eq!(super::split_machine(Some("t1"), None, None), Ok((None, None)));
+        assert_eq!(super::split_machine(Some("vps/t1"), m("vps").as_deref(), None), Ok((m("vps"), m("vps"))));
+        assert_eq!(super::split_machine(None, Some("vps"), None), Ok((m("vps"), m("vps"))));
+        // In a mixed tab, splitting the borrowed pane stays on its machine.
+        assert_eq!(super::split_machine(Some("t1"), Some("vps"), None), Ok((None, None)));
+        // Named: that machine; "" this computer.
+        assert_eq!(super::split_machine(Some("t1"), None, m("vps")), Ok((None, m("vps"))));
+        assert_eq!(super::split_machine(Some("vps/t1"), Some("vps"), m("")), Ok((m("vps"), None)));
+        // A pane this computer can't place needs a machine named.
+        assert!(super::split_machine(Some("@ID/t1"), None, None).is_err());
+        assert_eq!(super::split_machine(Some("@ID/t1"), None, m("vps")).map(|r| r.1), Ok(m("vps")));
+    }
+
+    #[test]
+    fn a_borrowed_terminal_is_labeled_into_no_space_on_its_machine() {
+        use serde_json::json;
+        let mut model = crate::model::Model::default();
+        model.peers = crate::mirror::Peers { me: Some("ID-ME".into()), my_name: None, machines: vec![("vps".into(), "ID-VPS".into(), None)] };
+        model.add_space("sp", "", "", crate::model::Tab::new("tb", "", "p", "t1"));
+        model.add_space("vps/sr", "", "", crate::model::Tab::new("vps/tr", "", "vps/p", "vps/t1"));
+        model.space_mut("vps/sr").unwrap().machine = Some("vps".into());
+        // Same machine as the space: the usual labels, ids local to that machine.
+        assert_eq!(super::spawn_labels(&model, "sp", "tb", None), json!({"herdr.space":"sp","herdr.tab":"tb","herdr.seen":"0"}));
+        assert_eq!(super::spawn_labels(&model, "vps/sr", "vps/tr", Some("vps")), json!({"herdr.space":"sr","herdr.tab":"tr","herdr.seen":"0"}));
+        // Another machine: adopted nowhere, `herdr.home` says where it is.
+        assert_eq!(super::spawn_labels(&model, "sp", "tb", Some("vps")),
+            json!({"herdr.space":"","herdr.tab":"","herdr.home":"ID-ME/sp/tb","herdr.seen":"0"}));
+        assert_eq!(super::spawn_labels(&model, "vps/sr", "vps/tr", None),
+            json!({"herdr.space":"","herdr.tab":"","herdr.home":"ID-VPS/sr/tr","herdr.seen":"0"}));
+        // A space not made yet (space.new): its first terminal is on its machine.
+        assert_eq!(super::spawn_labels(&model, "vps/new", "vps/t", Some("vps"))["herdr.space"], "new");
     }
 
     #[test]
