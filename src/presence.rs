@@ -1,0 +1,304 @@
+//! Who is looking at what, shared with Herdr mobile (kfiducia/herdr-mobile) through two
+//! herdr-core documents. Both are per core and written read-change-write: each writer keeps
+//! the fields it doesn't own.
+//!
+//! - `herdr-mobile-presence`, written by phones on the core that owns the terminal:
+//!   `{"devices": {"<deviceID>": {"terminal": "t7", "name": "…", "until_ms": …}}}`. While a
+//!   phone has a terminal open (`until_ms` in the future), this Mac shows no toast, plays no
+//!   sound and posts no system notification for it (`phone_is_reading`), and `push.rs` sends
+//!   that phone no push about it (`devices_reading`).
+//! - `herdr-app-presence`, written by each Mac on its own core: `{"last_input_ms", "machine",
+//!   "focused", "visible", "active", "updated_ms"}`. `push.rs` owns `last_input_ms`; the rest
+//!   is what this module writes from the windows (`note_screen`): on change at most every 2 s,
+//!   and every 60 s regardless. Phones skip their in-app banner for a terminal focused on an
+//!   active Mac.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+use crate::hc::Core;
+
+pub const MOBILE_DOC: &str = "herdr-mobile-presence";
+pub const APP_DOC: &str = crate::push::PRESENCE_DOC;
+/// A Mac whose window has the keyboard counts as active while it was used this recently.
+const ACTIVE_INPUT_MS: u64 = 2 * 60 * 1000;
+/// A changed screen is written at most this often...
+const WRITE_GAP_MS: u64 = 2_000;
+/// ...and an unchanged one again this often, so readers can tell it's current.
+const HEARTBEAT_MS: u64 = 60_000;
+/// Phones' documents are read again this often, or at once (at most every second) when a
+/// document changed.
+const MOBILE_EVERY: Duration = Duration::from_secs(5);
+const MOBILE_GAP: Duration = Duration::from_secs(1);
+
+/// What the windows show, as `AppWindow::poll` sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Screen {
+    /// The terminal with the keyboard, in the window that has it (or the main window's when
+    /// none does). Addresses as this core names them: a remote one is `machine/tN`.
+    pub focused: Option<String>,
+    /// Every terminal on screen, across the main and extra windows.
+    pub visible: BTreeSet<String>,
+    /// A Herdr window has the keyboard.
+    pub key: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    core: Option<Arc<Core>>,
+    screen: Screen,
+    /// Terminal address (as this core names it) -> the latest `until_ms` any phone gave it.
+    phones: HashMap<String, u64>,
+    /// A document changed: read the phones' again soon.
+    poked: bool,
+}
+
+static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+static STARTED: OnceLock<()> = OnceLock::new();
+
+fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    f(shared.get_or_insert_with(Shared::default))
+}
+
+/// The windows' current screen (each poll). Starts the writer and the phones' reader on first use.
+pub fn note_screen(core: &Arc<Core>, screen: Screen) {
+    with(|s| {
+        if !s.core.as_ref().is_some_and(|c| Arc::ptr_eq(c, core)) {
+            s.core = Some(core.clone());
+        }
+        s.screen = screen;
+    });
+    // Tests open windows on fake cores that record every call: they mustn't see these.
+    if cfg!(test) {
+        return;
+    }
+    STARTED.get_or_init(|| {
+        std::thread::Builder::new().name("presence".into()).spawn(run).ok();
+    });
+}
+
+/// A document changed on some core: a phone may have opened or left a terminal.
+pub fn poke() {
+    with(|s| s.poked = true);
+}
+
+/// Whether a phone has this terminal open now: its toast, sound and system notification are
+/// left out. `addr` as this core names it.
+pub fn phone_is_reading(addr: &str) -> bool {
+    with(|s| is_reading(&s.phones, addr, crate::push::now_ms()))
+}
+
+fn is_reading(phones: &HashMap<String, u64>, addr: &str, now: u64) -> bool {
+    phones.get(addr).is_some_and(|&until| until > now)
+}
+
+/// The terminals a `herdr-mobile-presence` value has open, with their latest `until_ms`,
+/// named as this core names them: `prefix/tN` for another machine's document.
+fn open_terminals(doc: &Value, prefix: Option<&str>) -> Vec<(String, u64)> {
+    let devices = doc.get("devices").and_then(Value::as_object);
+    devices
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, d)| {
+            let terminal = d.get("terminal").and_then(Value::as_str).filter(|t| !t.is_empty() && !t.contains('/'))?;
+            let until = d.get("until_ms").and_then(Value::as_u64)?;
+            Some((prefix.map_or_else(|| terminal.to_owned(), |m| format!("{m}/{terminal}")), until))
+        })
+        .collect()
+}
+
+/// The phones (device ids, as in `herdr-mobile-devices`) that have `terminal` open now, from
+/// this core's `herdr-mobile-presence` value: pushes about it skip them.
+pub fn devices_reading(doc: &Value, terminal: &str, now: u64) -> HashSet<String> {
+    doc.get("devices")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, d)| d.get("terminal").and_then(Value::as_str) == Some(terminal) && d.get("until_ms").and_then(Value::as_u64).is_some_and(|u| u > now))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// `old` with `fields` set over it: whatever else another writer put there stays.
+pub fn merge(old: &Value, fields: Value) -> Value {
+    let mut out = old.as_object().cloned().unwrap_or_else(Map::new);
+    if let Value::Object(fields) = fields {
+        out.extend(fields);
+    }
+    Value::Object(out)
+}
+
+/// The part of `herdr-app-presence` this module owns, minus `updated_ms`.
+#[derive(Clone, Debug, PartialEq)]
+struct Fields {
+    machine: String,
+    focused: Option<String>,
+    visible: Vec<String>,
+    active: bool,
+}
+
+fn fields(machine: &str, screen: &Screen, last_input: Option<u64>, now: u64) -> Fields {
+    // Without a way to tell input (not macOS), having the keyboard is enough.
+    let used = last_input.is_none_or(|t| now.saturating_sub(t) < ACTIVE_INPUT_MS);
+    Fields { machine: machine.to_owned(), focused: screen.focused.clone(), visible: screen.visible.iter().cloned().collect(), active: screen.key && used }
+}
+
+fn value(f: &Fields, now: u64) -> Value {
+    json!({ "machine": f.machine, "focused": f.focused, "visible": f.visible, "active": f.active, "updated_ms": now })
+}
+
+/// Whether to write `now_fields`: when they changed (but not within 2 s of the last write), and
+/// every 60 s regardless.
+fn due(last: Option<&(Fields, u64)>, now_fields: &Fields, now: u64) -> bool {
+    match last {
+        None => true,
+        Some((f, at)) => now >= at + HEARTBEAT_MS || (f != now_fields && now >= at + WRITE_GAP_MS),
+    }
+}
+
+fn run() {
+    let mut written: Option<(Fields, u64)> = None;
+    let mut written_to: Option<Arc<Core>> = None;
+    let mut read_at: Option<Instant> = None;
+    let mut retry_at = 0u64;
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let (core, screen, poked) = with(|s| (s.core.clone(), s.screen.clone(), s.poked));
+        let Some(core) = core else { continue };
+        // A new core (the app reconnected) gets the whole value at once.
+        if !written_to.as_ref().is_some_and(|c| Arc::ptr_eq(c, &core)) {
+            (written, retry_at) = (None, 0);
+            written_to = Some(core.clone());
+        }
+        let now = crate::push::now_ms();
+        let f = fields(&crate::push::core_name(&core), &screen, crate::push::last_input_ms(), now);
+        if now >= retry_at && due(written.as_ref(), &f, now) {
+            match crate::push::set_doc(&core, APP_DOC, None, |old| merge(old, value(&f, now))) {
+                Ok(()) => written = Some((f, now)),
+                Err(e) => {
+                    tracing::debug!("presence: {e}");
+                    // Again after the gap, not every half second.
+                    retry_at = now + WRITE_GAP_MS;
+                }
+            }
+        }
+        let wait = if poked { MOBILE_GAP } else { MOBILE_EVERY };
+        if read_at.is_none_or(|at| at.elapsed() >= wait) {
+            with(|s| s.poked = false);
+            let phones = read_phones(&core);
+            with(|s| s.phones = phones);
+            read_at = Some(Instant::now());
+        }
+    }
+}
+
+/// Every phone's open terminal, from this core's document and each machine's it reaches.
+fn read_phones(core: &Core) -> HashMap<String, u64> {
+    let own = crate::push::core_name(core);
+    let mut docs: Vec<(Option<String>, Value)> = Vec::new();
+    if let Ok(d) = core.call("doc.get", json!({ "name": MOBILE_DOC })) {
+        docs.push((None, d.get("value").cloned().unwrap_or(Value::Null)));
+    }
+    let machines = core.call("machine.list", json!({})).ok();
+    for m in machines.as_ref().and_then(|m| m.get("machines")).and_then(Value::as_array).into_iter().flatten() {
+        let Some(name) = m.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != own) else { continue };
+        if let Ok(d) = core.call("doc.get", json!({ "name": MOBILE_DOC, "on": name })) {
+            docs.push((Some(name.to_owned()), d.get("value").cloned().unwrap_or(Value::Null)));
+        }
+    }
+    let mut phones = HashMap::new();
+    for (prefix, doc) in &docs {
+        for (addr, until) in open_terminals(doc, prefix.as_deref()) {
+            let latest = phones.entry(addr).or_insert(0u64);
+            *latest = (*latest).max(until);
+        }
+    }
+    phones
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_phone_reads_a_terminal_until_its_entry_runs_out() {
+        let doc = json!({"devices": {
+            "A": {"terminal": "t7", "name": "Kyle's iPhone", "until_ms": 2000},
+            "B": {"terminal": "t3", "until_ms": 500},
+        }});
+        let phones: HashMap<String, u64> = open_terminals(&doc, None).into_iter().collect();
+        assert!(is_reading(&phones, "t7", 1000));
+        assert!(!is_reading(&phones, "t7", 2000), "until_ms is exclusive");
+        assert!(!is_reading(&phones, "t3", 1000), "expired");
+        assert!(!is_reading(&phones, "t9", 1000), "nobody has it");
+    }
+
+    #[test]
+    fn another_machines_phones_name_its_terminals_by_machine() {
+        let doc = json!({"devices": {"A": {"terminal": "t7", "until_ms": 2000}}});
+        assert_eq!(open_terminals(&doc, Some("studio")), vec![("studio/t7".to_owned(), 2000)]);
+    }
+
+    #[test]
+    fn malformed_phone_entries_are_ignored() {
+        let doc = json!({"devices": {
+            "A": {"terminal": "", "until_ms": 2000},
+            "B": {"terminal": "t1"},
+            "C": {"terminal": "x/t1", "until_ms": 2000},
+            "D": "nope",
+        }});
+        assert!(open_terminals(&doc, None).is_empty());
+        assert!(open_terminals(&Value::Null, None).is_empty());
+        assert!(open_terminals(&json!({"devices": []}), None).is_empty());
+    }
+
+    #[test]
+    fn only_the_phone_reading_a_terminal_misses_its_push() {
+        let doc = json!({"devices": {
+            "A": {"terminal": "t7", "until_ms": 2000},
+            "B": {"terminal": "t3", "until_ms": 2000},
+            "C": {"terminal": "t7", "until_ms": 900},
+        }});
+        assert_eq!(devices_reading(&doc, "t7", 1000), HashSet::from(["A".to_owned()]));
+        assert!(devices_reading(&doc, "t7", 2000).is_empty());
+        assert!(devices_reading(&Value::Null, "t7", 0).is_empty());
+    }
+
+    #[test]
+    fn writers_keep_each_others_fields() {
+        let old = json!({"last_input_ms": 5, "machine": "old", "extra": true});
+        let new = merge(&old, json!({"machine": "studio", "focused": null}));
+        assert_eq!(new, json!({"last_input_ms": 5, "machine": "studio", "focused": null, "extra": true}));
+        assert_eq!(merge(&new, json!({"last_input_ms": 9}))["machine"], "studio");
+        assert_eq!(merge(&Value::Null, json!({"last_input_ms": 9})), json!({"last_input_ms": 9}));
+    }
+
+    #[test]
+    fn active_means_the_keyboard_and_input_in_the_last_two_minutes() {
+        let screen = Screen { focused: Some("t7".into()), visible: ["t7".to_owned(), "studio/t1".to_owned()].into(), key: true };
+        let now = 10 * 60 * 1000;
+        assert!(fields("m", &screen, Some(now - 1000), now).active);
+        assert!(!fields("m", &screen, Some(now - ACTIVE_INPUT_MS), now).active);
+        assert!(fields("m", &screen, None, now).active, "no input clock: the keyboard decides");
+        assert!(!fields("m", &Screen { key: false, ..screen.clone() }, Some(now), now).active);
+        let v = value(&fields("m", &screen, Some(now), now), now);
+        assert_eq!(v, json!({"machine": "m", "focused": "t7", "visible": ["studio/t1", "t7"], "active": true, "updated_ms": now}));
+    }
+
+    #[test]
+    fn presence_is_written_on_change_at_most_every_2_seconds_and_every_minute() {
+        let a = Fields { machine: "m".into(), focused: Some("t1".into()), visible: vec!["t1".into()], active: true };
+        let b = Fields { focused: Some("t2".into()), ..a.clone() };
+        assert!(due(None, &a, 0));
+        let last = (a.clone(), 10_000);
+        assert!(!due(Some(&last), &a, 11_000), "unchanged");
+        assert!(!due(Some(&last), &b, 11_000), "changed, but too soon");
+        assert!(due(Some(&last), &b, 12_000));
+        assert!(!due(Some(&last), &a, 69_999));
+        assert!(due(Some(&last), &a, 70_000), "heartbeat");
+    }
+}

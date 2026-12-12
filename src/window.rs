@@ -868,6 +868,7 @@ impl AppWindow {
                             if let crate::hc::Stream::Data(bytes) = event {
                                 let pushed = event_lines.push(&bytes);
                                 refresh |= pushed.docs;
+                                if pushed.docs { crate::presence::poke(); }
                                 terminals |= pushed.terminals;
                                 core.credit(*channel, bytes.len());
                             } else { (refresh, closed) = (true, true); }
@@ -2701,7 +2702,9 @@ impl AppWindow {
     /// toast (drawn by the `toast` mod; click it to go there) unless they're
     /// looking at that agent.
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if settings::get().sounds.enabled {
+        // A phone has it open (presence.rs): no sound, toast or system notification here.
+        let phone = crate::presence::phone_is_reading(addr);
+        if settings::get().sounds.enabled && !phone {
             crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
         }
         // Needing the person brings a settled tab back.
@@ -2747,6 +2750,10 @@ impl AppWindow {
             "system": alert == model::Alert::Blocked, "tag": format!("agent:{addr}"),
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
         });
+        // Other phones still get the push the toast would have sent (push.rs skips the reading one).
+        if phone {
+            return crate::push::on_toast(&notification);
+        }
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
     }
 
@@ -4920,6 +4927,7 @@ impl AppWindow {
             self.close_overlay(&id, window, cx);
         }
         let active = window.is_window_active() || self.extra_active(cx);
+        self.note_presence(window, cx);
         if active != self.window_active {
             self.window_active = active;
             if active {
@@ -4939,6 +4947,19 @@ impl AppWindow {
             self.system_dark = dark;
             self.apply_look(window, cx);
         }
+    }
+
+    /// What's on screen across every window, for phones (presence.rs): the terminal with
+    /// the keyboard, where it is (the main window's when no window has it), and all shown.
+    fn note_presence(&self, window: &Window, cx: &mut Context<Self>) {
+        let main_key = window.is_window_active();
+        let extra = if main_key { None } else { self.extra_focused(cx) };
+        let focused = match &extra {
+            Some(f) => f.clone(),
+            None => self.focused_terminal(window, cx).map(|t| t.address.clone()),
+        };
+        let screen = crate::presence::Screen { focused, visible: self.visible_addresses().into_iter().collect(), key: main_key || extra.is_some() };
+        crate::presence::note_screen(&self.core, screen);
     }
 
     /// Files people or agents edited: apply what they change.

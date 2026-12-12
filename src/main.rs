@@ -23,6 +23,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 mod macos_check;
 mod mods;
+mod presence;
 mod mod_files;
 mod process_cwd;
 mod push;
