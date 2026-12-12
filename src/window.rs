@@ -3096,6 +3096,11 @@ impl AppWindow {
         let (space, ctx, home, space_folder) = (p.id.clone(), c.id.clone(), p.machine.clone(), p.folder.clone());
         let target_addr = self.model.address_of(&target);
         let (target_machine, on) = split_machine(target_addr.as_deref(), home.as_deref(), machine)?;
+        // The pane is saved in the home machine's layout: without it, a terminal started on
+        // another machine would have no pane to keep it, and run on placed nowhere.
+        self.require_document(home.as_deref())?;
+        // The pane is saved in the home machine's layout: without it, a terminal started on
+        // another machine would have no pane to keep it, and run on placed nowhere.
         if on != home && self.model.peers.id_of(on.as_deref()).is_none() {
             return Err(format!("Herdr doesn't know {}'s core id yet: try again in a moment", on.as_deref().unwrap_or("this computer")));
         }
@@ -8679,6 +8684,39 @@ export default class TestSettings extends Settings {
     #[test]
     fn panes_resize_from_the_keyboard() {
         in_own_process("pane_resize_checks_direction");
+    }
+
+    #[test]
+    fn a_split_onto_another_machine_needs_the_home_layout() {
+        in_own_process("split_elsewhere_checks_the_home_layout");
+    }
+
+    #[gpui::test]
+    fn split_elsewhere_checks_the_home_layout(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("split_elsewhere_checks_the_home_layout") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        view.update_in(cx, |this, window, cx| {
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.model.peers = crate::mirror::Peers { me: Some("ID-ME".into()), my_name: None, machines: vec![("vps".into(), "ID-VPS".into(), None)] };
+            // The other machine is there; this one's layout (the space's home) is not.
+            this.documents.entry("vps".into()).or_default().available = true;
+            this.documents.entry(String::new()).or_default().available = false;
+            this.sync(window, cx);
+            // The home layout's own reason (not "cannot start a terminal": nothing was started).
+            let unavailable = this.require_document(None).unwrap_err();
+            let direct = this.split(Some("p1".into()), super::Axis::Row, None, None, Some("vps".into()), window);
+            assert_eq!(direct, Err(unavailable.clone()), "refused before any terminal starts");
+            let r = this.run_as("pane.split", json!({ "pane": "p1", "direction": "right", "machine": "vps" }), false, window, cx);
+            assert_eq!(r["error"], unavailable, "{r}");
+            let r = this.run_as("terminal.open", json!({ "place": "right" }), false, window, cx);
+            assert_eq!(r["error"], unavailable, "{r}");
+            assert_eq!(this.model.tab("tb1").unwrap().root.panes().len(), 1);
+        });
     }
 
     #[gpui::test]
