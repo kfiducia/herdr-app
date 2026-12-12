@@ -3383,6 +3383,12 @@ impl AppWindow {
             for t in &held.terminals {
                 self.closing_terminals.remove(t);
             }
+            // A pane goes back into its tab where that is now (it may have moved to another space).
+            for (t, labels) in &mut held.labels {
+                if let Some(space) = self.model.pane_of(t).and_then(|p| self.model.space_of(&p)) {
+                    labels["herdr.space"] = json!(crate::mirror::local(&space.id, t.split_once('/').map(|(m, _)| m)));
+                }
+            }
             let after = held.blank.take();
             let task = self.write_labels(std::mem::take(&mut held.labels), after, cx);
             task.detach();

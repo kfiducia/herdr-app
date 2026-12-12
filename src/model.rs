@@ -527,54 +527,40 @@ impl Model {
     /// Takes back a close, from the space as it was before it (`space_copy`):
     /// a missing space comes back where it was, a missing tab too, and a closed
     /// pane goes back into its tab. If that tab changed since, it goes beside
-    /// the focused pane instead. Shows what came back. False: nothing was missing.
-    pub fn restore(&mut self, index: usize, was: Space, panes: &[String]) -> bool {
+    /// the focused pane instead. A tab that moved to another space since (`tab.move`)
+    /// is never copied back: its closed panes go back into it where it is now.
+    /// Shows what came back. False: nothing was missing.
+    pub fn restore(&mut self, index: usize, mut was: Space, panes: &[String]) -> bool {
         if was.tabs.is_empty() {
             return false;
         }
-        let Some(pi) = self.spaces.iter().position(|p| p.id == was.id) else {
+        let mut back = None;
+        let (moved, here): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut was.tabs).into_iter()
+            .partition(|t| self.space_of(&t.id).is_some_and(|p| p.id != was.id));
+        was.tabs = here;
+        for tab in &moved {
+            back = self.restore_panes(tab, panes).or(back);
+        }
+        if let Some(pi) = self.spaces.iter().position(|p| p.id == was.id) {
+            for (ti, tab) in was.tabs.iter().enumerate() {
+                let p = &mut self.spaces[pi];
+                if p.tab(&tab.id).is_none() {
+                    let at = ti.min(p.tabs.len());
+                    p.tabs.insert(at, tab.clone());
+                    back = Some((tab.id.clone(), None));
+                    continue;
+                }
+                back = self.restore_panes(tab, panes).or(back);
+            }
+        } else if !was.tabs.is_empty() {
             self.recent.retain(|r| *r != Recent { name: was.name.clone(), folder: was.folder.clone() });
+            if was.active.as_ref().is_some_and(|a| was.tab(a).is_none()) {
+                was.active = was.tabs.first().map(|c| c.id.clone());
+            }
             self.active = Some(was.id.clone());
             let at = index.min(self.spaces.len());
             self.spaces.insert(at, was);
             return true;
-        };
-        let mut back = None;
-        for (ti, tab) in was.tabs.iter().enumerate() {
-            let p = &mut self.spaces[pi];
-            let Some(live) = p.tabs.iter_mut().find(|c| c.id == tab.id) else {
-                let at = ti.min(p.tabs.len());
-                p.tabs.insert(at, tab.clone());
-                back = Some((tab.id.clone(), None));
-                continue;
-            };
-            let lost: Vec<&Node> = panes.iter().filter(|id| live.root.find(id).is_none()).filter_map(|id| tab.root.find(id)).collect();
-            if lost.is_empty() {
-                continue;
-            }
-            let ids = |n: &Node| { let mut v: Vec<String> = n.panes().iter().map(|n| n.id.clone()).collect(); v.sort(); v };
-            let mut kept = ids(&tab.root);
-            kept.retain(|id| !panes.contains(id));
-            if ids(&live.root) == kept {
-                // Nothing else changed in the tab: back exactly as it was.
-                live.root = tab.root.clone();
-                live.zoomed = tab.zoomed.clone();
-                live.before = tab.before.clone();
-                live.focused = tab.focused.clone();
-                back = Some((tab.id.clone(), None));
-                continue;
-            }
-            let lost: Vec<Node> = lost.into_iter().cloned().collect();
-            let target = live.focused_pane().or_else(|| live.root.panes().first().map(|n| n.id.clone()));
-            for mut node in lost {
-                node.size = None;
-                let id = node.id.clone();
-                if let Some(t) = &target
-                    && self.split_with(t, Axis::Row, node)
-                {
-                    back = Some((tab.id.clone(), Some(id)));
-                }
-            }
         }
         let Some((tab, pane)) = back else { return false };
         match pane {
@@ -582,6 +568,39 @@ impl Model {
             None => self.select_tab(&tab),
         };
         true
+    }
+
+    /// Puts closed panes back into a tab still open (wherever it is now), from its copy
+    /// before the close. What to show: the tab, and the pane if it went beside another.
+    fn restore_panes(&mut self, tab: &Tab, panes: &[String]) -> Option<(String, Option<String>)> {
+        let live = self.tab_mut(&tab.id)?;
+        let lost: Vec<Node> = panes.iter().filter(|id| live.root.find(id).is_none()).filter_map(|id| tab.root.find(id)).cloned().collect();
+        if lost.is_empty() {
+            return None;
+        }
+        let ids = |n: &Node| { let mut v: Vec<String> = n.panes().iter().map(|n| n.id.clone()).collect(); v.sort(); v };
+        let mut kept = ids(&tab.root);
+        kept.retain(|id| !panes.contains(id));
+        if ids(&live.root) == kept {
+            // Nothing else changed in the tab: back exactly as it was.
+            live.root = tab.root.clone();
+            live.zoomed = tab.zoomed.clone();
+            live.before = tab.before.clone();
+            live.focused = tab.focused.clone();
+            return Some((tab.id.clone(), None));
+        }
+        let target = live.focused_pane().or_else(|| live.root.panes().first().map(|n| n.id.clone()));
+        let mut back = None;
+        for mut node in lost {
+            node.size = None;
+            let id = node.id.clone();
+            if let Some(t) = &target
+                && self.split_with(t, Axis::Row, node)
+            {
+                back = Some((tab.id.clone(), Some(id)));
+            }
+        }
+        back
     }
 
     /// The focused pane of the selected space's selected tab.
@@ -1203,6 +1222,57 @@ mod tests {
         assert_eq!(m.active.as_deref(), Some("p1"));
         assert!(m.recent.iter().all(|r| r.name != "api"), "not a recently closed space any more");
         assert_eq!(m.all_addresses(), ["t1", "t2", "t3", "t4", "t9"]);
+    }
+
+    /// Every tab id, with how often it appears across the spaces.
+    fn tab_counts(m: &Model) -> BTreeMap<String, usize> {
+        let mut n = BTreeMap::new();
+        for c in m.tabs() { *n.entry(c.id.clone()).or_default() += 1; }
+        n
+    }
+
+    #[test]
+    fn undoing_a_close_never_copies_back_a_tab_that_moved_since() {
+        // Close c2, move c1 out, undo: c2 is back, c1 stays where it went (once).
+        let mut m = three_panes_and_another_tab();
+        m.add_space_unshown("p2", "web", "/web", Tab::new("c9", "", "x9", "t9"));
+        let (i, was) = m.space_copy("c2").unwrap();
+        m.remove_tab("c2");
+        assert_eq!(m.move_tab_to_space("c1", "p2", None), Ok(true), "p1 had only c1 left");
+        assert!(m.restore(i, was, &[]));
+        assert!(tab_counts(&m).values().all(|&n| n == 1), "{:?}", tab_counts(&m));
+        assert_eq!(m.space("p1").unwrap().tabs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c2"]);
+        assert_eq!(m.space_of("c1").unwrap().id, "p2");
+        assert_eq!(m.all_addresses().iter().filter(|a| *a == "t1").count(), 1);
+
+        // The same with p1 still open: c2 back in p1, c1 left in p2.
+        let mut m = three_panes_and_another_tab();
+        m.add_tab_unselected("p1", Tab::new("c3", "", "x5", "t5"));
+        m.add_space_unshown("p2", "web", "/web", Tab::new("c9", "", "x9", "t9"));
+        let (i, was) = m.space_copy("c2").unwrap();
+        m.remove_tab("c2");
+        assert_eq!(m.move_tab_to_space("c1", "p2", None), Ok(false));
+        assert!(m.restore(i, was, &[]));
+        assert!(tab_counts(&m).values().all(|&n| n == 1), "{:?}", tab_counts(&m));
+        assert_eq!(m.space_of("c1").unwrap().id, "p2");
+        assert_eq!(m.space_of("c2").unwrap().id, "p1");
+    }
+
+    #[test]
+    fn undoing_a_pane_close_after_its_tab_moved_puts_the_pane_back_there() {
+        for alone in [true, false] {
+            let mut m = three_panes_and_another_tab();
+            if alone { m.remove_tab("c2"); }
+            m.add_space_unshown("p2", "web", "/web", Tab::new("c9", "", "x9", "t9"));
+            let (i, was) = m.space_copy("x2").unwrap();
+            m.remove_pane("x2");
+            assert_eq!(m.move_tab_to_space("c1", "p2", Some(1)), Ok(alone), "alone: p1 closes");
+            assert!(m.restore(i, was, &["x2".into()]));
+            assert!(tab_counts(&m).values().all(|&n| n == 1), "{:?}", tab_counts(&m));
+            assert_eq!(m.space_of("c1").unwrap().id, "p2");
+            assert_eq!(pane_order(&m, "c1"), ["x1", "x2", "x3"], "back in its place");
+            assert_eq!(m.space("p1").is_none(), alone, "an emptied space doesn't come back for it");
+        }
     }
 
     #[test]
