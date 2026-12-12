@@ -10,7 +10,8 @@
 //! - `herdr-app-presence`, written by each Mac on its own core: `{"last_input_ms", "machine",
 //!   "focused", "visible", "active", "updated_ms"}`, written from the windows (`note_screen`):
 //!   on change at most every 2 s, and every 60 s regardless. Each write carries `last_input_ms`
-//!   read with `updated_ms` from the same clock; `push.rs` also writes it alone. Phones skip their in-app banner for a terminal focused on an
+//!   read with `updated_ms` from the same clock; `push.rs` writes it alone only while no
+//!   window runs this writer (`writes_input`). Phones skip their in-app banner for a terminal focused on an
 //!   active Mac.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -119,6 +120,12 @@ pub fn note_screen(core: &Arc<Core>, screen: Screen) {
     if changed && let Some(w) = writer {
         w.unpark();
     }
+}
+
+/// Whether this module's writer runs (a window reported its screen): it alone writes
+/// `last_input_ms` then, so `push.rs` doesn't.
+pub fn writes_input() -> bool {
+    STARTED.get().is_some_and(|(writer, _)| writer.is_some())
 }
 
 /// `screen` as of `now`: one the windows stopped reporting no longer has the keyboard, so

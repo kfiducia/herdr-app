@@ -132,10 +132,12 @@ pub fn init(core: Arc<Core>) {
         .spawn(move || {
             let mut written = 0u64;
             loop {
-                if let Some(last) = last_input_ms() {
+                // While a window runs, presence.rs writes it, with `updated_ms` from the same
+                // moment; a write of its own here could leave it newer than `updated_ms`.
+                if let Some(last) = last_input_ms().filter(|_| !crate::presence::writes_input()) {
                     // Write when it moved by a minute or more: enough for a 10-minute window.
                     if last >= written + 60_000 {
-                        // Only this field: the windows write the rest (presence.rs).
+                        // Only this field: keep whatever else is there.
                         if let Err(e) = set_doc(&core, PRESENCE_DOC, None, |old| crate::presence::merge(old, json!({ "last_input_ms": last }))) {
                             tracing::debug!("push presence: {e}");
                         } else {
