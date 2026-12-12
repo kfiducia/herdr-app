@@ -1,7 +1,8 @@
 // Context menus (Herdr's items). Opened as a popup with
-// props { tab: "pane" | "tab" | "space" | "global", target }.
+// props { tab: "pane" | "tab" | "tab-move" | "space" | "global", target }.
 // ↑/↓ move, Enter runs, Esc closes. An item is [label, command, args];
-// a command "worktree" opens the worktree dialog instead.
+// a command "worktree" opens the worktree dialog instead, and "submenu"
+// opens this menu again with args as its props (Move to space's list).
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -19,6 +20,14 @@ async function checkout(folder, on) {
   const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: folder, on });
   if (top.code !== 0 || common.code !== 0) return null;
   return common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
+}
+
+// The spaces a tab can move to: the others on its machine (its terminals stay there).
+function moveTargets(tg) {
+  const all = spaces();
+  const from = all.find((s) => s.id === tg.space || (s.tabs ?? []).some((c) => c.id === tg.id));
+  if (!from) return [];
+  return all.filter((s) => s.id !== from.id && (s.machine ?? null) === (from.machine ?? null));
 }
 
 function items(p, git) {
@@ -59,8 +68,11 @@ function items(p, git) {
       return [
         ["Rename", "tab.rename", { id: tg.id }],
         ["New tab", "tab.new", { space: tg.space }],
+        ...(moveTargets(tg).length ? [["Move to space ▸", "submenu", { tab: "tab-move", target: tg }]] : []),
         ["Close", "tab.close", { id: tg.id }],
       ];
+    case "tab-move":
+      return moveTargets(tg).map((s) => [s.name, "tab.move", { id: tg.id, space: s.id }]);
     case "space":
       return [
         ["Rename", "space.rename", { id: tg.id }],
@@ -81,7 +93,7 @@ function items(p, git) {
 }
 
 function menuIcon(command, args) {
-  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
+  const name = command === "submenu" ? "chevron-right" : command === "tab.move" ? "layers" : command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
 
@@ -160,7 +172,8 @@ export default class Menu extends View {
     const it = items(props(), this.git)[i];
     if (!it) return;
     closeOverlay(props()?.overlay);
-    if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
+    if (it[1] === "submenu") openOverlay({ mod: "menu", kind: "popup", width: 220, height: Math.min(310, items(it[2]).length * 31 + 10), props: it[2] });
+    else if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
     else run(it[1], it[2]);
   }
 

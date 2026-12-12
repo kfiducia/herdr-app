@@ -226,6 +226,50 @@ impl Model {
         true
     }
 
+    /// Moves a tab into another space (1 = first; None: last), the same tab with its id,
+    /// name, splits and terminals. Only within one machine: a space's terminals run on
+    /// its machine, so a tab can't take them to another. The shown tab stays shown
+    /// (its new space is shown); a tab that wasn't shown leaves what's shown alone. A
+    /// space left with no tab closes, as closing its last tab would (into `recent`).
+    /// Returns whether the old space closed. Moving within its own space is `move_tab`.
+    pub fn move_tab_to_space(&mut self, id: &str, space: &str, index: Option<usize>) -> Result<bool, String> {
+        let Some(from) = self.spaces.iter().position(|p| p.tab(id).is_some()) else { return Err(format!("no tab {id:?}")) };
+        let Some(to) = self.spaces.iter().position(|p| p.id == space) else { return Err(format!("no space {space:?}")) };
+        if from == to {
+            let last = self.spaces[from].tabs.len();
+            self.move_tab(id, index.unwrap_or(last));
+            return Ok(false);
+        }
+        if self.spaces[from].machine != self.spaces[to].machine {
+            let on = |m: &Option<String>| m.clone().unwrap_or_else(|| "this computer".into());
+            return Err(format!(
+                "a tab's terminals stay on their machine: this tab is on {}, the space on {}",
+                on(&self.spaces[from].machine), on(&self.spaces[to].machine),
+            ));
+        }
+        let shown = self.active_tab().is_some_and(|c| c.id == id);
+        let source = &mut self.spaces[from];
+        let ci = source.tabs.iter().position(|c| c.id == id).unwrap();
+        let tab = source.tabs.remove(ci);
+        if source.active.as_deref() == Some(id) {
+            // The tab that slides into the slot, or the last one (as a close does).
+            source.active = source.tabs.get(ci).or(source.tabs.last()).map(|c| c.id.clone());
+        }
+        let target = &mut self.spaces[to];
+        let at = index.map_or(target.tabs.len(), |i| i.saturating_sub(1).min(target.tabs.len()));
+        target.tabs.insert(at, tab);
+        if shown {
+            target.active = Some(id.to_owned());
+            self.active = Some(space.to_owned());
+        }
+        let closed = self.spaces[from].tabs.is_empty();
+        if closed {
+            let empty = self.spaces[from].id.clone();
+            self.remove_space(&empty);
+        }
+        Ok(closed)
+    }
+
     /// Moves a tab `by` places, skipping settled tabs as `tab.next` does, wrapping at
     /// either end.
     pub fn shift_tab(&mut self, id: &str, by: i64) -> bool {
@@ -866,6 +910,61 @@ mod tests {
         assert_eq!(tabs(&m), ["c2", "c1"]);
         assert!(m.move_tab("c2", 9));
         assert_eq!(tabs(&m), ["c1", "c2"]);
+    }
+
+    #[test]
+    fn a_tab_moves_to_another_space_whole_and_the_shown_one_is_followed() {
+        let mut m = Model::default();
+        m.add_space("s1", "api", "/src", Tab::new("c1", "server", "x1", "t1"));
+        m.split("x1", crate::layout::Axis::Row, "x2", "t2");
+        m.add_tab("s1", Tab::new("c2", "", "x3", "t3"));
+        m.add_space("s2", "web", "/web", Tab::new("c3", "", "x4", "t4"));
+        m.add_tab("s2", Tab::new("c4", "", "x5", "t5"));
+        m.select_tab("c1");
+        let tabs = |m: &Model, s: &str| m.space(s).unwrap().tabs.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let root = m.tab("c1").unwrap().root.clone();
+        // The shown tab, into the middle: it keeps its name, splits and terminals, and is followed.
+        assert_eq!(m.move_tab_to_space("c1", "s2", Some(2)), Ok(false));
+        assert_eq!(tabs(&m, "s1"), ["c2"]);
+        assert_eq!(tabs(&m, "s2"), ["c3", "c1", "c4"]);
+        let moved = m.tab("c1").unwrap();
+        assert_eq!((moved.name.as_str(), &moved.root), ("server", &root));
+        assert_eq!(m.space_of("x2").unwrap().id, "s2");
+        assert_eq!((m.active.as_deref(), m.active_tab().map(|c| c.id.as_str())), (Some("s2"), Some("c1")));
+        assert_eq!(m.space("s1").unwrap().active.as_deref(), Some("c2"), "the old space selects the tab left");
+        // A tab that isn't shown leaves what's shown alone; no index: last.
+        assert_eq!(m.move_tab_to_space("c4", "s1", None), Ok(false));
+        assert_eq!(tabs(&m, "s1"), ["c2", "c4"]);
+        assert_eq!(m.space("s1").unwrap().active.as_deref(), Some("c2"));
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c1"));
+        // Its own space: a plain move, the index as tab.move's.
+        assert_eq!(m.move_tab_to_space("c4", "s1", Some(1)), Ok(false));
+        assert_eq!(tabs(&m, "s1"), ["c4", "c2"]);
+        // A space's last tab takes the space with it, remembered as a close is.
+        m.space_mut("s1").unwrap().tabs.retain(|c| c.id == "c2");
+        assert_eq!(m.move_tab_to_space("c2", "s2", Some(99)), Ok(true));
+        assert!(m.space("s1").is_none());
+        assert_eq!(m.recent.first().map(|r| r.name.as_str()), Some("api"));
+        assert_eq!(tabs(&m, "s2"), ["c3", "c1", "c2"]);
+        assert_eq!(m.active.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn a_tab_stays_on_its_machine_and_bad_targets_change_nothing() {
+        let mut m = Model::default();
+        m.add_space("s1", "", "/a", Tab::new("c1", "", "x1", "t1"));
+        m.add_tab("s1", Tab::new("c2", "", "x2", "t2"));
+        m.add_space("vps/s2", "", "/b", Tab::new("vps/c3", "", "vps/x3", "vps/t3"));
+        m.space_mut("vps/s2").unwrap().machine = Some("vps".into());
+        let before = |m: &Model| m.spaces.iter().map(|p| (p.id.clone(), p.tabs.iter().map(|c| c.id.clone()).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let was = before(&m);
+        let error = m.move_tab_to_space("c2", "vps/s2", None).unwrap_err();
+        assert!(error.contains("vps") && error.contains("this computer"), "{error}");
+        assert!(m.move_tab_to_space("vps/c3", "s1", None).is_err());
+        for (id, space) in [("x1", "vps/s2"), ("s1", "s1"), ("nope", "s1"), ("c1", "nope")] {
+            assert!(m.move_tab_to_space(id, space, None).is_err(), "{id} → {space}");
+        }
+        assert_eq!(before(&m), was);
     }
 
     #[test]
