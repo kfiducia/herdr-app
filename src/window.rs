@@ -3717,7 +3717,13 @@ impl AppWindow {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
                 if let Some(space) = Self::owned(a, "space") {
                     if a.get("by").is_some_and(|v| !v.is_null()) { return self.fail("tab.move to a space takes index, not by"); }
-                    let index = a.get("index").and_then(Value::as_u64).map(|i| i as usize);
+                    let index = match a.get("index") {
+                        None | Some(Value::Null) => None,
+                        Some(i) => match i.as_u64() {
+                            Some(i) => Some(i as usize),
+                            None => return self.fail(format!("tab.move index is a whole number (1 = first), not {i}")),
+                        },
+                    };
                     let addresses = self.model.tab(&id).map(|c| model::addresses(&c.root)).unwrap_or_default();
                     if let Err(error) = self.model.move_tab_to_space(&id, &space, index) { return self.fail(error); }
                     return self.relabel_space(addresses, &space, cx);
