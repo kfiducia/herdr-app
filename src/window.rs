@@ -3097,7 +3097,7 @@ impl AppWindow {
         let target_addr = self.model.address_of(&target);
         let (target_machine, on) = split_machine(target_addr.as_deref(), home.as_deref(), machine)?;
         if on != home && self.model.peers.id_of(on.as_deref()).is_none() {
-            return Err("this computer's core has no id yet: try again in a moment".into());
+            return Err(format!("Herdr doesn't know {}'s core id yet: try again in a moment", on.as_deref().unwrap_or("this computer")));
         }
         let follow = folder.is_none();
         // The split pane's folder, else the space's, only mean something on their own machine.
@@ -3784,6 +3784,10 @@ impl AppWindow {
                     return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
                 }
                 let addr = self.model.address_of(&pane);
+                // Its terminal couldn't be ended from here: it would run on, placed nowhere.
+                if addr.as_deref().is_some_and(crate::mirror::is_unplaced) {
+                    return self.fail("that pane's terminal is on a machine this computer doesn't know: close it from one that does");
+                }
                 let was = self.model.space_copy(&pane).filter(|_| person);
                 self.model.remove_pane(&pane);
                 match was {
@@ -6303,7 +6307,7 @@ fn split_machine(target: Option<&str>, home: Option<&str>, machine: Option<Strin
 fn spawn_labels(model: &Model, space: &str, tab: &str, on: Option<&str>) -> Value {
     match model.space(space).map(|p| p.machine.as_deref()) {
         Some(home) if home != on => {
-            let id = model.peers.id_of(home).unwrap_or_default();
+            let id = model.peers.id_of(home).or_else(|| home.map(str::to_owned)).unwrap_or_default();
             let (space, tab) = (crate::mirror::local(space, home), crate::mirror::local(tab, home));
             json!({ "herdr.space": "", "herdr.tab": "", "herdr.home": format!("{id}/{space}/{tab}"), "herdr.seen": "0" })
         }

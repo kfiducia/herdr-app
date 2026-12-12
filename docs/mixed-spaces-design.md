@@ -65,9 +65,11 @@ machine list arrives later (it comes after the first layout read at
 startup), placeholders that now resolve become real addresses.
 
 Writing is the reverse: a terminal on the document's own machine is written
-bare as today; any other one is written as `<core id>/<terminal>`. If the
-reader's machine list isn't known yet it falls back to the machine's name, and
-readers accept a name there too.
+bare as today; any other one is written as `<core id>/<terminal>`. A machine
+that leaves the list (removed, renamed) keeps its id for the rest of the run,
+so its panes aren't rewritten. Only an id never seen this run falls back to
+the machine's name (readers accept names, resolving ids first); a split onto a
+machine whose id isn't known yet is refused instead.
 
 This translation lives in `mirror.rs` (`Peers`, plus the terminal-address
 half of `map_node`); node ids (panes, splits, tabs) keep their current
@@ -104,7 +106,10 @@ the terminal keeps running unplaced, like a parked one. Re-adopting from
 
 ### Closing, undo, attention
 
-Unchanged code paths: closing ends terminals by address (any machine);
+Closing a pane whose machine this computer doesn't know is refused (its
+terminal couldn't be ended from here and would run on, placed nowhere);
+closing its tab or space still works and leaves that terminal running.
+Otherwise unchanged code paths: closing ends terminals by address (any machine);
 undo-close keeps them alive and puts the pane back; alerts ring for any
 terminal that has a pane; a borrowed terminal that exits closes its pane via
 the normal check. `terminal.keep` still refuses to place a terminal into a

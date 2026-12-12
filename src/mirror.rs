@@ -100,36 +100,51 @@ impl Peers {
     pub fn from_core(hello: &serde_json::Value, machines: Option<&serde_json::Value>, keep: &Self) -> Self {
         let text = |v: &serde_json::Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         let machines = match machines {
-            Some(list) => list["machines"].as_array().into_iter().flatten()
-                .filter_map(|m| Some((text(&m["name"])?, text(&m["id"])?, text(&m["host"]))))
-                .collect(),
+            Some(list) => {
+                let mut now: Vec<(String, String, Option<String>)> = list["machines"].as_array().into_iter().flatten()
+                    .filter_map(|m| Some((text(&m["name"])?, text(&m["id"])?, text(&m["host"]))))
+                    .collect();
+                // A machine that leaves the list (removed, renamed) keeps its id for this run:
+                // its panes are still written by id, never by a name another computer may reuse.
+                let gone: Vec<_> = keep.machines.iter().filter(|(n, id, _)| now.iter().all(|(m, i, _)| m != n && i != id)).cloned().collect();
+                now.extend(gone);
+                now
+            }
             None => keep.machines.clone(),
         };
         Self { me: text(&hello["core"]["id"]), my_name: text(&hello["core"]["name"]), machines }
     }
 
-    /// How documents name a machine (None: this computer): its core id, else its name.
+    /// How documents name a machine (None: this computer): its core id; None while unknown.
     pub fn id_of(&self, machine: Option<&str>) -> Option<String> {
         match machine {
-            None => self.me.clone().or_else(|| self.my_name.clone()),
-            Some(name) => Some(self.machines.iter().find(|(n, _, _)| n == name).map_or_else(|| name.to_owned(), |(_, id, _)| id.clone())),
+            None => self.me.clone(),
+            Some(name) => self.machines.iter().find(|(n, _, _)| n == name).map(|(_, id, _)| id.clone()),
         }
     }
 
     /// This app's name for a machine a document names (Some(None): this computer),
     /// by id, then name, then a unique host, as `EventLines::live_for` does.
     fn name_of(&self, key: &str) -> Option<Option<String>> {
-        if self.me.as_deref() == Some(key) || self.my_name.as_deref() == Some(key) {
+        // Ids first: they are the same on every computer; names and hosts only for
+        // addresses written before the writer knew the id.
+        if self.me.as_deref() == Some(key) {
             return Some(None);
         }
-        let named = self.machines.iter().find(|(n, id, _)| id == key || n == key).map(|(n, _, _)| n.clone());
-        named.or_else(|| {
-            let mut hosts = self.machines.iter().filter(|(_, _, h)| h.as_deref() == Some(key));
-            match (hosts.next(), hosts.next()) {
-                (Some((n, _, _)), None) => Some(n.clone()),
-                _ => None,
-            }
-        }).map(Some)
+        if let Some((n, _, _)) = self.machines.iter().find(|(_, id, _)| id == key) {
+            return Some(Some(n.clone()));
+        }
+        if let Some((n, _, _)) = self.machines.iter().find(|(n, _, _)| n == key) {
+            return Some(Some(n.clone()));
+        }
+        if self.my_name.as_deref() == Some(key) {
+            return Some(None);
+        }
+        let mut hosts = self.machines.iter().filter(|(_, _, h)| h.as_deref() == Some(key));
+        match (hosts.next(), hosts.next()) {
+            (Some((n, _, _)), None) => Some(Some(n.clone())),
+            _ => None,
+        }
     }
 
     /// A terminal address as the document of `home` stores it.
@@ -141,8 +156,11 @@ impl Peers {
         if machine == home {
             return local(address, home).to_owned();
         }
-        match self.id_of(machine) {
-            Some(id) => format!("{id}/{}", local(address, machine)),
+        // Without an id (never seen in a machine list this run), a name is the last
+        // resort: readers accept it, though another computer may use it for another box.
+        let key = self.id_of(machine).or_else(|| machine.map(str::to_owned).or_else(|| self.my_name.clone()));
+        match key {
+            Some(key) => format!("{key}/{}", local(address, machine)),
             None => address.to_owned(),
         }
     }
@@ -601,6 +619,39 @@ mod tests {
         assert_eq!(Peers::from_core(&hello, None, &p), p);
         assert_eq!(p.id_of(None).as_deref(), Some("ID-STUDIO"));
         assert_eq!(p.id_of(Some("laptop")).as_deref(), Some("ID-14"));
+    }
+
+    /// A machine leaving the list (removed, renamed) must not turn its panes into
+    /// name-keyed addresses another computer could read as a different box.
+    #[test]
+    fn a_machine_that_leaves_the_list_keeps_its_id() {
+        let hello = serde_json::json!({"core":{"id":"ID-STUDIO","name":"studio"}});
+        let listed = Peers::from_core(&hello, Some(&serde_json::json!({"machines":[{"name":"laptop","id":"ID-14"}]})), &Peers::default());
+        let mut m = model();
+        m.peers = listed.clone();
+        m.split("p", Axis::Row, "p2", "laptop/t5");
+        let doc = Document::capture(&m, None);
+        m.peers = Peers::from_core(&hello, Some(&serde_json::json!({"machines":[]})), &listed);
+        assert_eq!(Document::capture(&m, None), doc, "still written by id, no rewrite");
+        // Renamed: the id moves to the new name.
+        let renamed = Peers::from_core(&hello, Some(&serde_json::json!({"machines":[{"name":"fourteen","id":"ID-14"}]})), &listed);
+        assert_eq!(renamed.machines.len(), 1);
+        assert_eq!(renamed.id_of(Some("laptop")), None);
+        assert_eq!(renamed.read("ID-14/t5", None), "fourteen/t5");
+    }
+
+    #[test]
+    fn ids_win_over_names_and_hosts() {
+        // This computer's alias for a remote box equals another machine's id or this core's name.
+        let p = Peers {
+            me: Some("ID-ME".into()),
+            my_name: Some("box".into()),
+            machines: vec![("box".into(), "ID-BOX".into(), None), ("ID-OTHER".into(), "ID-X".into(), None), ("other".into(), "ID-OTHER".into(), None)],
+        };
+        assert_eq!(p.read("ID-OTHER/t1", None), "other/t1", "an id beats a name that happens to equal it");
+        assert_eq!(p.read("ID-ME/t1", Some("box")), "t1");
+        assert_eq!(p.read("box/t1", None), "box/t1", "a name: the machine called so here, before this core's own name");
+        assert_eq!(p.read("nobody/t1", None), "@nobody/t1");
     }
 
     #[test]
