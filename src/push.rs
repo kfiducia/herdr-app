@@ -826,26 +826,41 @@ fn activity_sender(core: &Core) -> bool {
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Delivered,
-    /// 410 (the activity ended) or 400 BadDeviceToken: never again, until the phone registers a new token.
+    /// 410 (the activity ended), 400 BadDeviceToken, or 400 DeviceTokenNotForTopic when the
+    /// topic was the phone's own (a token from another app): not again until the phone gives a
+    /// new token (or this Mac restarts; the list is kept in memory).
     Dead,
-    /// No answer, a timeout or a server error: try again after the gap.
-    Retry,
+    /// No answer, a timeout or a server error: try again after `ms` (the gap).
+    /// 400 BadTopic / TopicDisallowed: this Mac's APNs setup is wrong, not the token, so it isn't
+    /// retired, but it's tried only every `ACTIVITY_SETUP_RETRY_MS` until the setup is fixed.
+    Retry { ms: u64 },
 }
 
+/// How long a Live Activity push waits after APNs said this Mac's own setup (its topic) is wrong.
+const ACTIVITY_SETUP_RETRY_MS: u64 = 10 * 60 * 1000;
+
 /// `answer`: APNs's HTTP status and response body, or why curl got none.
-fn outcome(answer: &Result<(u16, String), String>) -> Outcome {
+/// `phone_topic`: the topic came from the phone's own record, not this Mac's `push.json`; only
+/// then does DeviceTokenNotForTopic say the token is wrong rather than this Mac's topic.
+fn outcome(answer: &Result<(u16, String), String>, phone_topic: bool) -> Outcome {
+    let reason = |body: &str| serde_json::from_str::<Value>(body).ok().and_then(|b| b.get("reason").and_then(Value::as_str).map(str::to_owned));
     match answer {
         Ok((200, _)) => Outcome::Delivered,
         Ok((410, _)) => Outcome::Dead,
-        Ok((400, body)) if serde_json::from_str::<Value>(body).is_ok_and(|b| b.get("reason").and_then(Value::as_str) == Some("BadDeviceToken")) => Outcome::Dead,
-        _ => Outcome::Retry,
+        Ok((400, body)) => match reason(body).as_deref() {
+            Some("BadDeviceToken") => Outcome::Dead,
+            Some("DeviceTokenNotForTopic") if phone_topic => Outcome::Dead,
+            Some("BadTopic" | "TopicDisallowed" | "DeviceTokenNotForTopic") => Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS },
+            _ => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+        },
+        _ => Outcome::Retry { ms: ACTIVITY_GAP_MS },
     }
 }
 
-/// `next`, but a token whose last push failed waits out the gap first.
-fn next_try(last: Option<&Sent>, failed_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
-    match failed_at {
-        Some(at) if now < at + ACTIVITY_GAP_MS => Next::At(at + ACTIVITY_GAP_MS),
+/// `next`, but a token whose last push failed waits until `retry_at` first.
+fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
+    match retry_at {
+        Some(at) if now < at => Next::At(at),
         _ => next(last, counts, now, zero_since),
     }
 }
@@ -929,7 +944,8 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                 Next::End => (5, true),
             };
             let answer = send_activity(&config, device, token, counts, now, priority, end);
-            match outcome(&answer) {
+            let phone_topic = device.get("topic").and_then(Value::as_str).is_some();
+            match outcome(&answer, phone_topic) {
                 Outcome::Delivered => {
                     failed.remove(token);
                     sent.insert(token.to_owned(), Sent { counts, at_ms: now, ended: end });
@@ -945,10 +961,10 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                     sent.remove(token);
                     dead.insert(token.to_owned());
                 }
-                Outcome::Retry => {
-                    tracing::warn!("live activity to {id}: {answer:?}; trying again in 30 s");
-                    failed.insert(token.to_owned(), now);
-                    let at = now + ACTIVITY_GAP_MS;
+                Outcome::Retry { ms } => {
+                    tracing::warn!("live activity to {id}: {answer:?}; trying again in {} s", ms / 1000);
+                    let at = now + ms;
+                    failed.insert(token.to_owned(), at);
                     due = Some(due.map_or(at, |d| d.min(at)));
                 }
             }
@@ -1474,13 +1490,21 @@ mod tests {
 
     #[test]
     fn apns_answers_decide_whether_a_token_is_tried_again() {
-        assert_eq!(outcome(&Ok((200, String::new()))), Outcome::Delivered);
-        assert_eq!(outcome(&Ok((410, r#"{"reason":"Unregistered"}"#.into()))), Outcome::Dead, "the activity ended");
-        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadDeviceToken"}"#.into()))), Outcome::Dead);
-        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadPriority"}"#.into()))), Outcome::Retry, "our mistake, not the token's");
-        assert_eq!(outcome(&Ok((503, String::new()))), Outcome::Retry);
-        assert_eq!(outcome(&Ok((429, String::new()))), Outcome::Retry);
-        assert_eq!(outcome(&Err("curl: (28) timed out".into())), Outcome::Retry, "no answer");
+        assert_eq!(outcome(&Ok((200, String::new())), true), Outcome::Delivered);
+        assert_eq!(outcome(&Ok((410, r#"{"reason":"Unregistered"}"#.into())), true), Outcome::Dead, "the activity ended");
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadDeviceToken"}"#.into())), false), Outcome::Dead);
+        let setup = Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS };
+        let not_for_topic = Ok((400, r#"{"reason":"DeviceTokenNotForTopic"}"#.into()));
+        assert_eq!(outcome(&not_for_topic, true), Outcome::Dead, "the phone's own topic: another app's token");
+        assert_eq!(outcome(&not_for_topic, false), setup, "this Mac's push.json topic: maybe its typo, so every token is kept");
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadTopic"}"#.into())), true), setup, "this Mac's setup, not the token: slowly");
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"TopicDisallowed"}"#.into())), true), setup);
+        let gap = Outcome::Retry { ms: ACTIVITY_GAP_MS };
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadPriority"}"#.into())), true), gap, "our mistake, not the token's");
+        assert_eq!(outcome(&Ok((400, "not json".into())), true), gap);
+        assert_eq!(outcome(&Ok((503, String::new())), true), gap);
+        assert_eq!(outcome(&Ok((429, String::new())), true), gap);
+        assert_eq!(outcome(&Err("curl: (28) timed out".into()), true), gap, "no answer");
     }
 
     #[test]
@@ -1490,12 +1514,17 @@ mod tests {
         let since = Some(at);
         // The end push failed at +130 s: not ended, tried again 30 s later.
         let zeros = Sent { counts: zero, at_ms: at, ended: false };
-        assert_eq!(next_try(Some(&zeros), Some(at + 130_000), zero, at + 140_000, since), Next::At(at + 160_000));
-        assert_eq!(next_try(Some(&zeros), Some(at + 130_000), zero, at + 160_000, since), Next::End);
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 140_000, since), Next::At(at + 160_000));
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 160_000, since), Next::End);
         // An update that failed goes again after the gap, even when more agents need you.
         let one = Counts { needs_you: 1, working: 0, done: 0 };
-        assert_eq!(next_try(None, Some(at), one, at + 1_000, None), Next::At(at + 30_000));
-        assert_eq!(next_try(None, Some(at), one, at + 30_000, None), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None), Next::At(at + 30_000));
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 30_000, None), Next::Send { priority: 10 });
+        // A setup problem waits its longer time, not the 30 s gap.
+        let later = at + ACTIVITY_SETUP_RETRY_MS;
+        assert_eq!(next_try(None, Some(later), one, at + 30_000, None), Next::At(later));
+        // Once it's past, it sends again (urgently, as someone needs you).
+        assert_eq!(next_try(None, Some(later), one, later + 1, None), Next::Send { priority: 10 });
         assert_eq!(next_try(None, None, one, at, None), Next::Send { priority: 10 }, "no failure: as before");
     }
 
