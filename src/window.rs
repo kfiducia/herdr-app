@@ -535,6 +535,8 @@ pub struct AppWindow {
     watched: Watched,
     /// Core's terminal records by address.
     live: HashMap<String, Value>,
+    /// The latest `tab.move` label write: the next one waits for it, so moves land in order.
+    relabeling: Option<gpui::Task<()>>,
     listed_once: bool,
     /// Live folders by address (from the shell process).
     cwds: HashMap<String, String>,
@@ -663,6 +665,7 @@ impl AppWindow {
             looked: HashMap::new(),
             watched: Watched::default(),
             live: HashMap::new(),
+            relabeling: None,
             listed_once: false,
             cwds: HashMap::new(),
             folders_checked: HashMap::new(),
@@ -3331,15 +3334,17 @@ impl AppWindow {
     /// space), so a terminal that later loses its pane is adopted there, not in the old
     /// one. Their tab id, and with it `herdr.tab`, stays; so does core keep.
     fn relabel_space(&mut self, addresses: Vec<String>, space: &str, cx: &mut Context<Self>) {
-        let labels: Vec<(String, Value)> = addresses.into_iter().filter_map(|addr| {
+        // Every terminal of the tab, listed yet or not (one just started isn't in `live`).
+        let labels: Vec<(String, Value)> = addresses.into_iter().map(|addr| {
             let local = crate::mirror::local(space, addr.split_once('/').map(|(m, _)| m)).to_owned();
-            let record = self.live.get_mut(&addr)?;
-            if let Some(labels) = record.get_mut("labels").and_then(Value::as_object_mut) {
+            if let Some(labels) = self.live.get_mut(&addr).and_then(|r| r.get_mut("labels")).and_then(Value::as_object_mut) {
                 labels.insert("herdr.space".into(), json!(local));
             }
-            Some((addr, json!({ "herdr.space": local })))
+            (addr, json!({ "herdr.space": local }))
         }).collect();
-        self.write_labels(labels, None, cx).detach();
+        // After the previous move's writes: A→B→C quickly must end on C.
+        let after = self.relabeling.take();
+        self.relabeling = Some(self.write_labels(labels, after, cx));
     }
 
     /// Writes labels on terminals, off the UI thread, after `after` (an earlier write) is done.
