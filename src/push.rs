@@ -210,10 +210,6 @@ pub fn on_note(note: &Value) {
         for (id, device) in devices.get("value").and_then(Value::as_object).into_iter().flatten() {
             let sent = (|| -> Result<(), String> {
                 let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
-                let token = text("token");
-                if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Err("no valid device token".into());
-                }
                 let environment = text("environment");
                 let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
                 let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
@@ -224,22 +220,8 @@ pub fn on_note(note: &Value) {
                 }
                 let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
                 let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
-                let mut child = Command::new("/usr/bin/curl")
-                    .args(["-sS", "--http2", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}"])
-                    .args(["-H", &format!("authorization: bearer {}", auth_token(&config, key)?)])
-                    .args(["-H", &format!("apns-topic: {topic}"), "-H", "apns-push-type: alert", "-H", "apns-priority: 10"])
-                    .args(["--data-binary", "@-", &format!("https://{host}/3/device/{token}")])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-                child.stdin.take().ok_or("no stdin")?.write_all(payload.to_string().as_bytes()).map_err(|e| e.to_string())?;
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                match String::from_utf8_lossy(&out.stdout) {
-                    s if s == "200" => Ok(()),
-                    s => Err(format!("APNs answered {s}: {}", String::from_utf8_lossy(&out.stderr))),
-                }
+                let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
+                apns_post(host, text("token"), &auth_token(&config, key)?, &headers, &payload.to_string())
             })();
             if let Err(e) = sent {
                 tracing::warn!("push note to {id}: {e}");
@@ -267,10 +249,10 @@ fn note_message(this_core: &str, terminal: &str, title: &str, body: &str) -> Val
     json!({ "core": core, "terminal": terminal, "title": cut(title, NOTE_TITLE), "body": cut(body, NOTE_BODY), "state": "note", "turn": 0 })
 }
 
-/// Whether a note about a terminal stays off the phone: it's muted (`herdr.mute=1`), or its
-/// `terminal.get` failed, so whether it's muted is unknown.
+/// Whether a note about a terminal stays off the phone: it's muted (`muted`, as alert pushes
+/// decide), or its `terminal.get` failed, so whether it's muted is unknown.
 fn note_held(found: &Result<Value, String>) -> bool {
-    found.as_ref().map_or(true, |t| t.pointer("/labels/herdr.mute").and_then(Value::as_str) == Some("1"))
+    found.as_ref().map_or(true, |t| muted(t.get("labels").unwrap_or(&Value::Null)))
 }
 
 /// Notes pushed lately: a script posting in a loop mustn't flood the phone.
