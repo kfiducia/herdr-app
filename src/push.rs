@@ -65,6 +65,8 @@ const ACTIVITY_STALE_S: u64 = 15 * 60;
 const ACTIVITY_END_MS: u64 = 2 * 60 * 1000;
 /// ...and leaves the lock screen this long after.
 const ACTIVITY_DISMISS_S: u64 = 60;
+/// Unchanged non-zero counts are sent again this often, so the activity never goes stale.
+const ACTIVITY_REFRESH_MS: u64 = 10 * 60 * 1000;
 /// Each Mac sending pushes says so in `SENDER_DOC` this often...
 const ALIVE_EVERY_MS: u64 = 5 * 60 * 1000;
 /// ...and counts as one for this long after.
@@ -496,7 +498,8 @@ enum Next {
 /// (and at priority 10) when more agents need you. Once the counts have all been zero since
 /// `zero_since` for 2 minutes, it's ended, and an ended activity's token gets nothing more (a
 /// new activity comes with a new token). Only a push can end it while the phone is in the
-/// background.
+/// background. Unchanged non-zero counts go again every 10 minutes (priority 5), with a fresh
+/// stale-date, so the phone doesn't show them as stale.
 fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
     if last.is_some_and(|s| s.ended) {
         return Next::Nothing;
@@ -506,8 +509,12 @@ fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) 
         return Next::End;
     }
     let before = last.map_or(0, |s| s.counts.needs_you);
-    let update = if last.is_some_and(|s| s.counts == counts) {
-        Next::Nothing
+    let update = if let Some(s) = last.filter(|s| s.counts == counts) {
+        match counts == Counts::default() {
+            true => Next::Nothing,
+            false if now >= s.at_ms + ACTIVITY_REFRESH_MS => Next::Send { priority: 5 },
+            false => Next::At(s.at_ms + ACTIVITY_REFRESH_MS),
+        }
     } else if counts.needs_you > before {
         Next::Send { priority: 10 }
     } else {
@@ -1039,12 +1046,25 @@ mod tests {
         assert_eq!(next(None, c(0, 1, 0), at, None), Next::Send { priority: 5 }, "a new activity gets the counts");
         assert_eq!(next(None, c(1, 0, 0), at, None), Next::Send { priority: 10 });
         let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
-        assert_eq!(next(Some(&last), c(1, 2, 0), at + 5, None), Next::Nothing, "unchanged");
-        assert_eq!(next(Some(&last), c(1, 2, 0), at + 600_000, None), Next::Nothing, "unchanged, however late");
         assert_eq!(next(Some(&last), c(1, 1, 1), at + 5_000, None), Next::At(at + 30_000), "too soon");
         assert_eq!(next(Some(&last), c(1, 1, 1), at + 30_000, None), Next::Send { priority: 5 });
         assert_eq!(next(Some(&last), c(2, 1, 0), at + 5_000, None), Next::Send { priority: 10 }, "more need you: at once");
         assert_eq!(next(Some(&last), c(0, 3, 0), at + 5_000, None), Next::At(at + 30_000), "fewer need you waits");
+    }
+
+    #[test]
+    fn unchanged_counts_are_sent_again_every_10_minutes_unless_zero() {
+        let c = |needs_you, working, done| Counts { needs_you, working, done };
+        let at = 1_000_000u64;
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        assert_eq!(next(Some(&last), c(1, 2, 0), at + 5, None), Next::At(at + 600_000), "unchanged: wake for the refresh");
+        assert_eq!(next(Some(&last), c(1, 2, 0), at + 599_999, None), Next::At(at + 600_000));
+        assert_eq!(next(Some(&last), c(1, 2, 0), at + 600_000, None), Next::Send { priority: 5 }, "refreshed at priority 5");
+        assert_eq!(next(Some(&last), c(1, 2, 0), at + 3_600_000, None), Next::Send { priority: 5 }, "however late");
+        let zeros = Sent { counts: c(0, 0, 0), at_ms: at, ended: false };
+        assert_eq!(next(Some(&zeros), c(0, 0, 0), at + 600_000, None), Next::Nothing, "zeros aren't refreshed: they end");
+        let (_, body) = activity_request("x", c(1, 2, 0), at + 600_000, 5, false);
+        assert_eq!(body["aps"]["stale-date"], json!((at + 600_000) / 1000 + ACTIVITY_STALE_S), "a fresh stale-date");
     }
 
     #[test]
