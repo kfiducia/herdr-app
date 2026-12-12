@@ -67,6 +67,10 @@ herdr-app do space.new --name "remote api" --machine vps --folder /srv/api
 ```
 
 The folder is on that machine; tabs and splits in the space stay there.
+A split can put one pane on another machine (a mixed tab):
+`herdr-app do pane.split --direction right --machine vps` (`--machine ''`: this
+computer). The layout stays with the space's machine; the new terminal starts in
+that machine's home unless `--folder`, and splitting it again stays there.
 New-space keys and clicks follow the focused space's machine. Script commands
 without `--machine` still use this computer; `--machine ''` explicitly chooses it.
 The agent menu checks and starts agents in the remote Unix user's

@@ -121,6 +121,14 @@ the highlighted line shows where it will land.
   space's repo from its first terminal.
   If starting in an inherited folder fails, new spaces, tabs and splits retry in
   that machine's home. Explicit invalid folders still fail.
+  A **mixed tab** has a pane on another machine than its space's:
+  `pane.split {direction, machine}` (`machine` from `hc machine ls`, "" this
+  computer; the pane menu offers "Split right on <machine>"). The space's machine
+  keeps the layout; a split without `machine` stays on the split pane's machine.
+  Its document names such a terminal by core id (`<core id>/tN`); each screen
+  shows it as its own `machine/tN`, or a note in the pane when it doesn't know
+  that machine. The borrowed terminal has empty `herdr.space`/`herdr.tab` (so
+  its own machine doesn't make a space of it) and `herdr.home=<core id>/<space>/<tab>`.
 - A **tab** is a piece of work in a space: its terminals and how they're
   split right and down. One nobody named is called by its place (1, 2,
   ...), as in Herdr; `tab.rename` names it ("fix login"). A space

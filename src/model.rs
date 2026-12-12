@@ -92,6 +92,8 @@ pub struct Model {
     seq: u64,
     /// Where each terminal works now: its repo (worktrees included) and branch.
     pub folder_info: HashMap<String, FolderInfo>,
+    /// Which machine is which, for panes on another machine than their space's.
+    pub peers: crate::mirror::Peers,
 }
 
 /// Herdr's attention priority: blocked > done > working > idle > nothing.
