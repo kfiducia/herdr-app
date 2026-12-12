@@ -64,7 +64,8 @@ export function playSound(sound: string, options?: { always?: boolean }): null;
  *   space.move {id, index}, space.select {index | id}, space.next, space.prev.
  * Tabs: tab.new {name?, space?, folder?, argv?, task?, focus?} (argv: an agent, task: its first message)
  *   or {name?, space?, mod, props?, focus?} (a tab whose only pane is a mod),
- *   tab.close {id?}, tab.rename {id?, name}, tab.move {id?, index | by} (by: -1 left, 1 right, wrapping), tab.select {index | id},
+ *   tab.close {id?}, tab.rename {id?, name}, tab.move {id?, index | by} (by: -1 left, 1 right, wrapping)
+ *   or {id?, space, index?} (into another space on the same machine, with its splits and terminals), tab.select {index | id},
  *   tab.next, tab.prev.
  * New spaces and tabs take focus by default. Boolean focus: false keeps the shown
  * space, selected tab and keyboard focus; background tabs are appended in creation order.
@@ -148,6 +149,8 @@ export interface SpaceInfo {
   branch: string | null;
   /** The shown space. */
   active: boolean;
+  /** The other window showing it (`window.new`); absent when the main window can. */
+  window?: string;
   /** Most urgent agent status in it (blocked > done > working > idle), or null. */
   status: Status | null;
   tabs: TabInfo[];

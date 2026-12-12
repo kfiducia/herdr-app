@@ -6,6 +6,7 @@
 
 use crate::hc::Core;
 mod corners;
+mod extra;
 mod floats;
 mod movable;
 mod pane_drag;
@@ -493,6 +494,8 @@ pub struct AppWindow {
     divider_hover_epoch: u64,
     divider_window_hovered: bool,
     model: Model,
+    /// The other windows and the space each shows (window/extra.rs).
+    extras: extra::Extras,
     /// Terminal views by block id (panes and chrome terminal blocks).
     terms: HashMap<String, Term>,
     /// Mod copies by slot (block id, `<stack>#header`, or `overlay:<id>`).
@@ -535,6 +538,8 @@ pub struct AppWindow {
     watched: Watched,
     /// Core's terminal records by address.
     live: HashMap<String, Value>,
+    /// The latest `tab.move` label write: the next one waits for it, so moves land in order.
+    relabeling: Option<gpui::Task<()>>,
     listed_once: bool,
     /// Live folders by address (from the shell process).
     cwds: HashMap<String, String>,
@@ -635,6 +640,7 @@ impl AppWindow {
             divider_hover_epoch: 0,
             divider_window_hovered: true,
             model: Model::default(),
+            extras: extra::Extras::load(window.window_handle().downcast::<AppWindow>()),
             terms: HashMap::new(),
             copies: HashMap::new(),
             overlays: Vec::new(),
@@ -663,6 +669,7 @@ impl AppWindow {
             looked: HashMap::new(),
             watched: Watched::default(),
             live: HashMap::new(),
+            relabeling: None,
             listed_once: false,
             cwds: HashMap::new(),
             folders_checked: HashMap::new(),
@@ -711,6 +718,7 @@ impl AppWindow {
             _visibility: None,
         };
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
+        cx.on_release(|this, cx| this.extras.close_all(cx)).detach();
         w._place = Some(cx.observe_window_bounds(window, |this, window, cx| {
             if let Some(t) = crate::place::changed(window, cx) {
                 this.place_write = Some(t);
@@ -754,7 +762,7 @@ impl AppWindow {
 
         w._tasks.push(cx.spawn_in(window, async move |this, cx| {
             loop {
-                if this.update_in(cx, |this, window, cx| this.poll(window, cx)).is_err() {
+                if Self::in_main(&this, cx, |this, window, cx| this.poll(window, cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_millis(400)).await;
@@ -768,7 +776,7 @@ impl AppWindow {
                     while let Ok(more) = events.changes.try_recv() {
                         changed.extend(more);
                     }
-                    if this.update_in(cx, |this, window, cx| this.files_changed(changed, window, cx)).is_err() {
+                    if Self::in_main(&this, cx, |this, window, cx| this.files_changed(changed, window, cx)).is_err() {
                         break;
                     }
                 }
@@ -800,7 +808,7 @@ impl AppWindow {
                     }
                     other => other,
                 };
-                if this.update_in(cx, |this, window, cx| this.handle(req, window, cx)).is_err() {
+                if Self::in_main(&this, cx, |this, window, cx| this.handle(req, window, cx)).is_err() {
                     break;
                 }
             }
@@ -835,7 +843,7 @@ impl AppWindow {
                         (channel, events)
                     });
                     (tick, relist) = (0, true);
-                    if this.update_in(cx, |this, window, cx| {
+                    if Self::in_main(&this, cx, |this, window, cx| {
                         if generation != this.core_generation { return; }
                         this.documents.entry(String::new()).or_default().connection(true, None, None);
                         this.documents_updated(None, vec![result], window, cx);
@@ -871,6 +879,8 @@ impl AppWindow {
                     let machines_changed = machines.as_ref().is_some_and(|m| m != &known_machines);
                     if let Some(m) = &machines { known_machines = m.clone(); }
                     let listed = (terminals || machines_changed).then(|| event_lines.live_for(&core.hello, &known_machines));
+                    // Phones' Live Activity counts follow the same feed (push.rs; off without push.json).
+                    if let Some(listed) = &listed { crate::push::on_terminals(&core, listed); }
                     (sub, machines, refresh, listed, event_lines, known_machines)
                 }).await;
                 let watching = sub.is_some();
@@ -878,7 +888,7 @@ impl AppWindow {
                 event_lines = lines;
                 known_machines = machine_names;
                 let (seen, resynced) = event_lines.take_seen();
-                if this.update_in(cx, |this, window, cx| {
+                if Self::in_main(&this, cx, |this, window, cx| {
                     if generation != this.core_generation { return; }
                     // Our seen writes the core has applied (or, after a fresh
                     // snapshot, can't tell): its labels decide again.
@@ -914,7 +924,7 @@ impl AppWindow {
                 let fresh = loop {
                     let (delay, message) = reconnect_wait(crate::wsl::active(), failures);
                     if failures == 3 && let (Some(message), Some(id)) = (message, notice.as_ref()) {
-                        if this.update_in(cx, |this, window, cx| {
+                        if Self::in_main(&this, cx, |this, window, cx| {
                             this.open_overlay(id.clone(), json!({"kind":"toast", "notification":{
                                 "title":message, "body":"Herdr will reconnect automatically. Your last layout is kept.", "level":"warning"
                             }}), window, cx);
@@ -926,7 +936,7 @@ impl AppWindow {
                     }
                     failures = failures.saturating_add(1);
                 };
-                if this.update_in(cx, |this, window, cx| {
+                if Self::in_main(&this, cx, |this, window, cx| {
                     if let Some(id) = &notice { this.close_overlay(id, window, cx); }
                     this.reconnected(fresh, cx);
                 }).is_err() {
@@ -999,6 +1009,15 @@ impl AppWindow {
         // each step changes what's behind it, and a click beside it doesn't end it.
         let spec = json!({ "mod": "frame-welcome", "kind": "window", "width": 660, "height": 600 });
         self.open_overlay(mods::new_overlay_id(), spec, window, cx);
+    }
+
+    /// Runs `f` in the main window. Not `WeakEntity::update_in`, which picks the
+    /// window that last drew this entity: an extra window draws its views too (extra.rs).
+    fn in_main<C: AppContext, R>(this: &WeakEntity<Self>, cx: &mut C, f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> R) -> anyhow::Result<R> {
+        match this.update(cx, |this, _| this.extras.main)? {
+            Some(main) => main.update(cx, |this, window, cx| f(this, window, cx)),
+            None => this.update_in(cx, f),
+        }
     }
 
     /// Tells the updater which core this is and who owns it (off the UI thread).
@@ -1544,6 +1563,7 @@ impl AppWindow {
                 }
             }
         }
+        self.extra_visible(&mut terms, &mut mods);
         for o in &self.overlays {
             if let Some(c) = self.copies.get(&o.slot) {
                 mods.push((o.slot.clone(), c.inst.clone()));
@@ -1765,6 +1785,7 @@ impl AppWindow {
 
     /// Creates what's visible, drops what isn't, publishes state, saves, focuses.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_extras(cx);
         self.enroll_link_handlers();
         if self.option_projection_dirty {
             let look = self.shown_chrome().look.clone();
@@ -2217,7 +2238,11 @@ impl AppWindow {
                 // The branch of the terminal the space shows first.
                 let first = p.active_tab().and_then(|c| c.focused_pane()).and_then(|pane| m.address_of(&pane));
                 let branch = first.and_then(|a| m.folder_info.get(&a)).and_then(|f| f.branch.clone());
-                model::space_json(m, p, i, branch.as_deref(), &home)
+                let mut space = model::space_json(m, p, i, branch.as_deref(), &home);
+                if let Some(w) = self.window_of_space(&p.id) {
+                    space["window"] = json!(w);
+                }
+                space
             })
             .collect();
         // A window's terminal with the keyboard first, then a layout terminal block.
@@ -2366,7 +2391,7 @@ impl AppWindow {
             });
             cx.spawn_in(window, async move |this, cx| {
                 let machine = job.await;
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = Self::in_main(&this, cx, |this, window, cx| {
                     if generation != this.core_generation || this.draining { return; }
                     let result = this.documents.get_mut(&machine).and_then(|s| s.pending.take()).and_then(|rx| rx.try_recv().ok());
                     if let Some(result) = result
@@ -2539,7 +2564,7 @@ impl AppWindow {
         let task_id = id.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = crate::links::dispatch(handlers, |name, (dir, link)| {
-                let call = this.update_in(cx, |this, window, cx| {
+                let call = Self::in_main(&this, cx, |this, window, cx| {
                     this.link_errors.remove(name);
                     let dir = dir.ok_or_else(|| anyhow::anyhow!("no mod folder {name:?}"))?;
                     let payload = json!({ "link": link, "source": source });
@@ -2550,7 +2575,7 @@ impl AppWindow {
                     call.await.map_err(|e| format!("{e:#}"))
                 }
             }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::in_main(&this, cx, |this, window, cx| {
                 if let Some(task) = this.link_tasks.remove(&task_id) {
                     task.detach();
                 }
@@ -2781,7 +2806,7 @@ impl AppWindow {
             for check in checks {
                 checked.push(check.await);
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::in_main(&this, cx, |this, window, cx| {
                 this.checking_adoptions.remove(&machine);
                 for ((addr, _, _), _) in &checked {
                     this.changing_terminals.remove(addr);
@@ -2932,7 +2957,7 @@ impl AppWindow {
                 launch_failure(&record, output["text"].as_str().unwrap_or_default())
             }).await;
             if let Some(body) = failure {
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = Self::in_main(&this, cx, |this, window, cx| {
                     this.open_overlay(mods::new_overlay_id(), json!({"kind":"toast", "notification":{"title":"Terminal failed to start", "body":body, "level":"error"}}), window, cx);
                 });
             }
@@ -3126,7 +3151,7 @@ impl AppWindow {
                     (pane, addr, result)
                 }).collect::<Vec<_>>()
             }).await;
-            let _ = this.update_in(cx, |this, window, cx| this.checked_closed(generation, checked, window, cx));
+            let _ = Self::in_main(&this, cx, |this, window, cx| this.checked_closed(generation, checked, window, cx));
         }).detach();
     }
 
@@ -3224,7 +3249,7 @@ impl AppWindow {
         });
         cx.spawn_in(window, async move |this, cx| {
             job.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::in_main(&this, cx, |this, window, cx| {
                 if this.draining { return; }
                 let Some(pending) = this.pending_terminals.remove(&address) else { return };
                 let result = pending.reply.try_recv().unwrap_or_else(|e| Err(format!("terminal change reply missing: {e}")));
@@ -3329,6 +3354,23 @@ impl AppWindow {
         self.kill(held.terminals, cx);
     }
 
+    /// Points moved terminals' `herdr.space` label at their new space (tab.move to a
+    /// space), so a terminal that later loses its pane is adopted there, not in the old
+    /// one. Their tab id, and with it `herdr.tab`, stays; so does core keep.
+    fn relabel_space(&mut self, addresses: Vec<String>, space: &str, cx: &mut Context<Self>) {
+        // Every terminal of the tab, listed yet or not (one just started isn't in `live`).
+        let labels: Vec<(String, Value)> = addresses.into_iter().map(|addr| {
+            let local = crate::mirror::local(space, addr.split_once('/').map(|(m, _)| m)).to_owned();
+            if let Some(labels) = self.live.get_mut(&addr).and_then(|r| r.get_mut("labels")).and_then(Value::as_object_mut) {
+                labels.insert("herdr.space".into(), json!(local));
+            }
+            (addr, json!({ "herdr.space": local }))
+        }).collect();
+        // After the previous move's writes: A→B→C quickly must end on C.
+        let after = self.relabeling.take();
+        self.relabeling = Some(self.write_labels(labels, after, cx));
+    }
+
     /// Writes labels on terminals, off the UI thread, after `after` (an earlier write) is done.
     fn write_labels(&self, labels: Vec<(String, Value)>, after: Option<gpui::Task<()>>, cx: &mut Context<Self>) -> gpui::Task<()> {
         let core = self.core.clone();
@@ -3338,7 +3380,7 @@ impl AppWindow {
             cx.background_executor().spawn(async move {
                 for (t, l) in labels {
                     if let Err(e) = core.call("terminal.label", json!({ "terminal": t, "labels": l })) {
-                        tracing::warn!(terminal = t, "held close label: {e}");
+                        tracing::warn!(terminal = t, "terminal label: {e}");
                     }
                 }
             }).await;
@@ -3369,6 +3411,12 @@ impl AppWindow {
             back |= self.model.restore(held.index, held.space, &held.panes);
             for t in &held.terminals {
                 self.closing_terminals.remove(t);
+            }
+            // A pane goes back into its tab where that is now (it may have moved to another space).
+            for (t, labels) in &mut held.labels {
+                if let Some(space) = self.model.pane_of(t).and_then(|p| self.model.space_of(&p)) {
+                    labels["herdr.space"] = json!(crate::mirror::local(&space.id, t.split_once('/').map(|(m, _)| m)));
+                }
             }
             let after = held.blank.take();
             let task = self.write_labels(std::mem::take(&mut held.labels), after, cx);
@@ -3561,7 +3609,9 @@ impl AppWindow {
             && let Err(error) = self.require_document(space.machine.as_deref())
         { return json!({"error":error}); }
         self.reply = None;
+        self.note_before_command();
         self.dispatch(name, &args, person, window, cx);
+        self.after_command();
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
     }
@@ -3654,8 +3704,11 @@ impl AppWindow {
             "space.next" | "space.prev" => {
                 let n = self.model.spaces.len();
                 if let Some(i) = self.model.active_index().filter(|_| n > 0) {
-                    let j = if name == "space.next" { (i + 1) % n } else { (i + n - 1) % n };
-                    self.model.active = Some(self.model.spaces[j].id.clone());
+                    // Spaces another window shows are skipped.
+                    let step = |k: usize| if name == "space.next" { (i + k) % n } else { (i + n * k - k) % n };
+                    if let Some(j) = (1..n).map(step).find(|&j| !self.space_taken(&self.model.spaces[j].id)) {
+                        self.model.active = Some(self.model.spaces[j].id.clone());
+                    }
                 }
             }
             // ---- tabs
@@ -3696,6 +3749,19 @@ impl AppWindow {
             }
             "tab.move" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
+                if let Some(space) = Self::owned(a, "space") {
+                    if a.get("by").is_some_and(|v| !v.is_null()) { return self.fail("tab.move to a space takes index, not by"); }
+                    let index = match a.get("index") {
+                        None | Some(Value::Null) => None,
+                        Some(i) => match i.as_u64() {
+                            Some(i) => Some(i as usize),
+                            None => return self.fail(format!("tab.move index is a whole number (1 = first), not {i}")),
+                        },
+                    };
+                    let addresses = self.model.tab(&id).map(|c| model::addresses(&c.root)).unwrap_or_default();
+                    if let Err(error) = self.model.move_tab_to_space(&id, &space, index) { return self.fail(error); }
+                    return self.relabel_space(addresses, &space, cx);
+                }
                 let moved = match (a.get("index").and_then(Value::as_u64), a.get("by").and_then(Value::as_i64)) {
                     (Some(i), None) => self.model.move_tab(&id, i as usize),
                     (None, Some(by)) => self.model.shift_tab(&id, by),
@@ -4320,6 +4386,8 @@ impl AppWindow {
                 }
                 cx.quit();
             }
+            "window.new" => return self.window_new(a, window, cx),
+            "window.close" if a.get("window").is_some() => return self.window_close(a, cx),
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
             // Hiding apps is macOS's (bound natively there).
             "app.hide" | "app.hide_others" | "app.show_all" => return,
@@ -4758,6 +4826,7 @@ impl AppWindow {
                 "ui_font_size": round(settings::ui_font_size()),
                 "space": self.model.active,
                 "tab": self.model.active_tab().map(|c| c.id.clone()),
+                "windows": self.windows_status(),
                 "focused_pane": self.focused_pane,
                 "layout": self.layout_name,
                 "agent": self.shown_agent(),
@@ -4808,7 +4877,7 @@ impl AppWindow {
                         json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms })
                     })
                     .collect();
-                json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
+                json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "window": self.window_of_space(&p.id), "tabs": tabs })
             })
             .collect();
         json!({ "spaces": spaces, "recent": m.recent })
@@ -4849,7 +4918,7 @@ impl AppWindow {
         for id in expired {
             self.close_overlay(&id, window, cx);
         }
-        let active = window.is_window_active();
+        let active = window.is_window_active() || self.extra_active(cx);
         if active != self.window_active {
             self.window_active = active;
             if active {
@@ -5358,12 +5427,18 @@ impl AppWindow {
 
     fn render_block(&self, n: &Node, content: &Content, focused: &HashSet<String>, scope: corners::Scope<'_>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         match content {
-            Content::Terminal { .. } => match self.pane_term(&n.id) {
+            // A layout block whose pane another window shows stays empty here (one view, one place).
+            Content::Terminal { terminal } => match self.pane_term(&n.id).filter(|_| {
+                self.model.tab_of(&n.id).is_some() || !self.block_pane(&n.id, terminal).is_some_and(|p| self.pane_elsewhere(&p))
+            }) {
                 Some(t) => {
                     let id = n.id.clone();
                     div()
                         .size_full()
                         .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                            if this.focus_in_extra(&id, cx) {
+                                return;
+                            }
                             // Overlay terminals keep their own focus; chrome blocks share the pane focus API.
                             if this.focused_pane.as_deref() != Some(id.as_str())
                                 && (this.model.tab_of(&id).is_some() || terminal_block(this.shown_chrome(), Some(&id)).is_some())
@@ -5383,7 +5458,10 @@ impl AppWindow {
             },
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
-                Some(addr) => match self.agent_view(&n.id, &addr) {
+                // An agent another window shows stays there (one view, one place).
+                Some(addr) => match self.agent_view(&n.id, &addr).filter(|_| {
+                    !self.model.pane_of(&addr).and_then(|p| self.model.space_of(&p)).is_some_and(|s| self.window_of_space(&s.id).is_some())
+                }) {
                     Some(t) => div().size_full().child(shown_terminal(&t.view, cx)).into_any_element(),
                     None => div().into_any_element(),
                 },
@@ -5452,7 +5530,7 @@ impl AppWindow {
                 .when(in_pane, |d| {
                     let id = slot.to_owned();
                     d.on_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                        if this.focused_pane.as_deref() != Some(id.as_str()) {
+                        if !this.focus_in_extra(&id, cx) && this.focused_pane.as_deref() != Some(id.as_str()) {
                             this.model.focus_pane(&id);
                             this.focused_pane = Some(id.clone());
                             this.publish(cx);
@@ -9533,6 +9611,92 @@ export default class Probe extends View {
         });
     }
 
+    /// `tab.move {space}`: the same tab and terminals in another space on its machine.
+    #[test]
+    fn tab_move_to_another_space() {
+        in_own_process("tab_move_space");
+    }
+
+    #[gpui::test]
+    fn tab_move_space(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("tab_move_space") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "context", "type": "block", "content": { "tab": "active" }
+        }));
+        let tabs = |this: &super::AppWindow, s: &str| this.model.space(s).map(|p| p.tabs.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+        view.update_in(cx, |this, window, cx| {
+            let mut split = super::Tab::new("t1", "server", "a", "term-a");
+            split.root.split("a", super::Axis::Row, crate::model::pane("b", "term-b"), "row".into());
+            this.model.add_space("one", "one", "/", split);
+            this.model.add_tab_unselected("one", super::Tab::new("t2", "", "c", "term-c"));
+            this.model.add_space_unshown("two", "two", "/", super::Tab::new("t3", "", "d", "term-d"));
+            this.model.add_space_unshown("vps/three", "three", "/", super::Tab::new("vps/t4", "", "vps/e", "vps/term-e"));
+            this.model.space_mut("vps/three").unwrap().machine = Some("vps".into());
+            // term-b isn't listed yet (just started): its label is written all the same.
+            for t in ["term-a", "term-c"] {
+                this.live.insert(t.into(), json!({ "address": t, "keep": true, "labels": { "herdr.space": "one", "herdr.tab": if t == "term-c" { "t2" } else { "t1" } } }));
+            }
+            this.documents.entry(String::new()).or_default().available = true;
+            this.documents.entry("vps".into()).or_default().available = true;
+            this.sync(window, cx);
+        });
+        let (core, sent) = crate::hc::recording();
+        // The labels each terminal was sent, in order.
+        let written = |t: &str| sent.lock().unwrap().iter()
+            .filter(|r| r["method"] == "terminal.label" && r["params"]["terminal"] == t)
+            .map(|r| r["params"]["labels"].clone()).collect::<Vec<_>>();
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
+
+            // The shown tab (no id), first in "two": its splits and terminals come along, and it's followed.
+            let out = this.run_as("tab.move", json!({ "space": "two", "index": 1 }), false, window, cx);
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(tabs(this, "one").unwrap(), ["t2"]);
+            assert_eq!(tabs(this, "two").unwrap(), ["t1", "t3"]);
+            assert_eq!(this.model.tab("t1").unwrap().name, "server");
+            assert_eq!(this.model.pane_of("term-b").as_deref(), Some("b"));
+            assert_eq!(this.model.active_tab().unwrap().id, "t1");
+            assert_eq!(this.live["term-a"]["labels"]["herdr.space"], "two");
+            assert_eq!(this.live["term-a"]["labels"]["herdr.tab"], "t1");
+            assert_eq!(this.live["term-c"]["labels"]["herdr.space"], "one", "the tab left behind keeps its label");
+        });
+        cx.run_until_parked();
+        for t in ["term-a", "term-b"] {
+            assert_eq!(written(t), [json!({ "herdr.space": "two" })], "{t} is adopted into its new space if it loses its pane");
+        }
+        assert!(written("term-c").is_empty());
+        view.update_in(cx, |this, window, cx| {
+            // Back and forth at once: the writes land in order, so core ends where the tab is.
+            for space in ["one", "two"] {
+                let out = this.run_as("tab.move", json!({ "id": "t1", "space": space }), false, window, cx);
+                assert!(out.get("error").is_none(), "{out}");
+            }
+
+        });
+        cx.run_until_parked();
+        assert_eq!(written("term-a").last(), Some(&json!({ "herdr.space": "two" })));
+        assert_eq!(written("term-a").len(), 3);
+        view.update_in(cx, |this, window, cx| {
+            // Another machine's space, a bad space, by or a bad index with space: refused, nothing moves.
+            for args in [json!({ "id": "t2", "space": "vps/three" }), json!({ "id": "t2", "space": "nope" }),
+                json!({ "id": "t2", "space": "two", "by": 1 }), json!({ "id": "t2", "space": 3 }),
+                json!({ "id": "t2", "space": "two", "index": -1 }), json!({ "id": "t2", "space": "two", "index": "2" }),
+                json!({ "id": "t2", "space": "two", "index": 1.5 })] {
+                let out = this.run_as("tab.move", args.clone(), false, window, cx);
+                assert!(out.get("error").is_some(), "{args}: {out}");
+                assert_eq!(tabs(this, "one").unwrap(), ["t2"], "{args}");
+            }
+
+            // The last tab of a space: the space closes, its tab lives on in the other.
+            let out = this.run_as("tab.move", json!({ "id": "t2", "space": "two" }), false, window, cx);
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(tabs(this, "one"), None);
+            assert_eq!(tabs(this, "two").unwrap(), ["t3", "t1", "t2"], "t1 came back last");
+            assert_eq!(this.model.active.as_deref(), Some("two"));
+        });
+    }
+
     #[test]
     fn conflicting_pane_style_suppresses_sheet_corners() {
         in_own_process("conflicting_tab_area");
@@ -9783,6 +9947,7 @@ export default class Probe extends View {
     }
 
     include!("window/drag_tests.rs");
+    include!("window/extra_tests.rs");
 
     /// The whole path, in a real window: a layout names the toast mod, a
     /// notification opens it with its props, and it can close itself (as one
