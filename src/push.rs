@@ -20,9 +20,10 @@
 //! choice) authenticates this Mac to Apple and protects nothing in the payload.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,16 +40,45 @@ use crate::hc::Core;
 
 pub const DEVICES_DOC: &str = "herdr-mobile-devices";
 pub const PRESENCE_DOC: &str = "herdr-app-presence";
+/// `{"core": <its core's name>, "alive_ms": …}`: this Mac's Herdr sends pushes (`sends_activity`).
+pub const SENDER_DOC: &str = "herdr-app-push-sender";
+/// `"1"`: never push this terminal to a phone.
+pub const MUTE_LABEL: &str = "herdr.mute";
+/// Epoch ms: parked until then (Fleet's snooze). Done and error pushes wait; blocked ones don't.
+pub const SNOOZE_LABEL: &str = "fleet.snooze";
 const INFO: &[u8] = b"herdr-push-v1";
 /// Someone used a Mac this recently: they'll see its desktop notification instead.
 const PRESENT_MS: u64 = 10 * 60 * 1000;
 /// APNs tokens live an hour at most; renew well before.
 const TOKEN_FOR: Duration = Duration::from_secs(40 * 60);
+/// A done push's final answer, in characters ("…" included when cut).
+const ANSWER_MAX: usize = 400;
+/// How much of a transcript's end is read for the final answer: files grow to tens of MB.
+const TRANSCRIPT_TAIL: u64 = 1024 * 1024;
+/// A transcript found by folder alone (no session record) must have been written this recently.
+const TRANSCRIPT_FRESH: Duration = Duration::from_secs(10 * 60);
+/// A Live Activity update at most this often per phone, unless more agents need you.
+const ACTIVITY_GAP_MS: u64 = 30_000;
+/// The phone dims an activity not updated for this long.
+const ACTIVITY_STALE_S: u64 = 15 * 60;
+/// Nothing to show (every count zero) this long: the activity is ended...
+const ACTIVITY_END_MS: u64 = 2 * 60 * 1000;
+/// ...and leaves the lock screen this long after.
+const ACTIVITY_DISMISS_S: u64 = 60;
+/// Each Mac sending pushes says so in `SENDER_DOC` this often...
+const ALIVE_EVERY_MS: u64 = 5 * 60 * 1000;
+/// ...and counts as one for this long after.
+const ALIVE_FOR_MS: u64 = 12 * 60 * 1000;
+/// Which Mac sends Live Activity updates is worked out again after this long.
+const ELECTED_FOR: Duration = Duration::from_secs(60);
 
-static CORE: OnceLock<Arc<Core>> = OnceLock::new();
+/// The core in use (replaced when the window reconnects to a restarted core).
+static CORE: Mutex<Option<Arc<Core>>> = Mutex::new(None);
 /// Pushes already sent, by terminal, turn, status time and record: one per dialog.
 static SENT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static TOKENS: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
+/// The Live Activity sender's inbox: the counts, each time they change.
+static ACTIVITY: OnceLock<Mutex<(mpsc::Sender<Counts>, Option<Counts>)>> = OnceLock::new();
 
 #[derive(serde::Deserialize, Clone)]
 struct Config {
@@ -78,12 +108,21 @@ fn config() -> Option<Config> {
     }
 }
 
-/// Starts publishing this Mac's presence, if pushes are configured.
+fn current_core() -> Option<Arc<Core>> {
+    CORE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn core_name(core: &Core) -> String {
+    core.hello.get("core").and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+/// Starts publishing this Mac's presence and the Live Activity sender, if pushes are configured.
 pub fn init(core: Arc<Core>) {
     if config().is_none() {
         return;
     }
-    let _ = CORE.set(core.clone());
+    *CORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(core.clone());
+    start_activity();
     std::thread::Builder::new()
         .name("push-presence".into())
         .spawn(move || {
@@ -123,7 +162,7 @@ pub fn on_toast(note: &Value) {
     if terminal.contains('/') {
         return;
     }
-    let (Some(core), Some(config)) = (CORE.get().cloned(), config()) else { return };
+    let (Some(core), Some(config)) = (current_core(), config()) else { return };
     let title = note.get("title").and_then(Value::as_str).unwrap_or("Herdr").to_owned();
     let body = note.get("body").and_then(Value::as_str).unwrap_or_default().to_owned();
     std::thread::Builder::new()
@@ -142,7 +181,12 @@ fn push(core: &Core, config: &Config, terminal: &str, title: &str, body: &str) -
         return Ok(());
     }
     let t = core.call("terminal.get", json!({ "terminal": terminal })).map_err(|e| e.to_string())?;
-    let message = message(core, &t, terminal, title, body)?;
+    let mut message = message(core, &t, terminal, title, body)?;
+    let state = message["state"].as_str().unwrap_or_default().to_owned();
+    if let Some(why) = held_back(t.get("labels").unwrap_or(&Value::Null), &state, now_ms()) {
+        tracing::info!("push {terminal}: skipped, {why}");
+        return Ok(());
+    }
     let key = format!(
         "{terminal}|{}|{}|{}",
         message["turn"],
@@ -155,6 +199,11 @@ fn push(core: &Core, config: &Config, terminal: &str, title: &str, body: &str) -
             return Ok(()); // this dialog was pushed already
         }
     }
+    if state == "done"
+        && let Some(answer) = final_answer(&t)
+    {
+        message["body"] = json!(answer);
+    }
     let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
     let Some(devices) = devices.get("value").and_then(Value::as_object) else { return Ok(()) };
     let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
@@ -164,6 +213,27 @@ fn push(core: &Core, config: &Config, terminal: &str, title: &str, body: &str) -
         }
     }
     Ok(())
+}
+
+/// Why a push in `state` about a terminal with these labels isn't sent, if it isn't: a
+/// terminal labelled `herdr.mute=1` is never pushed; while `fleet.snooze` (epoch ms) is in the
+/// future its done and error pushes are held back, but a blocked one still goes.
+fn held_back(labels: &Value, state: &str, now: u64) -> Option<&'static str> {
+    if muted(labels) {
+        return Some("muted");
+    }
+    if matches!(state, "done" | "error") && snoozed(labels, now) {
+        return Some("snoozed");
+    }
+    None
+}
+
+fn muted(labels: &Value) -> bool {
+    labels.get(MUTE_LABEL).and_then(Value::as_str) == Some("1")
+}
+
+fn snoozed(labels: &Value, now: u64) -> bool {
+    labels.get(SNOOZE_LABEL).and_then(Value::as_str).and_then(|s| s.trim().parse::<u64>().ok()).is_some_and(|until| until > now)
 }
 
 /// What the phone needs: the dialog (so Approve can check it's still the one shown) and the text.
@@ -204,6 +274,406 @@ fn message(core: &Core, t: &Value, terminal: &str, title: &str, body: &str) -> R
     }
     Ok(message)
 }
+
+// ---- The final answer, from the agent's Claude Code transcript on this Mac.
+//
+// A done push's body is the last assistant text of the turn, read from the end of the
+// transcript. Only local agents are pushed (`on_toast`), so the file is always on this Mac.
+
+/// The agent's final answer in a local terminal, if it runs Claude Code and said something.
+fn final_answer(t: &Value) -> Option<String> {
+    let home = std::env::home_dir()?;
+    let file = transcript_of(&home, t)?;
+    last_answer(&read_tail(&file, TRANSCRIPT_TAIL).ok()?)
+}
+
+/// The transcript of the Claude Code process in front of a terminal: its session record
+/// (`~/.claude/sessions/<pid>.json`, rewritten on /clear and /resume) names it. Without one,
+/// the newest transcript of the terminal's folder, if it was written in the last few minutes.
+fn transcript_of(home: &Path, t: &Value) -> Option<PathBuf> {
+    let front = t.get("foreground");
+    let pid = front.and_then(|f| f.get("pid")).and_then(Value::as_u64);
+    if let Some(pid) = pid
+        && let Ok(text) = std::fs::read_to_string(home.join(".claude").join("sessions").join(format!("{pid}.json")))
+        && let Ok(record) = serde_json::from_str::<Value>(&text)
+        && let Some(file) = session_transcript(home, &record, pid)
+        && file.is_file()
+    {
+        return Some(file);
+    }
+    let cwd = front.and_then(|f| f.get("cwd")).or_else(|| t.get("cwd")).and_then(Value::as_str)?;
+    let folder = home.join(".claude").join("projects").join(project_dir(cwd));
+    let newest = std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max_by_key(|(at, _)| *at)?;
+    (newest.0.elapsed().unwrap_or(Duration::MAX) < TRANSCRIPT_FRESH).then_some(newest.1)
+}
+
+/// Where a session record's conversation is written, if the record is this process's.
+fn session_transcript(home: &Path, record: &Value, pid: u64) -> Option<PathBuf> {
+    if record.get("pid").and_then(Value::as_u64) != Some(pid) {
+        return None;
+    }
+    let id = record.get("sessionId").and_then(Value::as_str).filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))?;
+    let cwd = record.get("cwd").and_then(Value::as_str)?;
+    Some(home.join(".claude").join("projects").join(project_dir(cwd)).join(format!("{id}.jsonl")))
+}
+
+/// Claude Code's folder name for a working directory: every character but ASCII letters and
+/// digits becomes `-` (per UTF-16 unit, as Claude Code counts); a long one is cut at 200 and
+/// gets a hash of the whole path (Fleet's `projectDir`, platform-transcripts.js).
+fn project_dir(cwd: &str) -> String {
+    let units: Vec<u16> = cwd.encode_utf16().collect();
+    let slug: String = units.iter().map(|&u| if u < 128 && (u as u8).is_ascii_alphanumeric() { u as u8 as char } else { '-' }).collect();
+    if slug.len() <= 200 {
+        return slug;
+    }
+    let hash = units.iter().fold(0i32, |n, &c| n.wrapping_shl(5).wrapping_sub(n).wrapping_add(c as i32));
+    format!("{}-{}", &slug[..200], base36((hash as i64).unsigned_abs()))
+}
+
+fn base36(mut n: u64) -> String {
+    let mut digits = Vec::new();
+    loop {
+        digits.push(char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    digits.iter().rev().collect()
+}
+
+/// The last `most` bytes of a file, from its first whole line.
+fn read_tail(path: &Path, most: u64) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let from = len.saturating_sub(most);
+    file.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::with_capacity((len - from) as usize);
+    file.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(if from == 0 { text } else { text.split_once('\n').map(|(_, rest)| rest.to_owned()).unwrap_or_default() })
+}
+
+/// The last assistant text of the latest turn in transcript lines (JSONL), whitespace
+/// collapsed and cut to `ANSWER_MAX` characters. One reply can span several lines (one per
+/// content block, same message id); a person's prompt ends the search.
+fn last_answer(lines: &str) -> Option<String> {
+    let mut reply: Option<String> = None;
+    let mut parts: Vec<String> = Vec::new();
+    for line in lines.lines().rev() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
+        if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) || entry.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let content = entry.get("message").and_then(|m| m.get("content"));
+        match entry.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                let id = entry.get("message").and_then(|m| m.get("id")).and_then(Value::as_str).unwrap_or_default();
+                if reply.as_deref().is_some_and(|r| r != id) {
+                    break; // an earlier reply: the last one is whole
+                }
+                let texts: Vec<String> = content
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if !texts.is_empty() {
+                    reply.get_or_insert_with(|| id.to_owned());
+                    parts.splice(0..0, texts);
+                }
+            }
+            Some("user") => {
+                let tool_result = content
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")));
+                if !tool_result {
+                    break; // the prompt that started this turn
+                }
+            }
+            _ => {}
+        }
+    }
+    let collapsed = parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then(|| cut(&collapsed, ANSWER_MAX))
+}
+
+/// At most `most` characters, ending in "…" when cut.
+fn cut(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(most - 1).collect::<String>().trim_end().to_owned();
+    out.push('…');
+    out
+}
+
+// ---- Live Activity: counts of agents, pushed to each phone's running activity.
+//
+// The counts of agents that need you, work and are done, across every terminal this core
+// sees, go to each phone's running activity (its `activity_token`) as `liveactivity` pushes,
+// whether or not anyone is at a Mac. Only one Mac sends them: the one whose core name sorts
+// first among the Macs sending pushes that this core reaches (each says so every few minutes
+// in `SENDER_DOC` on its own core). Apple sees these counts in the clear, so they never carry
+// a title.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub needs_you: u32,
+    pub working: u32,
+    pub done: u32,
+}
+
+/// The terminals changed (the window's event feed, `EventLines::live_for`): count them and
+/// wake the Live Activity sender when the counts moved.
+pub fn on_terminals(core: &Arc<Core>, list: &Value) {
+    let Some(activity) = ACTIVITY.get() else { return };
+    {
+        let mut current = CORE.lock().unwrap_or_else(|e| e.into_inner());
+        if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, core)) {
+            *current = Some(core.clone());
+        }
+    }
+    let now = counts(list);
+    let mut activity = activity.lock().unwrap_or_else(|e| e.into_inner());
+    if activity.1 != Some(now) {
+        activity.1 = Some(now);
+        let _ = activity.0.send(now);
+    }
+}
+
+/// Across live terminals: blocked ones (the root or a sub-agent) need you unless muted,
+/// whether or not snoozed (a blocked agent is never hidden); the rest count by their status.
+fn counts(list: &Value) -> Counts {
+    let mut counts = Counts::default();
+    for t in list.get("terminals").and_then(Value::as_array).into_iter().flatten() {
+        if t.get("state").and_then(Value::as_str) != Some("live") {
+            continue;
+        }
+        let word = crate::hc::status_word(t.get("status").unwrap_or(&Value::Null)).as_str();
+        let records = t.get("records").and_then(Value::as_object);
+        let blocked = word == Some("blocked") || records.is_some_and(|r| r.values().any(|r| crate::hc::status_word(r).as_str() == Some("blocked")));
+        let muted = muted(t.get("labels").unwrap_or(&Value::Null));
+        if blocked && !muted {
+            counts.needs_you += 1;
+        } else if word == Some("working") {
+            counts.working += 1;
+        } else if word == Some("done") {
+            counts.done += 1;
+        }
+    }
+    counts
+}
+
+/// The last update sent to one activity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sent {
+    counts: Counts,
+    at_ms: u64,
+    /// The activity was ended: nothing more goes to this token.
+    ended: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Next {
+    Nothing,
+    Send { priority: u8 },
+    /// Changed, but sent too lately (or not yet idle long enough to end): look again then (ms).
+    At(u64),
+    /// Every count has been zero for `ACTIVITY_END_MS`: end the activity.
+    End,
+}
+
+/// Whether an activity gets `counts` now: on change only, at most every 30 s, except at once
+/// (and at priority 10) when more agents need you. Once the counts have all been zero since
+/// `zero_since` for 2 minutes, it's ended, and an ended activity's token gets nothing more (a
+/// new activity comes with a new token). Only a push can end it while the phone is in the
+/// background.
+fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
+    if last.is_some_and(|s| s.ended) {
+        return Next::Nothing;
+    }
+    let end_at = zero_since.filter(|_| counts == Counts::default()).map(|z| z + ACTIVITY_END_MS);
+    if end_at.is_some_and(|at| now >= at) {
+        return Next::End;
+    }
+    let before = last.map_or(0, |s| s.counts.needs_you);
+    let update = if last.is_some_and(|s| s.counts == counts) {
+        Next::Nothing
+    } else if counts.needs_you > before {
+        Next::Send { priority: 10 }
+    } else {
+        match last {
+            Some(s) if now < s.at_ms + ACTIVITY_GAP_MS => Next::At(s.at_ms + ACTIVITY_GAP_MS),
+            _ => Next::Send { priority: 5 },
+        }
+    };
+    match (update, end_at) {
+        (Next::Nothing, Some(end)) => Next::At(end),
+        (Next::At(at), Some(end)) => Next::At(at.min(end)),
+        (update, _) => update,
+    }
+}
+
+/// The headers and body of a Live Activity update (ActivityKit push-to-update), or of its end.
+/// The title of the agent waiting (`top`) stays on the phone: Apple sees this in the clear.
+fn activity_request(topic: &str, counts: Counts, now_ms: u64, priority: u8, end: bool) -> (Vec<String>, Value) {
+    let headers = vec![
+        format!("apns-topic: {topic}.push-type.liveactivity"),
+        "apns-push-type: liveactivity".to_owned(),
+        format!("apns-priority: {priority}"),
+    ];
+    let now = now_ms / 1000;
+    let mut body = json!({
+        "aps": {
+            "timestamp": now,
+            "event": if end { "end" } else { "update" },
+            "content-state": {
+                "needsYou": counts.needs_you,
+                "working": counts.working,
+                "done": counts.done,
+                "top": null,
+                "updatedMs": now_ms,
+            },
+            "stale-date": now + ACTIVITY_STALE_S,
+        }
+    });
+    if end {
+        let aps = &mut body["aps"];
+        aps.as_object_mut().map(|a| a.remove("stale-date"));
+        aps["dismissal-date"] = json!(now + ACTIVITY_DISMISS_S);
+    }
+    (headers, body)
+}
+
+/// Whether this Mac sends Live Activity updates: its core's name sorts first among the Macs
+/// sending pushes that this core reaches (their `SENDER_DOC`s, written in the last
+/// `ALIVE_FOR_MS`). Each phone registers on every core, so any of them could; one is enough.
+fn sends_activity(own: &str, presences: &[Value], now: u64) -> bool {
+    presences
+        .iter()
+        .filter(|p| p.get("alive_ms").and_then(Value::as_u64).is_some_and(|at| now.saturating_sub(at) < ALIVE_FOR_MS))
+        .filter_map(|p| p.get("core").and_then(Value::as_str))
+        .filter(|name| !name.is_empty() && *name != own)
+        .all(|name| own < name)
+}
+
+fn activity_sender(core: &Core) -> bool {
+    let presences: Vec<Value> = core
+        .call("machine.list", json!({}))
+        .ok()
+        .and_then(|m| m.get("machines").and_then(Value::as_array).cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let name = m.get("name").and_then(Value::as_str)?;
+            core.call("doc.get", json!({ "name": SENDER_DOC, "on": name })).ok()?.get("value").cloned()
+        })
+        .collect();
+    sends_activity(&core_name(core), &presences, now_ms())
+}
+
+/// Starts the Live Activity sender (from `init`, once pushes are configured).
+fn start_activity() {
+    let (tx, rx) = mpsc::channel();
+    if ACTIVITY.set(Mutex::new((tx, None))).is_ok() {
+        std::thread::Builder::new().name("push-activity".into()).spawn(move || activity_loop(rx)).ok();
+    }
+}
+
+fn activity_loop(rx: mpsc::Receiver<Counts>) {
+    let mut alive = 0u64;
+    let mut latest: Option<Counts> = None;
+    // Since when every count has been zero.
+    let mut zero_since: Option<u64> = None;
+    let mut sent: HashMap<String, Sent> = HashMap::new();
+    let mut elected: Option<(bool, Instant)> = None;
+    let mut due: Option<u64> = None;
+    loop {
+        // Woken by a change, by an update held back for the 30 s gap, or each minute (a phone
+        // that started an activity since gets the counts).
+        let wait = due.map_or(60_000, |at| at.saturating_sub(now_ms()).max(250));
+        match rx.recv_timeout(Duration::from_millis(wait)) {
+            Ok(c) => {
+                let c = rx.try_iter().last().unwrap_or(c);
+                zero_since = (c == Counts::default()).then(|| zero_since.unwrap_or_else(now_ms));
+                latest = Some(c);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        due = None;
+        // Say this Mac sends pushes, for the other Macs' `activity_sender`.
+        if now_ms().saturating_sub(alive) >= ALIVE_EVERY_MS
+            && let Some(core) = current_core()
+            && set_doc(&core, SENDER_DOC, None, |_| json!({ "core": core_name(&core), "alive_ms": now_ms() })).is_ok()
+        {
+            alive = now_ms();
+        }
+        let (Some(counts), Some(core), Some(config)) = (latest, current_core(), config()) else { continue };
+        if elected.is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
+            let me = activity_sender(&core);
+            if elected.is_none_or(|(was, _)| was != me) {
+                tracing::info!("push: this Mac {} Live Activity updates", if me { "sends" } else { "leaves to another Mac" });
+            }
+            elected = Some((me, Instant::now()));
+        }
+        if elected.is_some_and(|(me, _)| !me) {
+            sent.clear();
+            continue;
+        }
+        let Ok(devices) = core.call("doc.get", json!({ "name": DEVICES_DOC })) else { continue };
+        let Some(devices) = devices.get("value").and_then(Value::as_object) else { continue };
+        let mut running = HashSet::new();
+        for (id, device) in devices {
+            let token = device.get("activity_token").and_then(Value::as_str).unwrap_or_default();
+            if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            running.insert(token.to_owned());
+            let now = now_ms();
+            let (priority, end) = match next(sent.get(token), counts, now, zero_since) {
+                Next::Nothing => continue,
+                Next::At(at) => {
+                    due = Some(due.map_or(at, |d| d.min(at)));
+                    continue;
+                }
+                Next::Send { priority } => (priority, false),
+                Next::End => (5, true),
+            };
+            if let Err(e) = send_activity(&config, device, token, counts, now, priority, end) {
+                tracing::warn!("live activity to {id}: {e}");
+            }
+            // Sent or refused (an ended activity answers 410): try again after the gap.
+            sent.insert(token.to_owned(), Sent { counts, at_ms: now, ended: end });
+        }
+        sent.retain(|token, _| running.contains(token));
+    }
+}
+
+fn send_activity(config: &Config, device: &Value, token: &str, counts: Counts, now: u64, priority: u8, end: bool) -> Result<(), String> {
+    let environment = device.get("environment").and_then(Value::as_str).unwrap_or_default();
+    let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+    let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
+    let (headers, body) = activity_request(topic, counts, now, priority, end);
+    post(&auth_token(config, key)?, environment, token, &headers, &body)?;
+    if end {
+        tracing::info!("live activity ended ({environment}): nothing to show");
+        return Ok(());
+    }
+    tracing::info!("live activity updated ({environment}): {} need you, {} working, {} done", counts.needs_you, counts.working, counts.done);
+    Ok(())
+}
+
+// ---- APNs.
 
 fn send(config: &Config, device: &Value, message: &Value, plain: &[u8]) -> Result<(), String> {
     let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
@@ -252,6 +722,34 @@ fn send(config: &Config, device: &Value, message: &Value, plain: &[u8]) -> Resul
         return Err(format!("APNs answered {status}: {}", String::from_utf8_lossy(&out.stderr)));
     }
     tracing::info!("pushed {} to a phone ({environment})", message["terminal"]);
+    Ok(())
+}
+
+/// One APNs request with these headers (Live Activity updates; `send` keeps its own for
+/// alerts). curl speaks HTTP/2, which APNs requires; the body goes on stdin, the token in a
+/// header.
+fn post(auth: &str, environment: &str, token: &str, headers: &[String], body: &Value) -> Result<(), String> {
+    let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
+    let mut command = Command::new("/usr/bin/curl");
+    command
+        .args(["-sS", "--http2", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}"])
+        .args(["-H", &format!("authorization: bearer {auth}")]);
+    for header in headers {
+        command.args(["-H", header]);
+    }
+    let mut child = command
+        .args(["--data-binary", "@-", &format!("https://{host}/3/device/{token}")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child.stdin.take().ok_or("no stdin")?.write_all(body.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let status = String::from_utf8_lossy(&out.stdout);
+    if status != "200" {
+        return Err(format!("APNs answered {status}: {}", String::from_utf8_lossy(&out.stderr)));
+    }
     Ok(())
 }
 
@@ -395,4 +893,217 @@ mod tests {
         VerifyingKey::from(&signing).verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature).unwrap();
     }
 
+    #[test]
+    fn a_muted_terminal_is_never_pushed_and_a_snoozed_one_only_when_blocked() {
+        let now = 1_800_000_000_000u64;
+        let muted = json!({ "herdr.mute": "1" });
+        for state in ["blocked", "done", "error"] {
+            assert_eq!(held_back(&muted, state, now), Some("muted"), "{state}");
+        }
+        assert_eq!(held_back(&json!({ "herdr.mute": "" }), "done", now), None, "an emptied label is gone");
+        let snoozed = json!({ "fleet.snooze": (now + 60_000).to_string() });
+        assert_eq!(held_back(&snoozed, "done", now), Some("snoozed"));
+        assert_eq!(held_back(&snoozed, "error", now), Some("snoozed"));
+        assert_eq!(held_back(&snoozed, "blocked", now), None, "a blocked agent is never hidden");
+        let over = json!({ "fleet.snooze": (now - 1).to_string() });
+        assert_eq!(held_back(&over, "done", now), None, "the snooze ended");
+        assert_eq!(held_back(&json!({ "fleet.snooze": "soon" }), "done", now), None);
+        assert_eq!(held_back(&Value::Null, "done", now), None);
+    }
+
+    fn line(v: Value) -> String {
+        v.to_string()
+    }
+
+    fn prompt(text: &str) -> String {
+        line(json!({ "type": "user", "message": { "role": "user", "content": text } }))
+    }
+
+    fn reply(id: &str, blocks: Value) -> String {
+        line(json!({ "type": "assistant", "message": { "id": id, "role": "assistant", "content": blocks } }))
+    }
+
+    fn tool_result() -> String {
+        line(json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "x", "content": "ok" }] } }))
+    }
+
+    #[test]
+    fn the_final_answer_is_the_last_reply_of_the_turn() {
+        let lines = [
+            prompt("first question"),
+            reply("m1", json!([{ "type": "text", "text": "old answer" }])),
+            prompt("second question"),
+            reply("m2", json!([{ "type": "text", "text": "Looking." }, { "type": "tool_use", "id": "x", "name": "Read", "input": {} }])),
+            tool_result(),
+            // One reply over two lines, one per content block.
+            reply("m3", json!([{ "type": "text", "text": "All   done:\n\n- one" }])),
+            reply("m3", json!([{ "type": "text", "text": "- two" }])),
+            line(json!({ "type": "system", "subtype": "turn_duration" })),
+            line(json!({ "type": "assistant", "isSidechain": true, "message": { "id": "s", "content": [{ "type": "text", "text": "a sub-agent" }] } })),
+            "{ not json".to_owned(),
+        ]
+        .join("\n");
+        assert_eq!(last_answer(&lines).as_deref(), Some("All done: - one - two"));
+    }
+
+    #[test]
+    fn a_turn_without_text_has_no_final_answer() {
+        let lines = [
+            reply("m1", json!([{ "type": "text", "text": "earlier turn" }])),
+            prompt("do it"),
+            reply("m2", json!([{ "type": "tool_use", "id": "x", "name": "Bash", "input": {} }])),
+            tool_result(),
+        ]
+        .join("\n");
+        assert_eq!(last_answer(&lines), None);
+        assert_eq!(last_answer(""), None);
+    }
+
+    #[test]
+    fn a_long_final_answer_is_cut_to_400_characters() {
+        let long = "word ".repeat(200);
+        let answer = last_answer(&reply("m1", json!([{ "type": "text", "text": long }]))).unwrap();
+        assert_eq!(answer.chars().count(), 400);
+        assert!(answer.ends_with("word…"));
+        assert_eq!(cut("ab cd", 4), "ab…", "no space before the ellipsis");
+        assert_eq!(cut("é".repeat(400).as_str(), 400).chars().count(), 400);
+        assert_eq!(cut("é".repeat(401).as_str(), 400).chars().count(), 400);
+    }
+
+    #[test]
+    fn the_tail_starts_at_a_whole_line() {
+        let dir = std::env::temp_dir().join(format!("herdr-push-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.jsonl");
+        std::fs::write(&file, "aaaa\nbbbb\ncccc\n").unwrap();
+        assert_eq!(read_tail(&file, 7).unwrap(), "cccc\n");
+        assert_eq!(read_tail(&file, 100).unwrap(), "aaaa\nbbbb\ncccc\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_transcript_is_found_from_the_session_record() {
+        let home = std::env::temp_dir().join(format!("herdr-push-home-{}", std::process::id()));
+        let projects = home.join(".claude/projects/-src-app-x");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+        std::fs::write(projects.join("abc-123.jsonl"), "").unwrap();
+        std::fs::write(home.join(".claude/sessions/42.json"), json!({ "pid": 42, "sessionId": "abc-123", "cwd": "/src/app.x" }).to_string()).unwrap();
+        let t = json!({ "foreground": { "pid": 42, "cwd": "/elsewhere" } });
+        assert_eq!(transcript_of(&home, &t), Some(projects.join("abc-123.jsonl")));
+        // Another process's record: the folder's newest transcript, fresh, instead.
+        std::fs::write(home.join(".claude/sessions/43.json"), json!({ "pid": 7, "sessionId": "zzz", "cwd": "/src/app.x" }).to_string()).unwrap();
+        assert_eq!(transcript_of(&home, &json!({ "foreground": { "pid": 43, "cwd": "/src/app.x" } })), Some(projects.join("abc-123.jsonl")));
+        assert_eq!(session_transcript(&home, &json!({ "pid": 42, "sessionId": "../x", "cwd": "/" }), 42), None);
+        assert_eq!(transcript_of(&home, &json!({ "foreground": { "pid": 44, "cwd": "/nowhere" } })), None);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn project_folders_are_named_as_claude_code_names_them() {
+        assert_eq!(project_dir("/Users/k/github/herdr-app.worktrees/push-more"), "-Users-k-github-herdr-app-worktrees-push-more");
+        assert_eq!(project_dir("/tmp/é"), "-tmp--");
+        let long = format!("/{}", "a".repeat(250));
+        let dir = project_dir(&long);
+        assert!(dir.starts_with(&format!("-{}-", "a".repeat(199))), "cut at 200, then the hash");
+        assert!(dir.len() > 201 && dir[201..].chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    fn term(address: &str, status: Value, labels: Value) -> Value {
+        json!({ "address": address, "state": "live", "status": status, "labels": labels })
+    }
+
+    #[test]
+    fn counts_cover_live_terminals_local_and_remote() {
+        let now = now_ms();
+        let list = json!({ "terminals": [
+            term("t1", json!({ "state": "blocked", "kind": "permission" }), json!({})),
+            term("m2air/t2", json!({ "state": "working" }), json!({})),
+            json!({ "address": "t3", "state": "live", "status": { "state": "working" }, "records": { "r1": { "state": "blocked" } }, "labels": {} }),
+            term("t4", json!({ "state": "blocked" }), json!({ "herdr.mute": "1" })),
+            term("t5", json!({ "state": "blocked" }), json!({ "fleet.snooze": (now + 600_000).to_string() })),
+            term("studio/t6", json!({ "state": "done" }), json!({})),
+            term("t7", json!("done"), json!({})),
+            term("t8", json!({ "state": "idle" }), json!({})),
+            json!({ "address": "t9", "state": "finished", "status": { "state": "working" } }),
+        ]});
+        // t1, t3 (a blocked sub-agent) and t5 (snoozed but blocked) need you; muted t4 doesn't.
+        assert_eq!(counts(&list), Counts { needs_you: 3, working: 1, done: 2 });
+        assert_eq!(counts(&json!({})), Counts::default());
+    }
+
+    #[test]
+    fn activity_updates_go_on_change_at_most_every_30_seconds_unless_more_need_you() {
+        let c = |needs_you, working, done| Counts { needs_you, working, done };
+        let at = 1_000_000u64;
+        assert_eq!(next(None, c(0, 1, 0), at, None), Next::Send { priority: 5 }, "a new activity gets the counts");
+        assert_eq!(next(None, c(1, 0, 0), at, None), Next::Send { priority: 10 });
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        assert_eq!(next(Some(&last), c(1, 2, 0), at + 5, None), Next::Nothing, "unchanged");
+        assert_eq!(next(Some(&last), c(1, 2, 0), at + 600_000, None), Next::Nothing, "unchanged, however late");
+        assert_eq!(next(Some(&last), c(1, 1, 1), at + 5_000, None), Next::At(at + 30_000), "too soon");
+        assert_eq!(next(Some(&last), c(1, 1, 1), at + 30_000, None), Next::Send { priority: 5 });
+        assert_eq!(next(Some(&last), c(2, 1, 0), at + 5_000, None), Next::Send { priority: 10 }, "more need you: at once");
+        assert_eq!(next(Some(&last), c(0, 3, 0), at + 5_000, None), Next::At(at + 30_000), "fewer need you waits");
+    }
+
+    #[test]
+    fn an_activity_with_nothing_to_show_for_two_minutes_is_ended_once() {
+        let zero = Counts::default();
+        let at = 1_000_000u64;
+        let last = Sent { counts: Counts { needs_you: 0, working: 1, done: 0 }, at_ms: at, ended: false };
+        let since = Some(at + 10_000);
+        // The zeros go out as an update first (after the gap), then the end is due 2 min on.
+        assert_eq!(next(Some(&last), zero, at + 10_000, since), Next::At(at + 30_000));
+        assert_eq!(next(Some(&last), zero, at + 30_000, since), Next::Send { priority: 5 });
+        let zeros = Sent { counts: zero, at_ms: at + 30_000, ended: false };
+        assert_eq!(next(Some(&zeros), zero, at + 60_000, since), Next::At(at + 130_000), "wake when it's due");
+        assert_eq!(next(Some(&zeros), zero, at + 130_000, since), Next::End);
+        assert_eq!(next(None, zero, at + 130_000, since), Next::End, "a new token with nothing to show");
+        let ended = Sent { counts: zero, at_ms: at + 130_000, ended: true };
+        assert_eq!(next(Some(&ended), zero, at + 900_000, since), Next::Nothing, "nothing more to that token");
+        assert_eq!(next(Some(&ended), Counts { needs_you: 1, working: 0, done: 0 }, at + 900_000, None), Next::Nothing, "not even when agents come back");
+        assert_eq!(next(Some(&zeros), Counts { needs_you: 0, working: 0, done: 1 }, at + 200_000, None), Next::Send { priority: 5 }, "something to show again: no end");
+    }
+
+    #[test]
+    fn an_activity_end_is_built_for_activitykit() {
+        let (headers, body) = activity_request("com.example.herdr", Counts::default(), 1_797_000_000_123, 5, true);
+        assert_eq!(headers[1], "apns-push-type: liveactivity");
+        assert_eq!(body, json!({ "aps": {
+            "timestamp": 1_797_000_000u64,
+            "event": "end",
+            "content-state": { "needsYou": 0, "working": 0, "done": 0, "top": null, "updatedMs": 1_797_000_000_123u64 },
+            "dismissal-date": 1_797_000_060u64,
+        }}));
+    }
+
+    #[test]
+    fn a_live_activity_update_is_built_for_activitykit() {
+        let (headers, body) = activity_request("com.example.herdr", Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false);
+        assert_eq!(headers, vec![
+            "apns-topic: com.example.herdr.push-type.liveactivity".to_owned(),
+            "apns-push-type: liveactivity".to_owned(),
+            "apns-priority: 10".to_owned(),
+        ]);
+        assert_eq!(body, json!({ "aps": {
+            "timestamp": 1_797_000_000u64,
+            "event": "update",
+            "content-state": { "needsYou": 2, "working": 5, "done": 1, "top": null, "updatedMs": 1_797_000_000_123u64 },
+            "stale-date": 1_797_000_900u64,
+        }}));
+        assert_eq!(activity_request("x", Counts::default(), 0, 5, false).0[2], "apns-priority: 5");
+    }
+
+    #[test]
+    fn the_mac_with_the_first_core_name_sends_live_activity_updates() {
+        let now = 10_000_000u64;
+        let alive = |core: &str| json!({ "core": core, "alive_ms": now - 60_000, "last_input_ms": 1 });
+        assert!(sends_activity("m2air", &[], now), "alone");
+        assert!(sends_activity("m2air", &[alive("studio"), alive("sixteen")], now));
+        assert!(!sends_activity("sixteen", &[alive("m2air")], now));
+        assert!(sends_activity("sixteen", &[json!({ "core": "m2air", "alive_ms": now - ALIVE_FOR_MS })], now), "m2air's Herdr stopped");
+        assert!(sends_activity("sixteen", &[json!({ "last_input_ms": now })], now), "an older Herdr that sends no activity");
+        assert!(sends_activity("m2air", &[alive("m2air")], now), "itself, seen through another core");
+    }
 }
