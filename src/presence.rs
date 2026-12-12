@@ -225,14 +225,29 @@ impl Tracker {
 /// to be held back for it: the cache can be seconds old, and the phone may just have left).
 /// A read that fails or is slow says no, so the alert goes out. Blocks up to a second.
 pub fn still_reading(core: &Core, addr: &str) -> bool {
+    !reading_within(core, addr, RECHECK_WAIT).is_empty()
+}
+
+/// The phones (device ids) that have `addr` open now, read from its own core's document:
+/// `machine/tN` is `tN` in `machine`'s. A read that fails or is slow gives none, so every phone
+/// still gets the push.
+pub fn phones_reading(core: &Core, addr: &str) -> HashSet<String> {
+    reading_within(core, addr, READ_WAIT)
+}
+
+fn reading_within(core: &Core, addr: &str, wait: Duration) -> HashSet<String> {
     let (machine, terminal) = addr.split_once('/').unwrap_or(("", addr));
     let mut params = json!({ "name": MOBILE_DOC });
     if !machine.is_empty() {
         params["on"] = json!(machine);
     }
-    let Ok(doc) = core.call_timeout("doc.get", params, RECHECK_WAIT) else { return false };
-    let doc = doc.get("value").cloned().unwrap_or(Value::Null);
-    !devices_reading(machine, &doc, terminal, crate::push::now_ms()).is_empty()
+    match core.call_timeout("doc.get", params, wait) {
+        Ok(doc) => devices_reading(machine, doc.get("value").unwrap_or(&Value::Null), terminal, crate::push::now_ms()),
+        Err(e) => {
+            tracing::debug!("phones reading {addr}: {e}");
+            HashSet::new()
+        }
+    }
 }
 
 /// The phones (device ids, as in `herdr-mobile-devices`) that have `terminal` open now, from
@@ -556,6 +571,17 @@ mod tests {
         let (core, sent) = crate::hc::recording();
         assert!(!still_reading(&core, "studio/t7"));
         assert_eq!(sent.lock().unwrap()[0]["params"], json!({"name": MOBILE_DOC, "on": "studio"}));
+    }
+
+    #[test]
+    fn a_remote_terminals_phones_are_read_on_its_machine_and_fail_open() {
+        assert!(phones_reading(&crate::hc::offline(), "studio/t7").is_empty(), "no answer: every phone gets it");
+        let (core, sent) = crate::hc::recording();
+        assert!(phones_reading(&core, "studio/t7").is_empty());
+        assert!(phones_reading(&core, "t3").is_empty());
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent[0]["params"], json!({"name": MOBILE_DOC, "on": "studio"}));
+        assert_eq!(sent[1]["params"], json!({"name": MOBILE_DOC}));
     }
 
     #[test]

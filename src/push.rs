@@ -213,10 +213,7 @@ pub fn on_note(note: &Value) {
         let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
         let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
         // A phone with this terminal open shows it already; the others still get the note.
-        let reading = match terminal.is_empty() {
-            true => HashSet::new(),
-            false => crate::presence::devices_reading("", &core.call("doc.get", json!({ "name": crate::presence::MOBILE_DOC })).ok().and_then(|d| d.get("value").cloned()).unwrap_or(Value::Null), &terminal, now_ms()),
-        };
+        let reading = if terminal.is_empty() { HashSet::new() } else { crate::presence::phones_reading(&core, &terminal) };
         for (id, device) in devices.get("value").and_then(Value::as_object).into_iter().flatten() {
             if reading.contains(id) {
                 tracing::info!("push note to {id}: skipped, that phone has {terminal} open");
@@ -413,8 +410,7 @@ fn push(core: &Core, config: &Config, terminal: &str, title: &str, body: &str) -
     let Some(devices) = devices.get("value").and_then(Value::as_object) else { return Ok(()) };
     let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     // A phone with this terminal open shows it already; the others still get the push.
-    let phones = core.call("doc.get", json!({ "name": crate::presence::MOBILE_DOC })).ok().and_then(|d| d.get("value").cloned()).unwrap_or(Value::Null);
-    let reading = crate::presence::devices_reading("", &phones, terminal, now_ms());
+    let reading = crate::presence::phones_reading(core, terminal);
     for (id, device) in devices {
         if reading.contains(id) {
             tracing::info!("push {terminal} to {id}: skipped, that phone has it open");
