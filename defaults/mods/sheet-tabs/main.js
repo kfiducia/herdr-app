@@ -60,9 +60,9 @@ export default class Tabs extends View {
       return;
     }
     this.pressed = null;
-    this.draggedOut = false;
-    // A drag a quit cut short must not move a tab on the next release over a space.
-    if (!checking() && shared(TAB_DRAG)) setShared(TAB_DRAG, null);
+    // A drag a quit cut short may have left its tab in shared state: the first move
+    // with no button held clears it, so it can't move a tab on a later release over a space.
+    this.draggedOut = true;
     this.scroll = ScrollHandle.new();
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     this.shown = [];
