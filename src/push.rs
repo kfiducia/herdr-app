@@ -25,7 +25,7 @@
 //! `relay: {"url": "https://…workers.dev", "send_token": "…"}` into its device record. Pushes to
 //! that phone go to `POST {url}/v1/push` with the token instead of to APNs, so a Mac with no
 //! `push.json` (no APNs keys) still pushes; pushes are on when `push.json` exists or any phone
-//! has a relay entry. Only `https://` hosts under `.workers.dev` get the token, since anyone who
+//! has a relay entry. Only `https://herdr-push.<account>.workers.dev` gets the token, since anyone who
 //! can write the devices doc could otherwise point it elsewhere; `push.json` may list more hosts
 //! in `"relay_hosts": ["…"]` (for testing a relay elsewhere).
 
@@ -242,27 +242,32 @@ pub fn on_note(note: &Value) {
             let sent = (|| -> Result<(), String> {
                 let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
                 let environment = text("environment");
-                let config = match route(device, config.as_ref())? {
-                    Route::Relay { url, send_token } => {
-                        let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
-                        return relay_post(&url, &send_token, &relay_alert_body(&note_payload(&message, &ct, &sealed), ""));
-                    }
-                    Route::Direct(config) => config,
-                };
-                let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+                let route = route(device, config.as_ref())?;
+                if let Route::Direct(config) = route {
+                    config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+                }
                 let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
                 let payload = note_payload(&message, &ct, &sealed);
                 let size = payload.to_string().len();
                 if size > APNS_MAX {
                     return Err(format!("payload is {size} bytes, over APNs' {APNS_MAX}"));
                 }
+                let config = match route {
+                    Route::Relay { url, send_token } => return relay_post(&url, &send_token, &relay_alert_body(&payload, "")),
+                    Route::Direct(config) => config,
+                };
+                let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
                 let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
                 let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
                 let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
                 apns_post(host, text("token"), &auth_token(config, key)?, &headers, &payload.to_string())
             })();
             if let Err(e) = sent {
-                tracing::warn!("push note to {id}: {e}");
+                if e == NO_ROUTE {
+                    tracing::debug!("push note to {id}: {e}");
+                } else {
+                    tracing::warn!("push note to {id}: {e}");
+                }
             }
         }
         Ok(())
@@ -444,7 +449,11 @@ fn push(core: &Core, config: Option<&Config>, terminal: &str, title: &str, body:
             continue;
         }
         if let Err(e) = send(config, device, &message, &plain) {
-            tracing::warn!("push {terminal} to {id}: {e}");
+            if e == NO_ROUTE {
+                tracing::debug!("push {terminal} to {id}: {e}");
+            } else {
+                tracing::warn!("push {terminal} to {id}: {e}");
+            }
         }
     }
     Ok(())
@@ -1040,6 +1049,12 @@ fn send_activity(config: &Config, device: &Value, token: &str, counts: Counts, n
 /// this core's devices doc has a relay entry.
 static ON: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
 const ON_FOR: Duration = Duration::from_secs(60);
+/// "Off" is looked up again sooner, so a phone that just registered with the relay gets its first push.
+const OFF_FOR: Duration = Duration::from_secs(5);
+/// Neither a relay entry nor `push.json`: the phone just isn't pushed from this Mac (logged quietly).
+const NO_ROUTE: &str = "no relay entry, and no push.json for APNs";
+/// Bad relay URLs already warned about, so each is logged once.
+static BAD_RELAYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// The relay has no activity token for a phone: look again this much later.
 const RELAY_NO_ACTIVITY_RETRY_MS: u64 = 60_000;
 /// A 429 without a usable `Retry-After` waits this long; one with it at most `RELAY_RETRY_MAX_MS`
@@ -1055,7 +1070,7 @@ fn pushes_on(core: &Core) -> bool {
     }
     let mut on = ON.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((was, at)) = *on
-        && at.elapsed() < ON_FOR
+        && at.elapsed() < if was { ON_FOR } else { OFF_FOR }
     {
         return was;
     }
@@ -1093,18 +1108,20 @@ fn route<'a>(device: &Value, config: Option<&'a Config>) -> Result<Route<'a>, St
     match (relay, config) {
         (Some(Ok(relay)), _) => Ok(relay),
         (Some(Err(e)), Some(config)) => {
-            tracing::warn!("push: ignoring the phone's relay entry ({e}); sending straight to APNs");
+            if BAD_RELAYS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).insert(e.clone()) {
+                tracing::warn!("push: ignoring a phone's relay entry ({e}); sending straight to APNs");
+            }
             Ok(Route::Direct(config))
         }
         (Some(Err(e)), None) => Err(e),
         (None, Some(config)) => Ok(Route::Direct(config)),
-        (None, None) => Err("no relay entry, and no push.json for APNs".into()),
+        (None, None) => Err(NO_ROUTE.into()),
     }
 }
 
 /// A relay URL from the devices doc, which any herdr client can write: `https://<host>` (a
 /// trailing `/` allowed; no path, port, query or credentials), where the host is under
-/// `.workers.dev` or listed in `push.json`'s `relay_hosts`. So the send token only goes where
+/// `herdr-push.<account>.workers.dev` or listed in `push.json`'s `relay_hosts`. So the send token only goes where
 /// the relay can be.
 fn relay_base(url: &str, extra_hosts: &[String]) -> Result<String, String> {
     let rest = url.strip_prefix("https://").ok_or("relay url is not https://")?;
@@ -1113,7 +1130,9 @@ fn relay_base(url: &str, extra_hosts: &[String]) -> Result<String, String> {
     if !labels_ok {
         return Err("relay url must be https://<host> alone".into());
     }
-    let workers = host.strip_suffix(".workers.dev").is_some_and(|sub| !sub.is_empty());
+    // The relay's own name (`herdr-push`, on someone's workers.dev subdomain): any worker can
+    // be on workers.dev, so the name narrows it further.
+    let workers = host.strip_prefix("herdr-push.").and_then(|h| h.strip_suffix(".workers.dev")).is_some_and(|sub| !sub.is_empty() && !sub.contains('.'));
     if !workers && !extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
         return Err(format!("relay host {host} is not under .workers.dev nor in push.json's relay_hosts"));
     }
@@ -1877,6 +1896,10 @@ mod tests {
             "http://herdr-push.kf.workers.dev",
             "https://evil.example.com",
             "https://workers.dev",
+            "https://evil.workers.dev",
+            "https://herdr-push.workers.dev",
+            "https://herdr-push.a.evil.workers.dev",
+            "https://evil.herdr-push.kf.workers.dev",
             "https://.workers.dev",
             "https://evil.com/.workers.dev",
             "https://evil.com?.workers.dev",
