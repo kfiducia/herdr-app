@@ -171,10 +171,11 @@ pub fn on_note(note: &Value) {
                 let environment = text("environment");
                 let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
                 let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
-                let payload = json!({
-                    "aps": { "alert": { "title": "Herdr", "body": "New notification" }, "mutable-content": 1, "sound": "default", "thread-id": format!("{}/{}", message["core"].as_str().unwrap_or_default(), message["terminal"].as_str().unwrap_or_default()) },
-                    "h": { "v": 1, "ct": B64.encode(ct), "box": B64.encode(sealed) },
-                });
+                let payload = note_payload(&message, &ct, &sealed);
+                let size = payload.to_string().len();
+                if size > APNS_MAX {
+                    return Err(format!("payload is {size} bytes, over APNs' {APNS_MAX}"));
+                }
                 let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
                 let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
                 let mut child = Command::new("/usr/bin/curl")
@@ -217,12 +218,36 @@ fn note_message(this_core: &str, terminal: &str, title: &str, body: &str) -> Val
         Some((machine, t)) if !machine.is_empty() => (machine, t),
         _ => (this_core, terminal),
     };
-    json!({ "core": core, "terminal": terminal, "title": title, "body": body, "state": "note", "turn": 0 })
+    json!({ "core": core, "terminal": terminal, "title": cut(title, NOTE_TITLE), "body": cut(body, NOTE_BODY), "state": "note", "turn": 0 })
+}
+
+/// APNs refuses a payload over 4 KB, and the ML-KEM ciphertext alone takes about 2.1 KB of it.
+const APNS_MAX: usize = 4096;
+const NOTE_TITLE: usize = 120;
+const NOTE_BODY: usize = 400;
+
+/// `s` in at most `max` characters, ending with "…" when cut.
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    s.chars().take(max - 1).chain(['…']).collect()
+}
+
+/// What APNs carries for a note: a generic alert the notification extension replaces with the
+/// sealed message, and no category, so no Approve/Deny buttons.
+fn note_payload(message: &Value, ct: &[u8], sealed: &[u8]) -> Value {
+    let thread = format!("{}/{}", message["core"].as_str().unwrap_or_default(), message["terminal"].as_str().unwrap_or_default());
+    json!({
+        "aps": { "alert": { "title": "Herdr", "body": "New notification" }, "mutable-content": 1, "sound": "default", "thread-id": thread },
+        "h": { "v": 1, "ct": B64.encode(ct), "box": B64.encode(sealed) },
+    })
 }
 
 #[cfg(test)]
 mod note_tests {
     use super::*;
+    use ml_kem::{DecapsulationKey, KeyExport, MlKem1024};
 
     #[test]
     fn a_note_names_the_core_its_terminal_is_on() {
@@ -232,6 +257,31 @@ mod note_tests {
         assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("t7")));
         let m = note_message("studio", "", "x", "");
         assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("")), "about no terminal");
+    }
+
+    #[test]
+    fn a_long_note_is_cut_to_fit_apns_with_no_buttons() {
+        let body = "x".repeat(5000);
+        let title = "t".repeat(500);
+        let m = note_message("studio", "t7", &title, &body);
+        let shown = m["body"].as_str().unwrap();
+        assert_eq!(shown.chars().count(), 400);
+        assert!(shown.ends_with('…'));
+        assert_eq!(m["title"].as_str().unwrap().chars().count(), 120);
+        assert_eq!(cut("short", 400), "short", "what fits stays whole");
+        assert_eq!(cut("ééé", 2), "é…", "counted in characters, not bytes");
+        // Sealed to a real notify key, the whole payload stays under APNs' limit.
+        let seed: [u8; 64] = std::array::from_fn(|i| i as u8);
+        let dk = DecapsulationKey::<MlKem1024>::from_seed(seed.into());
+        let ek = dk.encapsulation_key().to_bytes();
+        let (ct, sealed) = seal(&serde_json::to_vec(&m).unwrap(), ek.as_slice()).unwrap();
+        let payload = note_payload(&m, &ct, &sealed);
+        assert!(payload.to_string().len() <= APNS_MAX, "{} bytes", payload.to_string().len());
+        assert!(payload["aps"].get("category").is_none(), "no Approve/Deny");
+        assert_eq!(payload["aps"]["alert"], json!({ "title": "Herdr", "body": "New notification" }));
+        assert_eq!(payload["aps"]["mutable-content"], json!(1));
+        assert_eq!(payload["aps"]["thread-id"], json!("studio/t7"));
+        assert_eq!(payload["h"]["v"], json!(1));
     }
 }
 
