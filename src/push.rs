@@ -158,7 +158,7 @@ pub fn on_note(note: &Value) {
             return Ok(());
         }
         let name = core.hello.get("core").and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default();
-        let message = json!({ "core": name, "terminal": terminal, "title": title, "body": body, "state": "note", "turn": 0 });
+        let message = note_message(name, &terminal, &title, &body);
         let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
         let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
         for (id, device) in devices.get("value").and_then(Value::as_object).into_iter().flatten() {
@@ -172,7 +172,7 @@ pub fn on_note(note: &Value) {
                 let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
                 let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
                 let payload = json!({
-                    "aps": { "alert": { "title": "Herdr", "body": "New notification" }, "mutable-content": 1, "sound": "default", "thread-id": format!("{name}/{terminal}") },
+                    "aps": { "alert": { "title": "Herdr", "body": "New notification" }, "mutable-content": 1, "sound": "default", "thread-id": format!("{}/{}", message["core"].as_str().unwrap_or_default(), message["terminal"].as_str().unwrap_or_default()) },
                     "h": { "v": 1, "ct": B64.encode(ct), "box": B64.encode(sealed) },
                 });
                 let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
@@ -208,6 +208,31 @@ pub fn on_note(note: &Value) {
             }
         })
         .ok();
+}
+
+/// A note's message for the phone. Another machine's terminal (`m2air/t7`) is `t7` on core
+/// `m2air`, as the phone finds it (`core` first); a local `t7` is on this core.
+fn note_message(this_core: &str, terminal: &str, title: &str, body: &str) -> Value {
+    let (core, terminal) = match terminal.split_once('/') {
+        Some((machine, t)) if !machine.is_empty() => (machine, t),
+        _ => (this_core, terminal),
+    };
+    json!({ "core": core, "terminal": terminal, "title": title, "body": body, "state": "note", "turn": 0 })
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+
+    #[test]
+    fn a_note_names_the_core_its_terminal_is_on() {
+        let m = note_message("studio", "m2air/t7", "Review ready", "PR 12");
+        assert_eq!(m, json!({ "core": "m2air", "terminal": "t7", "title": "Review ready", "body": "PR 12", "state": "note", "turn": 0 }));
+        let m = note_message("studio", "t7", "x", "");
+        assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("t7")));
+        let m = note_message("studio", "", "x", "");
+        assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("")), "about no terminal");
+    }
 }
 
 fn push(core: &Core, config: &Config, terminal: &str, title: &str, body: &str) -> Result<(), String> {
