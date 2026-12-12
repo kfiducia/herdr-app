@@ -193,8 +193,8 @@ mod tests {
         assert_eq!(key("Copy").as_deref(), Some("cmd-c"));
         assert_eq!(key("Toggle Sidebar").as_deref(), Some("cmd-b"));
         assert_eq!(key("Minimize").as_deref(), Some("cmd-m"));
-        assert_eq!(key("New Window").as_deref(), Some("cmd-n"));
-        assert_eq!(key("New Space").as_deref(), Some("cmd-shift-n"));
+        assert_eq!(key("New Window").as_deref(), Some("cmd-shift-n"));
+        assert_eq!(key("New Space").as_deref(), Some("cmd-n"));
     }
 
     #[gpui::test]
