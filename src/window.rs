@@ -879,6 +879,8 @@ impl AppWindow {
                     let machines_changed = machines.as_ref().is_some_and(|m| m != &known_machines);
                     if let Some(m) = &machines { known_machines = m.clone(); }
                     let listed = (terminals || machines_changed).then(|| event_lines.live_for(&core.hello, &known_machines));
+                    // Phones' Live Activity counts follow the same feed (push.rs; off without push.json).
+                    if let Some(listed) = &listed { crate::push::on_terminals(&core, listed); }
                     (sub, machines, refresh, listed, event_lines, known_machines)
                 }).await;
                 let watching = sub.is_some();
