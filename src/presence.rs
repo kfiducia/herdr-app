@@ -33,6 +33,8 @@ const HEARTBEAT: Duration = Duration::from_secs(60);
 /// document changed.
 const MOBILE_EVERY: Duration = Duration::from_secs(5);
 const MOBILE_GAP: Duration = Duration::from_secs(1);
+/// Each read of a phone's document gives up after this: another machine can be slow or gone.
+const READ_WAIT: Duration = Duration::from_millis(1_500);
 /// The windows report every 400 ms; a screen not reported for this long (the app hung or is
 /// going away) no longer has the keyboard.
 const SCREEN_STALE: Duration = Duration::from_secs(2);
@@ -94,6 +96,8 @@ pub fn note_screen(core: &Arc<Core>, screen: Screen) {
     }
     STARTED.get_or_init(|| {
         std::thread::Builder::new().name("presence".into()).spawn(run).ok();
+        // Its own thread: a slow machine mustn't hold back this Mac's writes.
+        std::thread::Builder::new().name("presence-phones".into()).spawn(read_loop).ok();
     });
 }
 
@@ -209,11 +213,10 @@ fn due(last: Option<&(Fields, Instant)>, now_fields: &Fields, now: Instant) -> b
 fn run() {
     let mut written: Option<(Fields, Instant)> = None;
     let mut written_to: Option<Arc<Core>> = None;
-    let mut read_at: Option<Instant> = None;
     let mut retry_at: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let (core, screen, poked) = with(|s| (s.core.clone(), current(&s.screen, s.screen_at, Instant::now()), s.poked));
+        let (core, screen) = with(|s| (s.core.clone(), current(&s.screen, s.screen_at, Instant::now())));
         let Some(core) = core else { continue };
         // A new core (the app reconnected) gets the whole value at once.
         if !written_to.as_ref().is_some_and(|c| Arc::ptr_eq(c, &core)) {
@@ -232,6 +235,16 @@ fn run() {
                 }
             }
         }
+    }
+}
+
+/// Reads the phones' documents: every 5 s, or within a second of a document changing.
+fn read_loop() {
+    let mut read_at: Option<Instant> = None;
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let (core, poked) = with(|s| (s.core.clone(), s.poked));
+        let Some(core) = core else { continue };
         let wait = if poked { MOBILE_GAP } else { MOBILE_EVERY };
         if read_at.is_none_or(|at| at.elapsed() >= wait) {
             with(|s| s.poked = false);
@@ -246,13 +259,13 @@ fn run() {
 fn read_phones(core: &Core) -> HashMap<String, u64> {
     let own = crate::push::core_name(core);
     let mut docs: Vec<(Option<String>, Value)> = Vec::new();
-    if let Ok(d) = core.call("doc.get", json!({ "name": MOBILE_DOC })) {
+    if let Ok(d) = core.call_timeout("doc.get", json!({ "name": MOBILE_DOC }), READ_WAIT) {
         docs.push((None, d.get("value").cloned().unwrap_or(Value::Null)));
     }
-    let machines = core.call("machine.list", json!({})).ok();
+    let machines = core.call_timeout("machine.list", json!({}), READ_WAIT).ok();
     for m in machines.as_ref().and_then(|m| m.get("machines")).and_then(Value::as_array).into_iter().flatten() {
         let Some(name) = m.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != own) else { continue };
-        if let Ok(d) = core.call("doc.get", json!({ "name": MOBILE_DOC, "on": name })) {
+        if let Ok(d) = core.call_timeout("doc.get", json!({ "name": MOBILE_DOC, "on": name }), READ_WAIT) {
             docs.push((Some(name.to_owned()), d.get("value").cloned().unwrap_or(Value::Null)));
         }
     }
