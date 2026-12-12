@@ -46,6 +46,14 @@ pub struct Screen {
     pub key: bool,
 }
 
+impl Screen {
+    /// `focused` counts only while it's on screen: with Fleet or a mod layout in front, the
+    /// pane that last had the keyboard is hidden, and a phone mustn't think it's being read.
+    pub fn new(focused: Option<String>, visible: BTreeSet<String>, key: bool) -> Self {
+        Screen { focused: focused.filter(|f| visible.contains(f)), visible, key }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     core: Option<Arc<Core>>,
@@ -273,6 +281,15 @@ mod tests {
         assert_eq!(devices_reading(&doc, "t7", 1000), HashSet::from(["A".to_owned()]));
         assert!(devices_reading(&doc, "t7", 2000).is_empty());
         assert!(devices_reading(&Value::Null, "t7", 0).is_empty());
+    }
+
+    #[test]
+    fn a_focused_terminal_off_screen_is_not_focused() {
+        let visible: BTreeSet<String> = ["t1".to_owned(), "studio/t2".to_owned()].into();
+        assert_eq!(Screen::new(Some("t1".into()), visible.clone(), true).focused.as_deref(), Some("t1"));
+        assert_eq!(Screen::new(Some("studio/t2".into()), visible.clone(), true).focused.as_deref(), Some("studio/t2"));
+        assert_eq!(Screen::new(Some("t9".into()), visible.clone(), true).focused, None, "hidden behind Fleet or a mod layout");
+        assert_eq!(Screen::new(Some("t1".into()), BTreeSet::new(), true).focused, None);
     }
 
     #[test]

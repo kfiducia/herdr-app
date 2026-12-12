@@ -4990,7 +4990,7 @@ impl AppWindow {
             Some(f) => f.clone(),
             None => self.focused_terminal(window, cx).map(|t| t.address.clone()),
         };
-        let screen = crate::presence::Screen { focused, visible: self.visible_addresses().into_iter().collect(), key: main_key || extra.is_some() };
+        let screen = crate::presence::Screen::new(focused, self.visible_addresses().into_iter().collect(), main_key || extra.is_some());
         crate::presence::note_screen(&self.core, screen);
     }
 
