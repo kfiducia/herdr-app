@@ -807,26 +807,37 @@ fn activity_sender(core: &Core) -> bool {
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Delivered,
-    /// 410 (the activity ended) or 400 BadDeviceToken: never again, until the phone registers a new token.
+    /// 410 (the activity ended), or 400 BadDeviceToken / DeviceTokenNotForTopic (a token from
+    /// another app or environment): never again, until the phone registers a new token.
     Dead,
-    /// No answer, a timeout or a server error: try again after the gap.
-    Retry,
+    /// No answer, a timeout or a server error: try again after `ms` (the gap).
+    /// 400 BadTopic / TopicDisallowed: this Mac's APNs setup is wrong, not the token, so it isn't
+    /// retired, but it's tried only every `ACTIVITY_SETUP_RETRY_MS` until the setup is fixed.
+    Retry { ms: u64 },
 }
+
+/// How long a Live Activity push waits after APNs said this Mac's own setup (its topic) is wrong.
+const ACTIVITY_SETUP_RETRY_MS: u64 = 10 * 60 * 1000;
 
 /// `answer`: APNs's HTTP status and response body, or why curl got none.
 fn outcome(answer: &Result<(u16, String), String>) -> Outcome {
+    let reason = |body: &str| serde_json::from_str::<Value>(body).ok().and_then(|b| b.get("reason").and_then(Value::as_str).map(str::to_owned));
     match answer {
         Ok((200, _)) => Outcome::Delivered,
         Ok((410, _)) => Outcome::Dead,
-        Ok((400, body)) if serde_json::from_str::<Value>(body).is_ok_and(|b| b.get("reason").and_then(Value::as_str) == Some("BadDeviceToken")) => Outcome::Dead,
-        _ => Outcome::Retry,
+        Ok((400, body)) => match reason(body).as_deref() {
+            Some("BadDeviceToken" | "DeviceTokenNotForTopic") => Outcome::Dead,
+            Some("BadTopic" | "TopicDisallowed") => Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS },
+            _ => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+        },
+        _ => Outcome::Retry { ms: ACTIVITY_GAP_MS },
     }
 }
 
-/// `next`, but a token whose last push failed waits out the gap first.
-fn next_try(last: Option<&Sent>, failed_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
-    match failed_at {
-        Some(at) if now < at + ACTIVITY_GAP_MS => Next::At(at + ACTIVITY_GAP_MS),
+/// `next`, but a token whose last push failed waits until `retry_at` first.
+fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
+    match retry_at {
+        Some(at) if now < at => Next::At(at),
         _ => next(last, counts, now, zero_since),
     }
 }
@@ -926,10 +937,10 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                     sent.remove(token);
                     dead.insert(token.to_owned());
                 }
-                Outcome::Retry => {
-                    tracing::warn!("live activity to {id}: {answer:?}; trying again in 30 s");
-                    failed.insert(token.to_owned(), now);
-                    let at = now + ACTIVITY_GAP_MS;
+                Outcome::Retry { ms } => {
+                    tracing::warn!("live activity to {id}: {answer:?}; trying again in {} s", ms / 1000);
+                    let at = now + ms;
+                    failed.insert(token.to_owned(), at);
                     due = Some(due.map_or(at, |d| d.min(at)));
                 }
             }
@@ -1458,10 +1469,16 @@ mod tests {
         assert_eq!(outcome(&Ok((200, String::new()))), Outcome::Delivered);
         assert_eq!(outcome(&Ok((410, r#"{"reason":"Unregistered"}"#.into()))), Outcome::Dead, "the activity ended");
         assert_eq!(outcome(&Ok((400, r#"{"reason":"BadDeviceToken"}"#.into()))), Outcome::Dead);
-        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadPriority"}"#.into()))), Outcome::Retry, "our mistake, not the token's");
-        assert_eq!(outcome(&Ok((503, String::new()))), Outcome::Retry);
-        assert_eq!(outcome(&Ok((429, String::new()))), Outcome::Retry);
-        assert_eq!(outcome(&Err("curl: (28) timed out".into())), Outcome::Retry, "no answer");
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"DeviceTokenNotForTopic"}"#.into()))), Outcome::Dead, "another app's or environment's token");
+        let setup = Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS };
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadTopic"}"#.into()))), setup, "this Mac's setup, not the token: slowly");
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"TopicDisallowed"}"#.into()))), setup);
+        let gap = Outcome::Retry { ms: ACTIVITY_GAP_MS };
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadPriority"}"#.into()))), gap, "our mistake, not the token's");
+        assert_eq!(outcome(&Ok((400, "not json".into()))), gap);
+        assert_eq!(outcome(&Ok((503, String::new()))), gap);
+        assert_eq!(outcome(&Ok((429, String::new()))), gap);
+        assert_eq!(outcome(&Err("curl: (28) timed out".into())), gap, "no answer");
     }
 
     #[test]
@@ -1471,12 +1488,15 @@ mod tests {
         let since = Some(at);
         // The end push failed at +130 s: not ended, tried again 30 s later.
         let zeros = Sent { counts: zero, at_ms: at, ended: false };
-        assert_eq!(next_try(Some(&zeros), Some(at + 130_000), zero, at + 140_000, since), Next::At(at + 160_000));
-        assert_eq!(next_try(Some(&zeros), Some(at + 130_000), zero, at + 160_000, since), Next::End);
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 140_000, since), Next::At(at + 160_000));
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 160_000, since), Next::End);
         // An update that failed goes again after the gap, even when more agents need you.
         let one = Counts { needs_you: 1, working: 0, done: 0 };
-        assert_eq!(next_try(None, Some(at), one, at + 1_000, None), Next::At(at + 30_000));
-        assert_eq!(next_try(None, Some(at), one, at + 30_000, None), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None), Next::At(at + 30_000));
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 30_000, None), Next::Send { priority: 10 });
+        // A setup problem waits its longer time, not the 30 s gap.
+        let later = at + ACTIVITY_SETUP_RETRY_MS;
+        assert_eq!(next_try(None, Some(later), one, at + 30_000, None), Next::At(later));
         assert_eq!(next_try(None, None, one, at, None), Next::Send { priority: 10 }, "no failure: as before");
     }
 
