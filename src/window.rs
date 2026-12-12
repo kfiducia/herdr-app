@@ -3300,7 +3300,9 @@ impl AppWindow {
         self.kill(doomed, cx);
     }
 
-    fn close_terminals(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
+    fn close_terminals(&mut self, mut addresses: Vec<String>, cx: &mut Context<Self>) {
+        // Not this computer's to end (`mirror::is_unplaced`): a kill there can only fail.
+        addresses.retain(|a| !crate::mirror::is_unplaced(a));
         let legacy = |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
         let doomed = kill_targets(addresses, &self.model, &self.live, legacy);
         self.kill(doomed, cx);
@@ -3309,7 +3311,8 @@ impl AppWindow {
     /// A person's close: the terminals run on, hidden, for `UNDO_CLOSE`, and a
     /// toast offers to take it back (`close.undo`). Then they end as usual.
     /// `was`: the space before the close (`Model::space_copy`); `panes`: the closed panes.
-    fn close_held(&mut self, addresses: Vec<String>, was: (usize, model::Space), panes: Vec<String>, what: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_held(&mut self, mut addresses: Vec<String>, was: (usize, model::Space), panes: Vec<String>, what: &str, window: &mut Window, cx: &mut Context<Self>) {
+        addresses.retain(|a| !crate::mirror::is_unplaced(a));
         let legacy = |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
         let mut terminals = kill_targets(addresses, &self.model, &self.live, legacy);
         // One held already (a sub-agent closed in its own pane) is that close's to end or undo.
@@ -3388,8 +3391,8 @@ impl AppWindow {
         let mut back = false;
         for mut held in undone {
             // A terminal that ended meanwhile (its program exited) stays closed.
-            let live = &self.live;
-            held.space.keep_terminals(|a| live.contains_key(a));
+            let (live, documents) = (&self.live, &self.documents);
+            held.space.keep_terminals(|a| undo_keeps(a, live, documents));
             back |= self.model.restore(held.index, held.space, &held.panes);
             for t in &held.terminals {
                 self.closing_terminals.remove(t);
@@ -6288,6 +6291,16 @@ fn sized(slot: Div, n: &Node, axis: Axis, total_weight: f32) -> Div {
     slot
 }
 
+/// Whether undoing a close keeps a pane: its terminal still runs, or this computer can't
+/// tell (a machine it can't place, or one it knows that's offline now). Only an ended
+/// terminal, or one on a machine that's gone from the list, stays closed.
+fn undo_keeps(address: &str, live: &HashMap<String, Value>, documents: &BTreeMap<String, crate::mirror_sync::Slot>) -> bool {
+    if live.contains_key(address) || crate::mirror::is_unplaced(address) {
+        return true;
+    }
+    address.split_once('/').is_some_and(|(machine, _)| documents.get(machine).is_some_and(|slot| !slot.connected))
+}
+
 /// Where a split's terminal runs: (the split pane's machine, the new one's). `machine`
 /// ("" this computer) wins; else the split pane's terminal's machine, a mod pane's space's.
 fn split_machine(target: Option<&str>, home: Option<&str>, machine: Option<String>) -> Result<(Option<String>, Option<String>), String> {
@@ -6804,6 +6817,37 @@ mod tests {
         let error = super::run_following_folder("deleted".into(), true, None, |_| { calls += 1; Err(failed(if calls == 1 { "first" } else { "second" })) }).unwrap_err();
         assert_eq!(calls, 2);
         assert!(error.to_string().contains("second"));
+    }
+
+    #[test]
+    fn undo_keeps_panes_it_cannot_check_and_drops_ended_ones() {
+        use serde_json::json;
+        let live: std::collections::HashMap<String, serde_json::Value> = [("t1".to_string(), json!({})), ("vps/t2".to_string(), json!({}))].into();
+        let mut documents = std::collections::BTreeMap::<String, crate::mirror_sync::Slot>::new();
+        for m in ["", "vps"] {
+            let mut slot = crate::mirror_sync::Slot::default();
+            slot.connection(true, None, None);
+            documents.insert(m.into(), slot);
+        }
+        documents.insert("away".into(), crate::mirror_sync::Slot::default());
+        let keeps = |a: &str| super::undo_keeps(a, &live, &documents);
+        assert!(keeps("t1") && keeps("vps/t2"), "still running");
+        assert!(!keeps("t9") && !keeps("vps/t9"), "ended on a machine we can see");
+        assert!(keeps("@ID-X/t5"), "a machine this computer can't place");
+        assert!(keeps("away/t5"), "a known machine that's offline: can't tell, keep it");
+        assert!(!keeps("gone/t5"), "a machine no longer in the list");
+
+        // A mixed space's held copy keeps those panes through `keep_terminals`.
+        let mut was = crate::model::Model::default();
+        was.add_space("sp", "", "", crate::model::Tab::new("tb", "", "p1", "t1"));
+        for (p, a) in [("p2", "@ID-X/t5"), ("p3", "away/t6"), ("p4", "t9")] {
+            was.split("p1", super::Axis::Row, p, a);
+        }
+        let mut space = was.space("sp").unwrap().clone();
+        space.keep_terminals(keeps);
+        let mut left: Vec<String> = space.tabs[0].root.terminals().iter().filter_map(|n| n.terminal().map(str::to_owned)).collect();
+        left.sort();
+        assert_eq!(left, ["@ID-X/t5", "away/t6", "t1"]);
     }
 
     #[test]
