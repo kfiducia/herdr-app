@@ -2664,9 +2664,11 @@ impl AppWindow {
 
     /// Tells the person an agent needs them or finished: Herdr's sounds, and a
     /// toast (drawn by the `toast` mod; click it to go there) unless they're
-    /// looking at that agent.
+    /// looking at that agent. A muted terminal (`herdr.mute`) gets neither, nor a system
+    /// notification or a push (both go with the toast); its tab still comes back.
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if settings::get().sounds.enabled {
+        let muted = Model::muted(self.live.get(addr));
+        if settings::get().sounds.enabled && !muted {
             crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
         }
         // Needing the person brings a settled tab back.
@@ -2680,7 +2682,7 @@ impl AppWindow {
         if alert == model::Alert::Done {
             crate::system_notify::seen_terminal(addr, cx);
         }
-        if looking {
+        if looking || muted {
             return;
         }
         let rec = self.live.get(addr);
@@ -3907,6 +3909,22 @@ impl AppWindow {
                     .spawn(async move {
                         if let Err(e) = core.call("terminal.label", params) {
                             tracing::warn!("pin label: {e:#}");
+                        }
+                    })
+                    .detach();
+            }
+            "terminal.mute" => {
+                let Some(muted) = a.get("muted").and_then(Value::as_bool) else { return self.fail("terminal.mute muted is true or false") };
+                let t = Self::arg(a, "terminal").unwrap_or_default().to_owned();
+                if !self.live.contains_key(&t) {
+                    return self.fail(format!("no running terminal {t:?}"));
+                }
+                let core = self.core.clone();
+                let params = json!({ "terminal": t, "labels": { "herdr.mute": if muted { "1" } else { "" } } });
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(e) = core.call("terminal.label", params) {
+                            tracing::warn!("mute label: {e:#}");
                         }
                     })
                     .detach();

@@ -49,6 +49,10 @@ function items(p, git) {
               toProgram
                 ? ["Use Herdr right-click menu", "terminal.right_click", { terminal: term.address, to: "menu" }]
                 : ["Send right-clicks to pane", "terminal.right_click", { terminal: term.address, to: "program" }],
+              // Muted: no sound or toast when it finishes or needs you (herdr.mute).
+              term.labels?.["herdr.mute"]
+                ? ["Unmute alerts", "terminal.mute", { terminal: term.address, muted: false }]
+                : ["Mute alerts", "terminal.mute", { terminal: term.address, muted: true }],
             ]
           : []),
         ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),

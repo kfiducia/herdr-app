@@ -175,6 +175,15 @@ Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pi
 | `terminal` | yes |
 | `pinned` | yes |
 
+## `terminal.mute`
+
+Mute a terminal's attention alerts (muted true) or let it ring again (false): no sound, toast, system notification or phone push when it finishes or needs you; its status, done dot and place in the lists stay. Kept with the terminal as the label herdr.mute=1, so every Herdr client honors it, and ends with it.
+
+| Argument | Required |
+|---|---|
+| `terminal` | yes |
+| `muted` | yes |
+
 ## `terminal.kill`
 
 End a terminal and its sub-agents. Spare branches whose first sub-agent has a pane or a herdr.space label. Core still applies parent-lifetime rules.

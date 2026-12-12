@@ -133,6 +133,12 @@ Herdr is behind other apps, and a push to their phone when nobody is at any Mac.
 herdr-app do notification.show '{"title":"Review ready","body":"PR 12","level":"success","action":{"name":"agent.focus","args":{"terminal":"t7"}}}'
 ```
 
+Agents you start for the person but report on yourself (workers of a team)
+can stay quiet: `hc run --label herdr.mute=1 ...` or `terminal.mute
+{terminal, muted: true}` stops their done/needs-you sound, toast and push,
+while their status still shows. Only mute when asked or when you report
+their results yourself.
+
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or
 `status` to confirm. Commands invoked by an agent never open a missing-argument

@@ -2,7 +2,7 @@
 
 Herdr clients (the desktop app, the phone app, a terminal UI) share two
 things through herdr-core terminal labels: which agents a person has seen,
-and which are pinned. Look at an agent on one client and it stops being
+which are pinned, and which are muted. Look at an agent on one client and it stops being
 "done" on all of them; pin it on one and it's pinned everywhere.
 
 Labels live on the terminal, so this state ends with it. Every client
@@ -59,6 +59,26 @@ client's usual order.
 
 In the desktop app, mods pin with `terminal.pin {terminal, pinned}` and
 read `pinned` from `agents()`; they never write the label themselves.
+
+## `herdr.mute=1`: alerts muted
+
+Present and non-empty: when this terminal finishes or needs the person,
+clients don't call for them: no sound, no toast or system notification,
+no phone push. Everything quiet stays: its status, its done dot, its place
+in the lists. Unmute by writing it empty (`herdr.mute=`). Only `1` is
+written.
+
+Set it when starting a terminal that shouldn't ring, such as the workers
+of an agent team whose lead reports for them:
+
+```sh
+hc run --label herdr.mute=1 -- claude
+hc label t7 herdr.mute=    # ring again
+```
+
+In the desktop app, `terminal.mute {terminal, muted}` and the terminal
+menu's Mute alerts write it. It works the same for another machine's
+terminals (`mac/t7`): the label lives in that machine's core.
 
 ## `herdr.held.space`, `herdr.held.tab`: closed, still undoable
 
