@@ -878,8 +878,8 @@ The main ones:
   `terminal.mute {terminal, muted}` mutes one terminal's attention alerts: when it
   finishes or needs you there is no sound, no toast, no system notification and no
   phone push, while its status, done dot, place in the lists and a settled tab
-  coming back stay. Kept on the terminal as the core label `herdr.mute=1` (unmute
-  writes it empty), so every Herdr client and the phone honor it; the terminal menu
+  coming back stay. Kept on the terminal as the core label `herdr.mute=1` (only `1`
+  mutes; unmute writes it empty), so every Herdr client and the phone honor it; the terminal menu
   has Mute alerts / Unmute alerts. Mute agents from the start with the label, e.g.
   workers of an agent team that only the lead and the agent you talk to should ring for:
   `hc run --label herdr.mute=1 -- claude`, and `hc label t7 herdr.mute=` to let it ring again.

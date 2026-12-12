@@ -62,11 +62,11 @@ read `pinned` from `agents()`; they never write the label themselves.
 
 ## `herdr.mute=1`: alerts muted
 
-Present and non-empty: when this terminal finishes or needs the person,
+Exactly `1`: when this terminal finishes or needs the person,
 clients don't call for them: no sound, no toast or system notification,
 no phone push. Everything quiet stays: its status, its done dot, its place
-in the lists. Unmute by writing it empty (`herdr.mute=`). Only `1` is
-written.
+in the lists. Unmute by writing it empty (`herdr.mute=`), which removes
+it. Any other value is not muted: write only `1`.
 
 Set it when starting a terminal that shouldn't ring, such as the workers
 of an agent team whose lead reports for them:

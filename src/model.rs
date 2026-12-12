@@ -658,12 +658,13 @@ impl Model {
         Self::alert(prev, new, looking)
     }
 
-    /// Whether a terminal's alerts are muted: its core label `herdr.mute` is set
-    /// (`terminal.mute`, or `hc label t7 herdr.mute=1`). A muted terminal still
+    /// Whether a terminal's alerts are muted: its core label `herdr.mute` is `1`
+    /// (`terminal.mute`, or `hc label t7 herdr.mute=1`; the value phones and the
+    /// push sender read too, so nothing else counts). A muted terminal still
     /// shows its status and done dot; only the sound, the toast, the system
     /// notification and the phone push stay away.
     pub fn muted(record: Option<&Value>) -> bool {
-        record.and_then(|r| r.pointer("/labels/herdr.mute")).and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+        record.and_then(|r| r.pointer("/labels/herdr.mute")).and_then(Value::as_str) == Some("1")
     }
 
     /// Marks what the person is looking at as seen.
@@ -847,6 +848,7 @@ mod tests {
     fn a_herdr_mute_label_mutes_a_terminal_and_an_empty_one_unmutes_it() {
         assert!(Model::muted(Some(&json!({ "labels": { "herdr.mute": "1" } }))));
         assert!(!Model::muted(Some(&json!({ "labels": { "herdr.mute": "" } }))), "unmuting writes it empty");
+        assert!(!Model::muted(Some(&json!({ "labels": { "herdr.mute": "yes" } }))), "only 1, as phones read it");
         assert!(!Model::muted(Some(&json!({ "labels": { "herdr.pinned": "1" } }))));
         assert!(!Model::muted(Some(&json!({}))));
         assert!(!Model::muted(None), "a terminal not listed yet rings");

@@ -153,7 +153,7 @@ pub fn on_note(note: &Value) {
         }
         if !terminal.is_empty()
             && let Ok(t) = core.call("terminal.get", json!({ "terminal": terminal }))
-            && t.pointer("/labels/herdr.mute").and_then(Value::as_str).is_some_and(|m| !m.is_empty())
+            && t.pointer("/labels/herdr.mute").and_then(Value::as_str) == Some("1")
         {
             return Ok(());
         }
