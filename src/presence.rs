@@ -12,7 +12,9 @@
 //!   on change at most every 2 s, and every 60 s regardless. Each write carries `last_input_ms`
 //!   read with `updated_ms` from the same clock; `push.rs` writes it alone only while no
 //!   window runs this writer (`writes_input`). Phones skip their in-app banner for a terminal focused on an
-//!   active Mac.
+//!   active Mac. The other Macs' `last_input_ms` decide where attention sounds play
+//!   (`rings_here`): only on the Mac used last, and on none once all have sat idle 10 minutes
+//!   (the phone gets the push then).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -83,6 +85,9 @@ struct Shared {
     /// capped (`Tracker`).
     phones: HashMap<String, u64>,
     tracker: Tracker,
+    /// Machine -> the `last_input_ms` its Mac wrote to `herdr-app-presence`, for the machines
+    /// this core reaches (read with the phones').
+    macs: HashMap<String, u64>,
     /// A document changed: read the phones' again soon.
     poked: bool,
 }
@@ -175,6 +180,20 @@ pub fn phone_is_reading(addr: &str) -> bool {
 
 fn is_reading(phones: &HashMap<String, u64>, addr: &str, now: u64) -> bool {
     phones.get(addr).is_some_and(|&until| until > now)
+}
+
+/// Whether this Mac plays attention sounds (an agent finished or needs you): only the Mac the
+/// person used last, so one Mac rings, not every one in the house. One that sat idle 10 minutes
+/// stays quiet; the phone gets the push then (`push.rs`).
+pub fn rings_here() -> bool {
+    let others: Vec<u64> = with(|s| s.macs.values().copied().collect());
+    rings(crate::push::last_input_ms(), &others, crate::push::now_ms())
+}
+
+/// `mine`: this Mac's last input; None where it can't be told (not macOS): rings as before.
+fn rings(mine: Option<u64>, others: &[u64], now: u64) -> bool {
+    let Some(mine) = mine else { return true };
+    now.saturating_sub(mine) < crate::push::PRESENT_MS && others.iter().all(|&t| t <= mine)
 }
 
 /// A phone entry that counts now.
@@ -374,8 +393,10 @@ fn read_loop() {
         if registered.is_none_or(|(_, at)| at.elapsed() >= PHONES_EVERY) {
             registered = Some((any_phone(&core), Instant::now()));
         }
-        let phones = if registered.is_some_and(|(any, _)| any) { read_phones(&core) } else { HashMap::new() };
-        with(|s| s.phones = phones);
+        let others = other_machines(&core);
+        let phones = if registered.is_some_and(|(any, _)| any) { read_phones(&core, &others) } else { HashMap::new() };
+        let macs = read_macs(&core, &others);
+        with(|s| (s.phones, s.macs) = (phones, macs));
     }
 }
 
@@ -399,18 +420,37 @@ fn any_phone(core: &Core) -> bool {
         .any(|name| has(json!({ "name": crate::push::DEVICES_DOC, "on": name })))
 }
 
-/// Every phone's open terminal, from this core's document and each machine's it reaches.
-fn read_phones(core: &Core) -> HashMap<String, u64> {
+/// The machines this core reaches, by name, without itself.
+fn other_machines(core: &Core) -> Vec<String> {
     let own = crate::push::core_name(core);
+    let machines = core.call_timeout("machine.list", json!({}), READ_WAIT).ok();
+    let names = machines.as_ref().and_then(|m| m.get("machines")).and_then(Value::as_array).into_iter().flatten();
+    names.filter_map(|m| m.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != own).map(str::to_owned)).collect()
+}
+
+/// Each other Mac's last input, from its `herdr-app-presence`. A machine with none (no Herdr
+/// app, not a Mac) or that doesn't answer in time is left out: it can't silence this one.
+fn read_macs(core: &Core, others: &[String]) -> HashMap<String, u64> {
+    let mut macs = HashMap::new();
+    for name in others {
+        if let Ok(d) = core.call_timeout("doc.get", json!({ "name": APP_DOC, "on": name }), READ_WAIT)
+            && let Some(t) = d.get("value").and_then(|v| v.get("last_input_ms")).and_then(Value::as_u64)
+        {
+            macs.insert(name.clone(), t);
+        }
+    }
+    macs
+}
+
+/// Every phone's open terminal, from this core's document and each machine's it reaches.
+fn read_phones(core: &Core, others: &[String]) -> HashMap<String, u64> {
     let mut docs: Vec<(String, Value)> = Vec::new();
     if let Ok(d) = core.call_timeout("doc.get", json!({ "name": MOBILE_DOC }), READ_WAIT) {
         docs.push((String::new(), d.get("value").cloned().unwrap_or(Value::Null)));
     }
-    let machines = core.call_timeout("machine.list", json!({}), READ_WAIT).ok();
-    for m in machines.as_ref().and_then(|m| m.get("machines")).and_then(Value::as_array).into_iter().flatten() {
-        let Some(name) = m.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != own) else { continue };
+    for name in others {
         if let Ok(d) = core.call_timeout("doc.get", json!({ "name": MOBILE_DOC, "on": name }), READ_WAIT) {
-            docs.push((name.to_owned(), d.get("value").cloned().unwrap_or(Value::Null)));
+            docs.push((name.clone(), d.get("value").cloned().unwrap_or(Value::Null)));
         }
     }
     let (now_ms, now) = (crate::push::now_ms(), Instant::now());
@@ -485,6 +525,32 @@ mod tests {
         // Gone from the document and back: counts afresh.
         t.observe("", &json!({"devices": {}}), 0, t0 + Duration::from_secs(101));
         assert_eq!(t.observe("", &doc(far), 0, t0 + Duration::from_secs(102)).len(), 1);
+    }
+
+    #[test]
+    fn only_the_mac_used_last_rings_and_none_after_10_idle_minutes() {
+        let now = 100 * 60 * 1000;
+        let min = 60 * 1000;
+        // Alone, in use: rings.
+        assert!(rings(Some(now - 5_000), &[], now));
+        // Another Mac used more recently: that one rings, not this.
+        assert!(!rings(Some(now - 5 * min), &[now - 10_000], now));
+        assert!(rings(Some(now - 10_000), &[now - 5 * min], now), "this one is the latest");
+        assert!(rings(Some(now - 10_000), &[now - 10_000], now), "a tie rings: better twice than not at all");
+        // Idle 10 minutes: quiet, whatever the others did (the phone has it).
+        assert!(rings(Some(now - 10 * min + 1), &[], now));
+        assert!(!rings(Some(now - 10 * min), &[], now));
+        assert!(!rings(Some(now - 30 * min), &[now - 60 * min], now));
+        // Can't tell input (not macOS): rings as before.
+        assert!(rings(None, &[now], now));
+    }
+
+    #[test]
+    fn other_macs_input_is_read_from_their_presence_and_fails_open() {
+        let (core, sent) = crate::hc::recording();
+        assert!(read_macs(&core, &["studio".into()]).is_empty(), "no document: can't silence this Mac");
+        assert_eq!(sent.lock().unwrap()[0]["params"], json!({"name": APP_DOC, "on": "studio"}));
+        assert!(read_macs(&crate::hc::offline(), &["studio".into()]).is_empty());
     }
 
     #[test]

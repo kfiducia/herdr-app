@@ -912,7 +912,7 @@ The main ones:
   a toast drawn by the layout's notification mod (the same props as `notify()`),
   the attention sound (`sound`: `"done"` or `"blocked"`; by default `"blocked"` for
   level `error`/`warning`, else `"done"`; `false` for none; silent when settings
-  turn sounds off and in quiet hours) and, while Herdr is behind other apps and
+  turn sounds off, in quiet hours and on a Mac that isn't the one used last) and, while Herdr is behind other apps and
   someone is at this computer, a system notification (`system: false`: the toast
   only). `level`: `info` (default), `success`, `warning`, `error`; `timeout` in ms;
   `action: {name, args}` runs when the toast or system notification is clicked
@@ -1006,6 +1006,9 @@ What's about the user, never a look:
   goes there when clicked. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
   including the Play buttons in Settings > Alerts.
+  With several Macs connected, only the one whose keyboard or mouse was used
+  last plays these sounds, and none does once every Mac has sat idle 10
+  minutes (the phone gets the push then); toasts still show everywhere.
   `quiet`: `{ "enabled": true, "from": "22:00", "to": "09:00" }` (local
   time, wrapping past midnight; off by default) silences every sound in that
   window, Herdr's and mods' `playSound`, while toasts still show. Settings >

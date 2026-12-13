@@ -57,8 +57,10 @@ pub const MUTE_LABEL: &str = "herdr.mute";
 /// Epoch ms: parked until then (Fleet's snooze). Done and error pushes wait; blocked ones don't.
 pub const SNOOZE_LABEL: &str = "fleet.snooze";
 const INFO: &[u8] = b"herdr-push-v1";
-/// Someone used a Mac this recently: they'll see its desktop notification instead.
-const PRESENT_MS: u64 = 10 * 60 * 1000;
+/// Someone used a Mac this recently: they'll see its desktop notification instead. Below
+/// it, only the Mac used last rings (`presence::rings_here`), so an alert is a sound there or a
+/// push, never neither.
+pub(crate) const PRESENT_MS: u64 = 10 * 60 * 1000;
 /// APNs tokens live an hour at most; renew well before.
 const TOKEN_FOR: Duration = Duration::from_secs(40 * 60);
 /// A done push's final answer, in characters ("…" included when cut).
