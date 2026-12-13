@@ -2701,12 +2701,13 @@ impl AppWindow {
     /// Tells the person an agent needs them or finished: Herdr's sounds, and a
     /// toast (drawn by the `toast` mod; click it to go there) unless they're
     /// looking at that agent. A muted terminal (`herdr.mute`) gets neither, nor a system
-    /// notification or a push (both go with the toast); its tab still comes back.
+    /// notification or a push (both go with the toast); its tab still comes back. The sound
+    /// plays only on the Mac the person used last (`presence::rings_here`).
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
         let muted = Model::muted(self.live.get(addr));
         // A phone has it open (presence.rs): no sound, toast or system notification here.
         let phone = crate::presence::phone_is_reading(addr);
-        if settings::get().sounds.enabled && !muted && !phone {
+        if settings::get().sounds.enabled && !muted && !phone && crate::presence::rings_here() {
             crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
         }
         // Needing the person brings a settled tab back.
@@ -2763,7 +2764,7 @@ impl AppWindow {
                     return crate::push::on_toast(&notification);
                 }
                 let _ = Self::in_main(&this, cx, |this, window, cx| {
-                    if settings::get().sounds.enabled {
+                    if settings::get().sounds.enabled && crate::presence::rings_here() {
                         crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
                     }
                     this.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
@@ -4012,6 +4013,7 @@ impl AppWindow {
                 };
                 if let Some(sound) = shown.sound
                     && settings::get().sounds.enabled
+                    && crate::presence::rings_here()
                 {
                     crate::sound::play(sound);
                 }
@@ -5006,7 +5008,8 @@ impl AppWindow {
             Some(f) => f.clone(),
             None => self.focused_terminal(window, cx).map(|t| t.address.clone()),
         };
-        let screen = crate::presence::Screen::new(focused, self.visible_addresses().into_iter().collect(), main_key || extra.is_some());
+        let mut screen = crate::presence::Screen::new(focused, self.visible_addresses().into_iter().collect(), main_key || extra.is_some());
+        screen.rings = settings::get().sounds.enabled && !crate::sound::quiet_now();
         crate::presence::note_screen(&self.core, screen);
     }
 
