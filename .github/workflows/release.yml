@@ -22,7 +22,7 @@ run-name: ${{ github.ref_type == 'tag' && format('release {0}', github.ref_name)
 on:
   push:
     tags: ["v*"]
-    branches: [master]
+    branches: [main]
     paths:
       - Cargo.lock
       - Cargo.toml
@@ -131,10 +131,10 @@ jobs:
           tar -xOf "$archive" "$prefix/THIRD-PARTY-NOTICES" | cmp - THIRD-PARTY-NOTICES
           tar -xOf "$archive" "$prefix/LICENSE" | cmp - LICENSE
       - name: Note the sources the cache was built from
-        if: github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/main'
         run: scripts/ci-sources record
       - name: Save build cache
-        if: github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *cache-paths
