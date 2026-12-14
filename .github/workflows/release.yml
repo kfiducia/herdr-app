@@ -64,12 +64,11 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          # Linux on the oldest Ubuntu we can: the app links the system's
-          # glibc, so this sets how old a distro it runs on.
-          - { target: linux-x86_64, runner: ubuntu-22.04 }
-          - { target: linux-aarch64, runner: ubuntu-22.04-arm }
+          # Fork: macOS only (scripts/fork-release builds and publishes the fork's
+          # releases locally). Upstream also builds linux-x86_64 (ubuntu-22.04),
+          # linux-aarch64 (ubuntu-22.04-arm) and windows-x86_64 (windows-2022);
+          # restore them before proposing changes upstream (yak HEB6).
           - { target: macos-aarch64, runner: macos-15 }
-          - { target: windows-x86_64, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:

@@ -1,4 +1,4 @@
-# Build and test every supported platform; release.yml handles packaging.
+# Build and test the fork's platform (macOS; yak HEB6 restores the rest); release.yml handles packaging.
 #
 # Rust caches use one pinned toolchain and only main pushes save, so PR
 # caches can't evict the ones everybody restores. setup-zig caches separately.
@@ -57,10 +57,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Match release's glibc floor and native platform runners.
-          - { platform: linux-x86_64, runner: ubuntu-22.04 }
+          # Fork: macOS only, the one platform it ships for. Upstream also runs
+          # linux-x86_64 (ubuntu-22.04, which also runs the docs, Bun and packaging
+          # checks below) and windows-x86_64 (windows-2022); put them back before
+          # proposing changes upstream (yak HEB6).
           - { platform: macos-aarch64, runner: macos-15 }
-          - { platform: windows-x86_64, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
@@ -186,7 +187,7 @@ jobs:
           bun test scripts/docs.test.ts
           bun scripts/docs.ts check
 
-  # Keep the required check name stable while requiring every platform and the dependency check.
+  # Keep the required check name stable while requiring every platform in the matrix and the dependency check.
   test:
     needs: [platform-tests, dependencies]
     if: always()
