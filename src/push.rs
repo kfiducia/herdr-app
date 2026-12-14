@@ -777,10 +777,11 @@ enum Next {
 }
 
 /// Whether an activity gets `counts` now: on change only, at most every 30 s, except at once
-/// when more agents need you. Changes go at priority 10, so a locked phone shows them now
-/// rather than when iOS gets round to it. Apple budgets priority-10 Live Activity pushes (the
-/// app doesn't ask for frequent updates) and throttles silently, the reply still 200: if updates
-/// start lagging, send only the more-need-you ones at 10 again, or widen the 30 s gap. Once the counts have all been zero since
+/// when more agents need you. Only news goes at priority 10 (more agents need you, or more are
+/// done and not looked at), so a locked phone shows it now; every other change (working coming
+/// and going, fewer waiting) goes at priority 5, when iOS gets round to it. Apple budgets
+/// priority-10 Live Activity pushes and throttles silently, the reply still 200: spending it on
+/// working churn left a needs-you update unshown (2026-12-14). Once the counts have all been zero since
 /// `zero_since` for 2 minutes, it's ended, and an ended activity's token gets nothing more (a
 /// new activity comes with a new token). Only a push can end it while the phone is in the
 /// background. Unchanged non-zero counts go again every 10 minutes (priority 5), with a fresh
@@ -794,6 +795,8 @@ fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) 
         return Next::End;
     }
     let before = last.map_or(0, |s| s.counts.needs_you);
+    let news = counts.needs_you > before || counts.done > last.map_or(0, |s| s.counts.done);
+    let priority = if news { 10 } else { 5 };
     let update = if let Some(s) = last.filter(|s| s.counts == counts) {
         match counts == Counts::default() {
             true => Next::Nothing,
@@ -805,7 +808,7 @@ fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) 
     } else {
         match last {
             Some(s) if now < s.at_ms + ACTIVITY_GAP_MS => Next::At(s.at_ms + ACTIVITY_GAP_MS),
-            _ => Next::Send { priority: 10 },
+            _ => Next::Send { priority },
         }
     };
     match (update, end_at) {
@@ -1749,13 +1752,15 @@ mod tests {
     fn activity_updates_go_on_change_at_most_every_30_seconds_unless_more_need_you() {
         let c = |needs_you, working, done| Counts { needs_you, working, done };
         let at = 1_000_000u64;
-        assert_eq!(next(None, c(0, 1, 0), at, None), Next::Send { priority: 10 }, "a new activity gets the counts");
+        assert_eq!(next(None, c(0, 1, 0), at, None), Next::Send { priority: 5 }, "a new activity gets the counts; only working is no news");
         assert_eq!(next(None, c(1, 0, 0), at, None), Next::Send { priority: 10 });
         let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
         assert_eq!(next(Some(&last), c(1, 1, 1), at + 5_000, None), Next::At(at + 30_000), "too soon");
-        assert_eq!(next(Some(&last), c(1, 1, 1), at + 30_000, None), Next::Send { priority: 10 }, "a change is urgent too");
+        assert_eq!(next(Some(&last), c(1, 1, 1), at + 30_000, None), Next::Send { priority: 10 }, "one more done is news");
+        assert_eq!(next(Some(&last), c(1, 3, 0), at + 30_000, None), Next::Send { priority: 5 }, "working churn isn't");
         assert_eq!(next(Some(&last), c(2, 1, 0), at + 5_000, None), Next::Send { priority: 10 }, "more need you: at once");
         assert_eq!(next(Some(&last), c(0, 3, 0), at + 5_000, None), Next::At(at + 30_000), "fewer need you waits");
+        assert_eq!(next(Some(&last), c(0, 3, 0), at + 30_000, None), Next::Send { priority: 5 }, "and isn't news");
     }
 
     #[test]
@@ -1781,7 +1786,7 @@ mod tests {
         let since = Some(at + 10_000);
         // The zeros go out as an update first (after the gap), then the end is due 2 min on.
         assert_eq!(next(Some(&last), zero, at + 10_000, since), Next::At(at + 30_000));
-        assert_eq!(next(Some(&last), zero, at + 30_000, since), Next::Send { priority: 10 });
+        assert_eq!(next(Some(&last), zero, at + 30_000, since), Next::Send { priority: 5 });
         let zeros = Sent { counts: zero, at_ms: at + 30_000, ended: false };
         assert_eq!(next(Some(&zeros), zero, at + 60_000, since), Next::At(at + 130_000), "wake when it's due");
         assert_eq!(next(Some(&zeros), zero, at + 130_000, since), Next::End);
