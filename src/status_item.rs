@@ -1,6 +1,7 @@
 //! Herdr's item in the macOS menu bar: what the agents need from you at a
 //! glance while another app is in front, as the phone's Live Activity shows
-//! it. The icon carries the waiting count, orange, or grey at 0; its
+//! it: the ram, then each count that isn't 0 (need you orange, working blue,
+//! done green), or the ram alone and dimmed when all is quiet. Its
 //! menu lists the waiting agents and the finished ones nobody has looked at,
 //! and choosing one brings Herdr forward on it (`agent.focus`). The Dock icon
 //! carries the same count, unless a mod has set the badge itself (`setBadge`).
@@ -205,7 +206,7 @@ mod platform {
         NSVariableStatusItemLength,
     };
     use objc2_app_kit::NSForegroundColorAttributeName;
-    use objc2_foundation::{NSAttributedString, NSDictionary, NSString};
+    use objc2_foundation::{NSAttributedString, NSData, NSDictionary, NSMutableAttributedString, NSSize, NSString};
     use serde_json::json;
 
     use super::{Glance, Rows};
@@ -271,9 +272,14 @@ mod platform {
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
 
-    fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
-        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), Some(&NSString::from_str(description)))?;
+    /// The ram's head from the app icon (distribution/macos/dmg/ram.svg, cropped), as a template
+    /// image so the menu bar colours it like its neighbours.
+    fn ram(description: &str) -> Option<Retained<NSImage>> {
+        static PDF: &[u8] = include_bytes!("../assets/icons/menubar-ram.pdf");
+        let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(PDF))?;
+        image.setSize(NSSize { width: 18.0, height: 16.0 });
         image.setTemplate(true);
+        image.setAccessibilityDescription(Some(&NSString::from_str(description)));
         Some(image)
     }
 
@@ -322,19 +328,29 @@ mod platform {
                 Item { status, menu, target }
             });
             if let Some(button) = item.status.button(mtm) {
-                // As the phone's Live Activity shows it: the waiting count, orange, or grey at 0.
-                let waiting = glance.needs_you.len();
-                let title = if connected { format!(" {waiting}") } else { " –".to_owned() };
-                let tint = if waiting > 0 { NSColor::systemOrangeColor() } else { NSColor::secondaryLabelColor() };
-                button.setImage(symbol("exclamationmark.bubble", &headline).as_deref());
+                // The ram, then each count that isn't 0 in the Live Activity's colours: need you
+                // orange, working blue, done green. All quiet (or no core): the ram alone, dimmed.
+                button.setImage(ram(&headline).as_deref());
                 button.setImagePosition(NSCellImagePosition::ImageLeading);
-                button.setContentTintColor(Some(&tint));
-                // The tint colours the symbol; the count gets the same colour itself, which a
-                // status bar button's plain title doesn't take from the tint.
-                let color: &AnyObject = &tint;
-                // SAFETY: NSForegroundColorAttributeName takes an NSColor.
-                let attributes = NSDictionary::from_slices(&[unsafe { NSForegroundColorAttributeName }], &[color]);
-                let title = unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &NSString::from_str(&title), Some(&attributes)) };
+                button.setContentTintColor(None);
+                let counts = [
+                    (glance.needs_you.len(), NSColor::systemOrangeColor()),
+                    (glance.working as usize, NSColor::systemBlueColor()),
+                    (glance.done.len(), NSColor::systemGreenColor()),
+                ];
+                let title = NSMutableAttributedString::new();
+                if connected {
+                    for (n, color) in counts.iter().filter(|(n, _)| *n > 0) {
+                        let color: &AnyObject = color;
+                        // SAFETY: NSForegroundColorAttributeName takes an NSColor.
+                        let attributes = NSDictionary::from_slices(&[unsafe { NSForegroundColorAttributeName }], &[color]);
+                        let part = unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &NSString::from_str(&format!(" {n}")), Some(&attributes)) };
+                        title.appendAttributedString(&part);
+                    }
+                } else {
+                    title.appendAttributedString(&NSAttributedString::from_nsstring(&NSString::from_str(" –")));
+                }
+                button.setAppearsDisabled(!connected || counts.iter().all(|(n, _)| *n == 0));
                 button.setAttributedTitle(&title);
                 button.setToolTip(Some(&NSString::from_str(&headline)));
             }

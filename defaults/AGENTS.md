@@ -1560,12 +1560,13 @@ All of it is in `herdr.d.ts`. In short:
   ignore it), e.g. `setBadge(blocked ? String(blocked) : null)`. The last call wins; `null` or `""`
   clears it. Until a mod shows text there, Herdr itself shows how many agents need you; the first
   non-empty call hands the badge to mods until the app quits.
-- Menu bar status (macOS): while Herdr runs, its menu bar item shows the number of agents that
-  need you (blocked, or asking with a `fleet.ask` label on their current turn; muted ones never),
-  in orange, or grey at 0, like the phone's Live Activity. Its menu lists them, then finished
-  turns nobody has looked at; choosing one brings Herdr forward on that agent (`agent.focus`).
-  It counts what this window's event feed sees. While the core is away it shows a dash and its
-  menu says "Reconnecting".
+- Menu bar status (macOS): while Herdr runs, its menu bar item is the ram from the app icon
+  followed by each count that isn't 0, in the phone's Live Activity colours: agents that need you
+  in orange (blocked, or asking with a `fleet.ask` label on their current turn; muted ones
+  never), working in blue, finished turns nobody has looked at in green. All quiet, the ram shows
+  alone, dimmed. Its menu lists the agents that need you, then the finished ones; choosing one
+  brings Herdr forward on that agent (`agent.focus`). It counts what this window's event feed
+  sees. While the core is away the ram is dimmed with a dash and the menu says "Reconnecting".
 - `notify({ ..., action: { name, args } })`: the toast runs the command when clicked.
 - This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod
   sees it; setting re-renders all), `nextCommand()` (key commands for this
