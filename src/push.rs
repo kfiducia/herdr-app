@@ -720,7 +720,8 @@ pub fn on_terminals(core: &Arc<Core>, list: &Value) {
     }
 }
 
-/// Across live terminals: blocked ones (the root or a sub-agent) need you unless muted,
+/// Across live terminals: blocked ones (the root or a sub-agent) and ones asking with `herdr-ask`
+/// (`status_item::asking`, as the Mac's menu bar and Fleet show them) need you unless muted,
 /// whether or not snoozed (a blocked agent is never hidden); the rest count by their status,
 /// and a finished one counts as done only until someone looks at it (`finished_unseen`).
 fn counts(list: &Value) -> Counts {
@@ -733,7 +734,7 @@ fn counts(list: &Value) -> Counts {
         let records = t.get("records").and_then(Value::as_object);
         let blocked = word == Some("blocked") || records.is_some_and(|r| r.values().any(|r| crate::hc::status_word(r).as_str() == Some("blocked")));
         let muted = muted(t.get("labels").unwrap_or(&Value::Null));
-        if blocked && !muted {
+        if (blocked || crate::status_item::asking(t)) && !muted {
             counts.needs_you += 1;
         } else if word == Some("working") {
             counts.working += 1;
@@ -1746,6 +1747,22 @@ mod tests {
         // t1, t3 (a blocked sub-agent) and t5 (snoozed but blocked) need you; muted t4 doesn't.
         assert_eq!(counts(&list), Counts { needs_you: 3, working: 1, done: 2 });
         assert_eq!(counts(&json!({})), Counts::default());
+    }
+
+    #[test]
+    fn a_herdr_ask_needs_you_while_it_stands() {
+        let at = |status: &str, turn: u64, ask: &str, muted: bool| {
+            let mut labels = json!({ "fleet.ask": ask });
+            if muted {
+                labels["herdr.mute"] = json!("1");
+            }
+            counts(&json!({ "terminals": [{ "address": "t1", "state": "live", "status": { "state": status }, "turn": turn, "labels": labels }] }))
+        };
+        assert_eq!(at("done", 7, "7|100|decide|Merge it?", false), Counts { needs_you: 1, working: 0, done: 0 }, "asked on this turn: needs you, not done");
+        assert_eq!(at("idle", 7, "7|100|action|Run it", false).needs_you, 1);
+        assert_eq!(at("done", 8, "7|100|decide|Merge it?", false), Counts { needs_you: 0, working: 0, done: 1 }, "a reply moved the turn: the ask is over");
+        assert_eq!(at("working", 7, "7|100|decide|Merge it?", false), Counts { needs_you: 0, working: 1, done: 0 }, "at work again");
+        assert_eq!(at("done", 7, "7|100|decide|Merge it?", true).needs_you, 0, "muted never needs you");
     }
 
     #[test]

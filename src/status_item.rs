@@ -54,7 +54,8 @@ pub fn glance(list: &Value) -> Glance {
         let labels = t.get("labels").unwrap_or(&Value::Null);
         let muted = crate::push::muted(labels);
         let turn = t.get("turn").and_then(Value::as_u64).unwrap_or(0);
-        let ask = ask(labels, turn).filter(|_| word != Some("working"));
+        // The same rule the phone counts by (`asking`), so the two never disagree.
+        let ask = if asking(t) { ask(labels, turn) } else { None };
         let waiting = blocked(t);
         let name = name(t);
         let row = |what: &str, since: u64| Row {
@@ -87,6 +88,14 @@ pub fn glance(list: &Value) -> Glance {
 struct Ask {
     at: u64,
     text: String,
+}
+
+/// An agent that asked for you with `herdr-ask` and still stands by it: on that turn and not at
+/// work again. The phone's Live Activity counts it as needing you too (`push::counts`).
+pub(crate) fn asking(t: &Value) -> bool {
+    let word = status_word(t.get("status").unwrap_or(&Value::Null)).as_str();
+    let turn = t.get("turn").and_then(Value::as_u64).unwrap_or(0);
+    word != Some("working") && ask(t.get("labels").unwrap_or(&Value::Null), turn).is_some()
 }
 
 /// `fleet.ask=<turn>|<epoch ms>|<kind>|<text>` while the terminal is still on that turn
