@@ -1,4 +1,4 @@
-# Build and test every supported platform; release.yml handles packaging.
+# Build and test the fork's platform (macOS; yak HEB6 restores the rest); release.yml handles packaging.
 #
 # Rust caches use one pinned toolchain and only main pushes save, so PR
 # caches can't evict the ones everybody restores. setup-zig caches separately.
@@ -187,7 +187,7 @@ jobs:
           bun test scripts/docs.test.ts
           bun scripts/docs.ts check
 
-  # Keep the required check name stable while requiring every platform and the dependency check.
+  # Keep the required check name stable while requiring every platform in the matrix and the dependency check.
   test:
     needs: [platform-tests, dependencies]
     if: always()
