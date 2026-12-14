@@ -178,7 +178,7 @@ pub fn update(list: &Value) {
     });
     if changed {
         crate::badge::set_by_app((!glance.needs_you.is_empty()).then(|| glance.needs_you.len().to_string()).as_deref());
-        platform::show(&glance, menu(&glance));
+        platform::show(&glance, menu(&glance), true);
     }
 }
 
@@ -187,7 +187,7 @@ pub fn update(list: &Value) {
 pub fn disconnected() {
     SHOWN.set(None);
     crate::badge::set_by_app(None);
-    platform::show(&Glance::default(), vec![Some(("Reconnecting to herdr-core…".to_owned(), None))]);
+    platform::show(&Glance::default(), vec![Some(("Reconnecting to herdr-core…".to_owned(), None))], false);
 }
 
 /// The menu's rows (`menu`): `None` a separator, a row without a terminal a heading.
@@ -199,12 +199,13 @@ mod platform {
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
         NSApplication, NSCellImagePosition, NSColor, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
         NSVariableStatusItemLength,
     };
-    use objc2_foundation::NSString;
+    use objc2_app_kit::NSForegroundColorAttributeName;
+    use objc2_foundation::{NSAttributedString, NSDictionary, NSString};
     use serde_json::json;
 
     use super::{Glance, Rows};
@@ -219,7 +220,7 @@ mod platform {
         static ITEM: RefCell<Option<Item>> = const { RefCell::new(None) };
         /// The menu is open: changes wait for it to close, so rows don't move under the pointer.
         static OPEN: Cell<bool> = const { Cell::new(false) };
-        static PENDING: RefCell<Option<(Glance, Rows)>> = const { RefCell::new(None) };
+        static PENDING: RefCell<Option<(Glance, Rows, bool)>> = const { RefCell::new(None) };
     }
 
     define_class!(
@@ -258,8 +259,8 @@ mod platform {
             #[unsafe(method(menuDidClose:))]
             fn menu_did_close(&self, _menu: &NSMenu) {
                 OPEN.set(false);
-                if let Some((glance, rows)) = PENDING.take() {
-                    draw(self.mtm(), &glance, &rows);
+                if let Some((glance, rows, connected)) = PENDING.take() {
+                    draw(self.mtm(), &glance, &rows, connected);
                 }
             }
         }
@@ -295,19 +296,20 @@ mod platform {
         item
     }
 
-    pub fn show(glance: &Glance, rows: Rows) {
+    /// `connected`: false while the core is away, when the count can't be vouched for.
+    pub fn show(glance: &Glance, rows: Rows, connected: bool) {
         let Some(mtm) = MainThreadMarker::new() else {
             tracing::warn!("menu bar status off the main thread");
             return;
         };
         if OPEN.get() {
-            PENDING.set(Some((glance.clone(), rows)));
+            PENDING.set(Some((glance.clone(), rows, connected)));
             return;
         }
-        draw(mtm, glance, &rows);
+        draw(mtm, glance, &rows, connected);
     }
 
-    fn draw(mtm: MainThreadMarker, glance: &Glance, rows: &Rows) {
+    fn draw(mtm: MainThreadMarker, glance: &Glance, rows: &Rows, connected: bool) {
         let headline = rows.first().and_then(|r| r.as_ref()).map_or_else(|| super::summary(glance), |(text, _)| text.clone());
         ITEM.with_borrow_mut(|slot| {
             let item = slot.get_or_insert_with(|| {
@@ -322,12 +324,18 @@ mod platform {
             if let Some(button) = item.status.button(mtm) {
                 // As the phone's Live Activity shows it: the waiting count, orange, or grey at 0.
                 let waiting = glance.needs_you.len();
-                let title = if headline.starts_with("Reconnecting") { " –".to_owned() } else { format!(" {waiting}") };
+                let title = if connected { format!(" {waiting}") } else { " –".to_owned() };
                 let tint = if waiting > 0 { NSColor::systemOrangeColor() } else { NSColor::secondaryLabelColor() };
                 button.setImage(symbol("exclamationmark.bubble", &headline).as_deref());
                 button.setImagePosition(NSCellImagePosition::ImageLeading);
                 button.setContentTintColor(Some(&tint));
-                button.setTitle(&NSString::from_str(&title));
+                // The tint colours the symbol; the count gets the same colour itself, which a
+                // status bar button's plain title doesn't take from the tint.
+                let color: &AnyObject = &tint;
+                // SAFETY: NSForegroundColorAttributeName takes an NSColor.
+                let attributes = NSDictionary::from_slices(&[unsafe { NSForegroundColorAttributeName }], &[color]);
+                let title = unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &NSString::from_str(&title), Some(&attributes)) };
+                button.setAttributedTitle(&title);
                 button.setToolTip(Some(&NSString::from_str(&headline)));
             }
             item.menu.removeAllItems();
@@ -347,7 +355,7 @@ mod platform {
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
-    pub fn show(_glance: &super::Glance, _rows: super::Rows) {}
+    pub fn show(_glance: &super::Glance, _rows: super::Rows, _connected: bool) {}
 }
 
 #[cfg(test)]
