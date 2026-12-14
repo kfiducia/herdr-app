@@ -54,7 +54,8 @@ pub fn glance(list: &Value) -> Glance {
         let labels = t.get("labels").unwrap_or(&Value::Null);
         let muted = crate::push::muted(labels);
         let turn = t.get("turn").and_then(Value::as_u64).unwrap_or(0);
-        let ask = ask(labels, turn).filter(|_| word != Some("working"));
+        // The same rule the phone counts by (`asking`), so the two never disagree.
+        let ask = if asking(t) { ask(labels, turn) } else { None };
         let waiting = blocked(t);
         let name = name(t);
         let row = |what: &str, since: u64| Row {
