@@ -89,6 +89,14 @@ struct Ask {
     text: String,
 }
 
+/// An agent that asked for you with `herdr-ask` and still stands by it: on that turn and not at
+/// work again. The phone's Live Activity counts it as needing you too (`push::counts`).
+pub(crate) fn asking(t: &Value) -> bool {
+    let word = status_word(t.get("status").unwrap_or(&Value::Null)).as_str();
+    let turn = t.get("turn").and_then(Value::as_u64).unwrap_or(0);
+    word != Some("working") && ask(t.get("labels").unwrap_or(&Value::Null), turn).is_some()
+}
+
 /// `fleet.ask=<turn>|<epoch ms>|<kind>|<text>` while the terminal is still on that turn
 /// (fleet-spaces/ask.js `activeAsk`).
 fn ask(labels: &Value, turn: u64) -> Option<Ask> {
