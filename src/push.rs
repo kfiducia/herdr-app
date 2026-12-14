@@ -474,7 +474,7 @@ fn held_back(labels: &Value, state: &str, now: u64) -> Option<&'static str> {
     None
 }
 
-fn muted(labels: &Value) -> bool {
+pub(crate) fn muted(labels: &Value) -> bool {
     labels.get(MUTE_LABEL).and_then(Value::as_str) == Some("1")
 }
 
@@ -748,7 +748,7 @@ fn counts(list: &Value) -> Counts {
 /// error) on a turn nobody has looked at yet. Once a client shares `herdr.seen` for it, the
 /// turn decides, whatever the core's word (an idle agent with an unseen turn is done, a
 /// "done" one that was looked at is idle). Without the label, the core's "done" stands.
-fn finished_unseen(t: &Value, word: Option<&str>) -> bool {
+pub(crate) fn finished_unseen(t: &Value, word: Option<&str>) -> bool {
     let Some(word) = word.filter(|w| !matches!(*w, "working" | "blocked" | "error")) else { return false };
     let seen = t.pointer("/labels/herdr.seen").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
     match seen {
