@@ -901,6 +901,8 @@ impl AppWindow {
                     this.documents_watching = watching;
                     if watching { this.documents.entry(String::new()).or_default().connection(true, None, None); }
                     let changed = this.documents_updated(machines, vec![], window, cx);
+                    // The menu bar's status and the Dock's count follow the same feed (status_item.rs).
+                    if let Some(v) = &listed { crate::status_item::update(v); }
                     match listed {
                         Some(v) => this.terminals_listed(v, window, cx),
                         None => this.tend_terminals(false, window, cx),
