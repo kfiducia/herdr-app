@@ -106,6 +106,22 @@ fn prepare_wsl_check() -> Result<(), String> {
     Ok(())
 }
 
+/// Where the log goes when nobody reads stderr (started from the Dock or Finder, where it's
+/// /dev/null): `herdr-app.log` in the app's home, cut back to empty past 10 MB. Nil when stderr
+/// is a terminal (it stays there) or the file can't be opened.
+fn log_file() -> Option<std::fs::File> {
+    use std::io::IsTerminal;
+    if std::io::stderr().is_terminal() {
+        return None;
+    }
+    let path = mods::app_dir().join("herdr-app.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 10 * 1024 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    std::fs::create_dir_all(mods::app_dir()).ok()?;
+    std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(target_os = "macos")]
@@ -157,13 +173,15 @@ fn main() {
 
     #[cfg(target_os = "macos")]
     core_bin::fill_path();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("HERDR_APP_LOG")
-                // Keep gpui_shell=info for JS console logs (SCRIPT_TARGET = "gpui_shell::script").
-                .unwrap_or_else(|_| "warn,herdr_app=info,herdr_shell=info,gpui_shell=info".into()),
-        )
-        .init();
+    let log = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_env("HERDR_APP_LOG")
+            // Keep gpui_shell=info for JS console logs (SCRIPT_TARGET = "gpui_shell::script").
+            .unwrap_or_else(|_| "warn,herdr_app=info,herdr_shell=info,gpui_shell=info".into()),
+    );
+    match log_file() {
+        Some(file) => log.with_ansi(false).with_writer(std::sync::Mutex::new(file)).init(),
+        None => log.init(),
+    }
 
     update::leave_install_folder();
     // A first start sizes the app to the screen and the system's text size.
