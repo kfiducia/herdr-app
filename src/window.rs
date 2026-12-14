@@ -3103,19 +3103,26 @@ impl AppWindow {
         born.get(addr).is_some_and(|t| t.elapsed() < Duration::from_secs(5))
     }
 
-    /// Gives a running terminal without a pane (a sub-agent, say) one in the
-    /// shown space and focuses it; already in a pane: focuses that.
-    fn keep_terminal(&mut self, addr: &str, place: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
+    /// Gives a running terminal without a pane (a sub-agent, say) one in
+    /// `space` (default: the shown one) and focuses it; already in a pane:
+    /// focuses that.
+    fn keep_terminal(&mut self, addr: &str, place: &str, space: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
         if let Some(p) = self.model.pane_of(addr) {
             self.model.focus_pane(&p);
             return Ok(json!({ "pane": p }));
         }
         if !self.live.contains_key(addr) { return Err(format!("no running terminal {addr:?}")); }
         if self.changing_terminals.contains(addr) { return Err("This terminal already has a pane change in progress.".into()); }
-        let space = self.model.active_space().map(|p| p.id.clone()).ok_or("no space to keep it in")?;
+        let space = match space {
+            Some(id) => self.model.space(id).map(|p| p.id.clone()).ok_or_else(|| format!("no space {id:?}"))?,
+            None => self.model.active_space().map(|p| p.id.clone()).ok_or("no space to keep it in")?,
+        };
         let machine = self.machine_of(&space);
         if addr.split_once('/').map(|(m, _)| m) != machine.as_deref() {
             return Err("A terminal's pane must stay on its own machine.".into());
+        }
+        if matches!(place, "right" | "down") && self.model.active_space().map(|p| p.id.as_str()) != Some(space.as_str()) {
+            return Err("terminal.keep place \"right\"/\"down\" needs its space shown; omit space, or use place \"tab\".".into());
         }
         self.require_document(machine.as_deref())?;
         let target = matches!(place, "right" | "down").then(|| self.model.focused_pane()).flatten();
@@ -3666,7 +3673,7 @@ impl AppWindow {
                 self.answer(r);
             }
             "terminal.keep" => {
-                let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), window, cx);
+                let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), Self::arg(a, "space"), window, cx);
                 self.answer(r);
             }
             "terminal.park" => {

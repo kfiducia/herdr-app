@@ -134,12 +134,13 @@ Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the 
 
 ## `terminal.keep`
 
-Give a running terminal without a pane (a sub-agent) a pane: a new tab, or "right"/"down".
+Give a running terminal without a pane (a sub-agent) a pane: a new tab, or "right"/"down". space: an existing space's id (default: the shown one); it must be on the terminal's machine.
 
 | Argument | Required |
 |---|---|
 | `terminal` | yes |
 | `place` | no |
+| `space` | no |
 
 ## `terminal.park`
 
