@@ -57,10 +57,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Match release's glibc floor and native platform runners.
-          - { platform: linux-x86_64, runner: ubuntu-22.04 }
+          # Fork: macOS only, the one platform it ships for. Upstream also runs
+          # linux-x86_64 (ubuntu-22.04, which also runs the docs, Bun and packaging
+          # checks below) and windows-x86_64 (windows-2022); put them back before
+          # proposing changes upstream (yak HEB6).
           - { platform: macos-aarch64, runner: macos-15 }
-          - { platform: windows-x86_64, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
