@@ -1560,8 +1560,8 @@ All of it is in `herdr.d.ts`. In short:
   ignore it), e.g. `setBadge(blocked ? String(blocked) : null)`. The last call wins; `null` or `""`
   clears it. Until a mod shows text there, Herdr itself shows how many agents need you; the first
   non-empty call hands the badge to mods until the app quits.
-- Menu bar status (macOS): while Herdr runs, its item in the menu bar turns red with a count when
-  agents need you (blocked, or asking with a `fleet.ask` label on their current turn; muted ones
+- Menu bar status (macOS): while Herdr runs, its menu bar item shows how many agents need you,
+  orange, or grey at 0, as the phone's Live Activity does (blocked, or asking with a `fleet.ask` label on their current turn; muted ones
   never). Its menu lists them, then finished turns nobody has looked at; choosing one brings
   Herdr forward on that agent (`agent.focus`). It counts what this window's event feed sees and
   says "Reconnecting" (no count) while the core is away.

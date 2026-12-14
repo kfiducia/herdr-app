@@ -1,6 +1,6 @@
 //! Herdr's item in the macOS menu bar: what the agents need from you at a
 //! glance while another app is in front, as the phone's Live Activity shows
-//! it. The icon turns red with a count when an agent is waiting on you; its
+//! it. The icon carries the waiting count, orange, or grey at 0; its
 //! menu lists the waiting agents and the finished ones nobody has looked at,
 //! and choosing one brings Herdr forward on it (`agent.focus`). The Dock icon
 //! carries the same count, unless a mod has set the badge itself (`setBadge`).
@@ -320,17 +320,13 @@ mod platform {
                 Item { status, menu, target }
             });
             if let Some(button) = item.status.button(mtm) {
+                // As the phone's Live Activity shows it: the waiting count, orange, or grey at 0.
                 let waiting = glance.needs_you.len();
-                let (name, tint, title) = if waiting > 0 {
-                    ("exclamationmark.bubble.fill", Some(NSColor::systemRedColor()), format!(" {waiting}"))
-                } else if glance.working > 0 {
-                    ("ellipsis.bubble", None, String::new())
-                } else {
-                    ("bubble.left", None, String::new())
-                };
-                button.setImage(symbol(name, &headline).as_deref());
+                let title = if headline.starts_with("Reconnecting") { " –".to_owned() } else { format!(" {waiting}") };
+                let tint = if waiting > 0 { NSColor::systemOrangeColor() } else { NSColor::secondaryLabelColor() };
+                button.setImage(symbol("exclamationmark.bubble", &headline).as_deref());
                 button.setImagePosition(NSCellImagePosition::ImageLeading);
-                button.setContentTintColor(tint.as_deref());
+                button.setContentTintColor(Some(&tint));
                 button.setTitle(&NSString::from_str(&title));
                 button.setToolTip(Some(&NSString::from_str(&headline)));
             }
