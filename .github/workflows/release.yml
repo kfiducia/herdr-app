@@ -5,7 +5,7 @@
 # sees a version whose files aren't there yet.
 #
 # Caches: a tag's own cache is visible only to that tag, so tags restore
-# master's. Master keeps them warm by building (without publishing) when
+# main's. Main keeps them warm by building (without publishing) when
 # what the build depends on changes: Cargo.lock, the vendored crates, the
 # toolchain, this workflow. Let that run finish before tagging.
 #
@@ -16,7 +16,7 @@
 # Tests (the native screenshot test too) run only in ci.yml: a tag publishes
 # once ci.yml has passed for its commit.
 name: build and release
-# Master pushes only build (to keep the cache warm); tags publish.
+# Main pushes only build (to keep the cache warm); tags publish.
 run-name: ${{ github.ref_type == 'tag' && format('release {0}', github.ref_name) || format('build {0}', github.ref_name) }}
 
 on:
@@ -47,7 +47,7 @@ on:
 permissions:
   contents: read
 
-# Never cancel: a cancelled master build saves no cache, a cancelled tag no release.
+# Never cancel: a cancelled main build saves no cache, a cancelled tag no release.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -146,7 +146,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # ci.yml runs when the tagged commit reaches master; wait for its result.
+  # ci.yml runs when the tagged commit reaches main; wait for its result.
   # A newer push cancels it: rerun it and this job carries on.
   ci-passed:
     if: github.event_name == 'push' && github.ref_type == 'tag'

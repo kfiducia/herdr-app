@@ -88,7 +88,7 @@ git tag -s "v$version" -m "Herdr $version (fork)" "$commit"
 git push "$remote" "refs/tags/v$version"
 token=${GH_TOKEN:-$(gh auth token --user kfiducia)}
 # Since the last release: releases are cut from main itself, so a merge-base with it says nothing.
-notes=$(git log --format='- %s' "$(git describe --tags --abbrev=0 --match 'v*' "$commit^" 2>/dev/null || echo "$commit~1")..$commit")
+notes=$(git log --format='- %s' "$(git describe --tags --abbrev=0 --match 'v*-reuse.*' "$commit^" 2>/dev/null || echo "$commit~1")..$commit")
 # A draft until both files are up: installed builds only ever see a whole release.
 GH_TOKEN=$token gh release create "v$version" --repo "$repo" --verify-tag --draft \
   --title "Herdr $version" --notes "Fork build of Herdr: what it adds over upstream.
