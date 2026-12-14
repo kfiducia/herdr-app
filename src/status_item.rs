@@ -1,6 +1,7 @@
 //! Herdr's item in the macOS menu bar: what the agents need from you at a
 //! glance while another app is in front, as the phone's Live Activity shows
-//! it. The icon turns red with a count when an agent is waiting on you; its
+//! it: the ram, then each count that isn't 0 (need you orange, working blue,
+//! done green), or the ram alone and dimmed when all is quiet. Its
 //! menu lists the waiting agents and the finished ones nobody has looked at,
 //! and choosing one brings Herdr forward on it (`agent.focus`). The Dock icon
 //! carries the same count, unless a mod has set the badge itself (`setBadge`).
@@ -178,7 +179,7 @@ pub fn update(list: &Value) {
     });
     if changed {
         crate::badge::set_by_app((!glance.needs_you.is_empty()).then(|| glance.needs_you.len().to_string()).as_deref());
-        platform::show(&glance, menu(&glance));
+        platform::show(&glance, menu(&glance), true);
     }
 }
 
@@ -187,7 +188,7 @@ pub fn update(list: &Value) {
 pub fn disconnected() {
     SHOWN.set(None);
     crate::badge::set_by_app(None);
-    platform::show(&Glance::default(), vec![Some(("Reconnecting to herdr-core…".to_owned(), None))]);
+    platform::show(&Glance::default(), vec![Some(("Reconnecting to herdr-core…".to_owned(), None))], false);
 }
 
 /// The menu's rows (`menu`): `None` a separator, a row without a terminal a heading.
@@ -199,12 +200,13 @@ mod platform {
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
         NSApplication, NSCellImagePosition, NSColor, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
         NSVariableStatusItemLength,
     };
-    use objc2_foundation::NSString;
+    use objc2_app_kit::NSForegroundColorAttributeName;
+    use objc2_foundation::{NSAttributedString, NSData, NSDictionary, NSMutableAttributedString, NSSize, NSString};
     use serde_json::json;
 
     use super::{Glance, Rows};
@@ -219,7 +221,7 @@ mod platform {
         static ITEM: RefCell<Option<Item>> = const { RefCell::new(None) };
         /// The menu is open: changes wait for it to close, so rows don't move under the pointer.
         static OPEN: Cell<bool> = const { Cell::new(false) };
-        static PENDING: RefCell<Option<(Glance, Rows)>> = const { RefCell::new(None) };
+        static PENDING: RefCell<Option<(Glance, Rows, bool)>> = const { RefCell::new(None) };
     }
 
     define_class!(
@@ -258,8 +260,8 @@ mod platform {
             #[unsafe(method(menuDidClose:))]
             fn menu_did_close(&self, _menu: &NSMenu) {
                 OPEN.set(false);
-                if let Some((glance, rows)) = PENDING.take() {
-                    draw(self.mtm(), &glance, &rows);
+                if let Some((glance, rows, connected)) = PENDING.take() {
+                    draw(self.mtm(), &glance, &rows, connected);
                 }
             }
         }
@@ -270,9 +272,14 @@ mod platform {
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
 
-    fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
-        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), Some(&NSString::from_str(description)))?;
+    /// The ram's head from the app icon (distribution/macos/dmg/ram.svg, cropped), as a template
+    /// image so the menu bar colours it like its neighbours.
+    fn ram(description: &str) -> Option<Retained<NSImage>> {
+        static PDF: &[u8] = include_bytes!("../assets/icons/menubar-ram.pdf");
+        let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(PDF))?;
+        image.setSize(NSSize { width: 18.0, height: 16.0 });
         image.setTemplate(true);
+        image.setAccessibilityDescription(Some(&NSString::from_str(description)));
         Some(image)
     }
 
@@ -295,19 +302,20 @@ mod platform {
         item
     }
 
-    pub fn show(glance: &Glance, rows: Rows) {
+    /// `connected`: false while the core is away, when the count can't be vouched for.
+    pub fn show(glance: &Glance, rows: Rows, connected: bool) {
         let Some(mtm) = MainThreadMarker::new() else {
             tracing::warn!("menu bar status off the main thread");
             return;
         };
         if OPEN.get() {
-            PENDING.set(Some((glance.clone(), rows)));
+            PENDING.set(Some((glance.clone(), rows, connected)));
             return;
         }
-        draw(mtm, glance, &rows);
+        draw(mtm, glance, &rows, connected);
     }
 
-    fn draw(mtm: MainThreadMarker, glance: &Glance, rows: &Rows) {
+    fn draw(mtm: MainThreadMarker, glance: &Glance, rows: &Rows, connected: bool) {
         let headline = rows.first().and_then(|r| r.as_ref()).map_or_else(|| super::summary(glance), |(text, _)| text.clone());
         ITEM.with_borrow_mut(|slot| {
             let item = slot.get_or_insert_with(|| {
@@ -320,18 +328,30 @@ mod platform {
                 Item { status, menu, target }
             });
             if let Some(button) = item.status.button(mtm) {
-                let waiting = glance.needs_you.len();
-                let (name, tint, title) = if waiting > 0 {
-                    ("exclamationmark.bubble.fill", Some(NSColor::systemRedColor()), format!(" {waiting}"))
-                } else if glance.working > 0 {
-                    ("ellipsis.bubble", None, String::new())
-                } else {
-                    ("bubble.left", None, String::new())
-                };
-                button.setImage(symbol(name, &headline).as_deref());
+                // The ram, then each count that isn't 0 in the Live Activity's colours: need you
+                // orange, working blue, done green. All quiet (or no core): the ram alone, dimmed.
+                button.setImage(ram(&headline).as_deref());
                 button.setImagePosition(NSCellImagePosition::ImageLeading);
-                button.setContentTintColor(tint.as_deref());
-                button.setTitle(&NSString::from_str(&title));
+                button.setContentTintColor(None);
+                let counts = [
+                    (glance.needs_you.len(), NSColor::systemOrangeColor()),
+                    (glance.working as usize, NSColor::systemBlueColor()),
+                    (glance.done.len(), NSColor::systemGreenColor()),
+                ];
+                let title = NSMutableAttributedString::new();
+                if connected {
+                    for (n, color) in counts.iter().filter(|(n, _)| *n > 0) {
+                        let color: &AnyObject = color;
+                        // SAFETY: NSForegroundColorAttributeName takes an NSColor.
+                        let attributes = NSDictionary::from_slices(&[unsafe { NSForegroundColorAttributeName }], &[color]);
+                        let part = unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &NSString::from_str(&format!(" {n}")), Some(&attributes)) };
+                        title.appendAttributedString(&part);
+                    }
+                } else {
+                    title.appendAttributedString(&NSAttributedString::from_nsstring(&NSString::from_str(" –")));
+                }
+                button.setAppearsDisabled(!connected || counts.iter().all(|(n, _)| *n == 0));
+                button.setAttributedTitle(&title);
                 button.setToolTip(Some(&NSString::from_str(&headline)));
             }
             item.menu.removeAllItems();
@@ -351,7 +371,7 @@ mod platform {
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
-    pub fn show(_glance: &super::Glance, _rows: super::Rows) {}
+    pub fn show(_glance: &super::Glance, _rows: super::Rows, _connected: bool) {}
 }
 
 #[cfg(test)]
