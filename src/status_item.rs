@@ -146,7 +146,7 @@ pub fn summary(glance: &Glance) -> String {
 }
 
 /// What the menu shows, in order: `None` is a separator, a row without a terminal a heading.
-fn menu(glance: &Glance) -> Vec<Option<(String, Option<String>)>> {
+fn menu(glance: &Glance) -> Rows {
     let mut items = vec![Some((summary(glance), None))];
     for (heading, rows) in [("Needs you", &glance.needs_you), ("Done", &glance.done)] {
         if rows.is_empty() {
@@ -178,35 +178,48 @@ pub fn update(list: &Value) {
     });
     if changed {
         crate::badge::set_by_app((!glance.needs_you.is_empty()).then(|| glance.needs_you.len().to_string()).as_deref());
-        platform::show(&glance, &menu(&glance));
+        platform::show(&glance, menu(&glance));
     }
 }
 
+/// The core went away: say so instead of counts nobody can vouch for, until the next listing.
+/// Runs on the UI thread.
+pub fn disconnected() {
+    SHOWN.set(None);
+    crate::badge::set_by_app(None);
+    platform::show(&Glance::default(), vec![Some(("Reconnecting to herdr-core…".to_owned(), None))]);
+}
+
+/// The menu's rows (`menu`): `None` a separator, a row without a terminal a heading.
+type Rows = Vec<Option<(String, Option<String>)>>;
+
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, NSObject, Sel};
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
     use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
-        NSApplication, NSCellImagePosition, NSColor, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+        NSApplication, NSCellImagePosition, NSColor, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+        NSVariableStatusItemLength,
     };
     use objc2_foundation::NSString;
     use serde_json::json;
 
-    use super::Glance;
+    use super::{Glance, Rows};
 
     struct Item {
         status: Retained<NSStatusItem>,
         menu: Retained<NSMenu>,
         target: Retained<Target>,
-        /// Each row's terminal, by its menu item's tag.
-        terminals: Vec<String>,
     }
 
     thread_local! {
         static ITEM: RefCell<Option<Item>> = const { RefCell::new(None) };
+        /// The menu is open: changes wait for it to close, so rows don't move under the pointer.
+        static OPEN: Cell<bool> = const { Cell::new(false) };
+        static PENDING: RefCell<Option<(Glance, Rows)>> = const { RefCell::new(None) };
     }
 
     define_class!(
@@ -217,11 +230,10 @@ mod platform {
         struct Target;
 
         impl Target {
-            /// A row was chosen: bring Herdr forward on its agent.
+            /// A row was chosen: bring Herdr forward on its agent (the row's represented address).
             #[unsafe(method(open:))]
             fn open(&self, sender: &NSMenuItem) {
-                let tag = sender.tag();
-                let terminal = ITEM.with_borrow(|item| item.as_ref().and_then(|i| usize::try_from(tag).ok().and_then(|t| i.terminals.get(t).cloned())));
+                let terminal = sender.representedObject().and_then(|o| o.downcast_ref::<NSString>().map(|s| s.to_string()));
                 activate(self.mtm());
                 if let Some(terminal) = terminal {
                     crate::mods::request(crate::mods::Request::Run { name: "agent.focus".into(), args: json!({ "terminal": terminal }) });
@@ -232,6 +244,23 @@ mod platform {
             #[unsafe(method(front:))]
             fn front(&self, _sender: &NSMenuItem) {
                 activate(self.mtm());
+            }
+        }
+
+        unsafe impl NSObjectProtocol for Target {}
+
+        unsafe impl NSMenuDelegate for Target {
+            #[unsafe(method(menuWillOpen:))]
+            fn menu_will_open(&self, _menu: &NSMenu) {
+                OPEN.set(true);
+            }
+
+            #[unsafe(method(menuDidClose:))]
+            fn menu_did_close(&self, _menu: &NSMenu) {
+                OPEN.set(false);
+                if let Some((glance, rows)) = PENDING.take() {
+                    draw(self.mtm(), &glance, &rows);
+                }
             }
         }
     );
@@ -247,25 +276,39 @@ mod platform {
         Some(image)
     }
 
-    fn menu_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>, target: &Target, tag: isize) -> Retained<NSMenuItem> {
+    fn menu_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>, target: &Target, terminal: Option<&str>) -> Retained<NSMenuItem> {
         // SAFETY: the action is one of Target's methods, which take the sending item.
         let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), action, &NSString::from_str("")) };
         if action.is_some() {
-            // SAFETY: the target is kept alive in ITEM as long as the menu.
+            // SAFETY: the target is kept alive in ITEM, which is never cleared, as long as the menu.
             let target: &AnyObject = target;
             unsafe { item.setTarget(Some(target)) };
-            item.setTag(tag);
+            if let Some(terminal) = terminal {
+                let terminal = NSString::from_str(terminal);
+                let terminal: &AnyObject = &terminal;
+                // SAFETY: an NSString, which the item retains.
+                unsafe { item.setRepresentedObject(Some(terminal)) };
+            }
         } else {
             item.setEnabled(false);
         }
         item
     }
 
-    pub fn show(glance: &Glance, rows: &[Option<(String, Option<String>)>]) {
+    pub fn show(glance: &Glance, rows: Rows) {
         let Some(mtm) = MainThreadMarker::new() else {
             tracing::warn!("menu bar status off the main thread");
             return;
         };
+        if OPEN.get() {
+            PENDING.set(Some((glance.clone(), rows)));
+            return;
+        }
+        draw(mtm, glance, &rows);
+    }
+
+    fn draw(mtm: MainThreadMarker, glance: &Glance, rows: &Rows) {
+        let headline = rows.first().and_then(|r| r.as_ref()).map_or_else(|| super::summary(glance), |(text, _)| text.clone());
         ITEM.with_borrow_mut(|slot| {
             let item = slot.get_or_insert_with(|| {
                 let status = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -273,7 +316,8 @@ mod platform {
                 menu.setAutoenablesItems(false);
                 status.setMenu(Some(&menu));
                 let target: Retained<Target> = unsafe { msg_send![Target::alloc(mtm), init] };
-                Item { status, menu, target, terminals: Vec::new() }
+                menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+                Item { status, menu, target }
             });
             if let Some(button) = item.status.button(mtm) {
                 let waiting = glance.needs_you.len();
@@ -284,34 +328,30 @@ mod platform {
                 } else {
                     ("bubble.left", None, String::new())
                 };
-                button.setImage(symbol(name, &super::summary(glance)).as_deref());
+                button.setImage(symbol(name, &headline).as_deref());
                 button.setImagePosition(NSCellImagePosition::ImageLeading);
                 button.setContentTintColor(tint.as_deref());
                 button.setTitle(&NSString::from_str(&title));
-                button.setToolTip(Some(&NSString::from_str(&super::summary(glance))));
+                button.setToolTip(Some(&NSString::from_str(&headline)));
             }
             item.menu.removeAllItems();
-            item.terminals.clear();
             for row in rows {
                 let entry = match row {
                     None => NSMenuItem::separatorItem(mtm),
-                    Some((text, None)) => menu_item(mtm, text, None, &item.target, 0),
-                    Some((text, Some(terminal))) => {
-                        item.terminals.push(terminal.clone());
-                        menu_item(mtm, text, Some(sel!(open:)), &item.target, (item.terminals.len() - 1) as isize)
-                    }
+                    Some((text, None)) => menu_item(mtm, text, None, &item.target, None),
+                    Some((text, Some(terminal))) => menu_item(mtm, text, Some(sel!(open:)), &item.target, Some(terminal)),
                 };
                 item.menu.addItem(&entry);
             }
             item.menu.addItem(&NSMenuItem::separatorItem(mtm));
-            item.menu.addItem(&menu_item(mtm, "Show Herdr", Some(sel!(front:)), &item.target, 0));
+            item.menu.addItem(&menu_item(mtm, "Show Herdr", Some(sel!(front:)), &item.target, None));
         });
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
-    pub fn show(_glance: &super::Glance, _rows: &[Option<(String, Option<String>)>]) {}
+    pub fn show(_glance: &super::Glance, _rows: super::Rows) {}
 }
 
 #[cfg(test)]

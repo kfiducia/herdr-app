@@ -1558,12 +1558,13 @@ All of it is in `herdr.d.ts`. In short:
   title changes, not on every render.
 - App icon badge: `setBadge(text)` puts `text` on the app's Dock icon (macOS; other platforms
   ignore it), e.g. `setBadge(blocked ? String(blocked) : null)`. The last call wins; `null` or `""`
-  clears it. Until a mod calls it, Herdr itself shows how many agents need you there; the first
-  call hands the badge to mods until the app quits.
+  clears it. Until a mod shows text there, Herdr itself shows how many agents need you; the first
+  non-empty call hands the badge to mods until the app quits.
 - Menu bar status (macOS): while Herdr runs, its item in the menu bar turns red with a count when
   agents need you (blocked, or asking with a `fleet.ask` label on their current turn; muted ones
   never). Its menu lists them, then finished turns nobody has looked at; choosing one brings
-  Herdr forward on that agent (`agent.focus`). It counts what this window's event feed sees.
+  Herdr forward on that agent (`agent.focus`). It counts what this window's event feed sees and
+  says "Reconnecting" (no count) while the core is away.
 - `notify({ ..., action: { name, args } })`: the toast runs the command when clicked.
 - This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod
   sees it; setting re-renders all), `nextCommand()` (key commands for this

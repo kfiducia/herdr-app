@@ -14,9 +14,12 @@ thread_local! {
 }
 
 /// A mod's `setBadge`: shows `text` on the app icon; `None` or blank clears it.
-/// Runs on the UI thread.
+/// Only a mod that shows something takes the badge over: clearing it on start
+/// leaves the app's count. Runs on the UI thread.
 pub fn set(text: Option<&str>) {
-    MOD_SET.set(true);
+    if text.is_some_and(|t| !t.trim().is_empty()) {
+        MOD_SET.set(true);
+    }
     show(text);
 }
 
