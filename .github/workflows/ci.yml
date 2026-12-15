@@ -1,20 +1,20 @@
-# Build and test every supported platform; release.yml handles packaging.
+# Build and test the fork's platform (macOS; yak HEB6 restores the rest); release.yml handles packaging.
 #
-# Rust caches use one pinned toolchain and only master pushes save, so PR
+# Rust caches use one pinned toolchain and only main pushes save, so PR
 # caches can't evict the ones everybody restores. setup-zig caches separately.
 name: ci
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   # No paths-ignore here: CI is required to merge, so every PR needs it.
   pull_request:
 
 permissions:
   contents: read
 
-# A newer push cancels older runs, on a PR and on master: PRs were tested
-# before merging, so only master's newest commit needs a run.
+# A newer push cancels older runs, on a PR and on main: PRs were tested
+# before merging, so only main's newest commit needs a run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -28,7 +28,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "1"
   # Incremental state only bloats a cache: CI builds each commit once.
   CARGO_INCREMENTAL: "0"
-  SAVE_CACHES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+  SAVE_CACHES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   dependencies:
@@ -57,10 +57,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Match release's glibc floor and native platform runners.
-          - { platform: linux-x86_64, runner: ubuntu-22.04 }
+          # Fork: macOS only, the one platform it ships for. Upstream also runs
+          # linux-x86_64 (ubuntu-22.04, which also runs the docs, Bun and packaging
+          # checks below) and windows-x86_64 (windows-2022); put them back before
+          # proposing changes upstream (yak HEB6).
           - { platform: macos-aarch64, runner: macos-15 }
-          - { platform: windows-x86_64, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
@@ -186,7 +187,7 @@ jobs:
           bun test scripts/docs.test.ts
           bun scripts/docs.ts check
 
-  # Keep the required check name stable while requiring every platform and the dependency check.
+  # Keep the required check name stable while requiring every platform in the matrix and the dependency check.
   test:
     needs: [platform-tests, dependencies]
     if: always()

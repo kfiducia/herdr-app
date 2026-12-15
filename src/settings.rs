@@ -409,6 +409,9 @@ pub struct Person {
     /// Copy a mouse selection to the clipboard when the button is released.
     #[serde(skip_serializing_if = "is_true")]
     pub copy_on_select: bool,
+    /// Show letters typed into another machine's terminal before its echo arrives.
+    #[serde(skip_serializing_if = "is_true")]
+    pub local_echo: bool,
     /// A draggable scroll position thumb at a terminal pane's right edge.
     #[serde(skip_serializing_if = "is_true")]
     pub pane_scrollbars: bool,
@@ -420,6 +423,8 @@ pub struct Person {
     /// Light or dark: the system's, or one always.
     #[serde(skip_serializing_if = "Appearance::is_system")]
     pub appearance: Appearance,
+    #[serde(skip_serializing_if = "UpdateMode::is_auto")]
+    pub updates: UpdateMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<crate::layout::ThemeChoice>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -435,6 +440,21 @@ pub enum Appearance {
     System,
     Light,
     Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    #[default]
+    Auto,
+    Notify,
+    Off,
+}
+
+impl UpdateMode {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
 }
 
 impl Appearance {
@@ -484,10 +504,12 @@ impl Default for Person {
             telemetry: true,
             clipboard_write: true,
             copy_on_select: true,
+            local_echo: true,
             pane_scrollbars: true,
             minimum_contrast: 1.0,
             option_as_alt: OptionAsAlt::Auto,
             appearance: Appearance::System,
+            updates: UpdateMode::Auto,
             theme: None,
             colors: BTreeMap::new(),
             layouts: serde_json::Value::Null,
@@ -535,6 +557,7 @@ pub struct Settings {
     pub terminal_opacity: f32,
     pub clipboard_write: bool,
     pub copy_on_select: bool,
+    pub local_echo: bool,
     pub minimum_contrast: f32,
     pub option_as_alt: OptionAsAlt,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -553,12 +576,54 @@ pub struct Sounds {
     pub done: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
+    /// Quiet hours: no sounds between `from` and `to` (local time, "HH:MM",
+    /// wrapping past midnight). The corner notes still show.
+    #[serde(skip_serializing_if = "QuietHours::is_unset")]
+    pub quiet: QuietHours,
 }
 
 impl Default for Sounds {
     fn default() -> Self {
-        Sounds { enabled: true, done: None, blocked: None }
+        Sounds { enabled: true, done: None, blocked: None, quiet: QuietHours::default() }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuietHours {
+    pub enabled: bool,
+    pub from: String,
+    pub to: String,
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        QuietHours { enabled: false, from: "22:00".into(), to: "09:00".into() }
+    }
+}
+
+impl QuietHours {
+    fn is_unset(&self) -> bool {
+        *self == QuietHours::default()
+    }
+
+    /// Whether `minute` (minutes since local midnight) falls in the quiet window.
+    /// A window that ends before it starts wraps past midnight; equal ends or an
+    /// unreadable time mean no quiet hours.
+    pub fn covers(&self, minute: u32) -> bool {
+        let (Some(from), Some(to)) = (hhmm(&self.from), hhmm(&self.to)) else { return false };
+        if !self.enabled || from == to {
+            return false;
+        }
+        if from < to { (from..to).contains(&minute) } else { minute >= from || minute < to }
+    }
+}
+
+/// "22:00" → 1320. Hours 0–23, minutes 0–59, and "24:00" for midnight at a window's end.
+fn hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+    (h < 24 && m < 60 || h == 24 && m == 0).then_some(h * 60 + m)
 }
 
 impl Default for Settings {
@@ -586,6 +651,7 @@ impl Default for Settings {
             terminal_opacity: 1.0,
             clipboard_write: true,
             copy_on_select: true,
+            local_echo: true,
             minimum_contrast: 1.0,
             option_as_alt: OptionAsAlt::Auto,
             wsl: crate::wsl::active().map(str::to_owned),
@@ -633,6 +699,7 @@ impl Settings {
             sounds: person.sounds.clone(),
             clipboard_write: person.clipboard_write,
             copy_on_select: person.copy_on_select,
+            local_echo: person.local_echo,
             minimum_contrast: person.minimum_contrast,
             option_as_alt: person.option_as_alt,
             wsl: d.wsl,
@@ -777,11 +844,36 @@ fn parse_person(text: &str) -> Result<Person, String> {
 pub fn telemetry_setting(person: &Result<Person, String>) -> bool {
     match person {
         Ok(p) => p.telemetry,
-        Err(_) => {
-            let raw = std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-            raw.and_then(|v| v.get("telemetry").and_then(serde_json::Value::as_bool)).unwrap_or(true)
-        }
+        Err(_) => raw_setting("telemetry").unwrap_or(true),
     }
+}
+
+/// Honor an update choice even if another setting is invalid. Keep the current
+/// mode on reload if the update choice can't be read.
+pub fn updates_setting(person: &Result<Person, String>) -> Option<UpdateMode> {
+    match person {
+        Ok(person) => Some(person.updates),
+        Err(_) => read_updates_setting(&path()),
+    }
+}
+
+fn read_updates_setting(path: &std::path::Path) -> Option<UpdateMode> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(UpdateMode::Auto),
+        Err(_) => return None,
+    };
+    let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).ok()?;
+    match raw.get("updates") {
+        Some(value) => UpdateMode::deserialize(value).ok(),
+        None => Some(UpdateMode::Auto),
+    }
+}
+
+fn raw_setting<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
+    let text = std::fs::read_to_string(path()).ok()?;
+    let raw: serde_json::Value = serde_json::from_str(&text).ok()?;
+    T::deserialize(raw.get(key)?).ok()
 }
 
 pub fn write_person(person: &Person) -> std::io::Result<()> {
@@ -1044,6 +1136,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quiet_hours_wrap_past_midnight_and_stay_off_until_enabled() {
+        let at = |h: u32, m: u32| h * 60 + m;
+        let night = QuietHours { enabled: true, ..QuietHours::default() };
+        assert!(night.covers(at(22, 0)) && night.covers(at(23, 59)) && night.covers(at(0, 0)) && night.covers(at(8, 59)));
+        assert!(!night.covers(at(9, 0)) && !night.covers(at(12, 0)) && !night.covers(at(21, 59)));
+        assert!(!QuietHours::default().covers(at(23, 0)), "off by default");
+        let evening = QuietHours { enabled: true, from: "21:00".into(), to: "24:00".into() };
+        assert!(evening.covers(at(23, 59)) && evening.covers(at(21, 0)) && !evening.covers(at(0, 0)), "24:00 ends at midnight");
+        let lunch = QuietHours { enabled: true, from: "12:00".into(), to: "13:30".into() };
+        assert!(lunch.covers(at(12, 45)) && !lunch.covers(at(13, 30)) && !lunch.covers(at(11, 59)));
+        for (from, to) in [("10:00", "10:00"), ("25:00", "09:00"), ("22:00", "nine")] {
+            assert!(!QuietHours { enabled: true, from: from.into(), to: to.into() }.covers(at(23, 0)), "{from}-{to} is no window");
+        }
+        let read: Sounds = serde_json::from_str(r#"{"enabled": true, "quiet": {"enabled": true}}"#).unwrap();
+        assert_eq!((read.quiet.from.as_str(), read.quiet.to.as_str()), ("22:00", "09:00"), "times default when left out");
+        let written = serde_json::to_value(Sounds::default()).unwrap();
+        assert!(written.get("quiet").is_none(), "an untouched setting isn't written");
+    }
+
+    #[test]
+    fn reload_preserves_update_mode_when_settings_are_malformed() {
+        let root = crate::test_tmp().join(format!("herdr-settings-updates-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        assert_eq!(read_updates_setting(&path), Some(UpdateMode::Auto));
+        for (text, expected) in [
+            (r#"{"updates":"off",}"#, None),
+            (r#"{"updates":"invalid"}"#, None),
+            (r#"{"zoom":"bad","updates":"off"}"#, Some(UpdateMode::Off)),
+            (r#"{"zoom":"bad","updates":"notify"}"#, Some(UpdateMode::Notify)),
+            (r#"{"zoom":"bad"}"#, Some(UpdateMode::Auto)),
+            ("", None),
+            (" \n", None),
+        ] {
+            assert!(parse_person(text).is_err(), "{text:?}");
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(read_updates_setting(&path), expected, "{text:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn terminal_rtl_defaults_off_and_can_be_enabled() {
         let person: Person = serde_json::from_str("{}").unwrap();
         assert!(!Settings::compose(&person, &crate::layout::Look::default(), true).terminal_rtl);
@@ -1277,12 +1411,26 @@ mod tests {
     /// settings.json key.
     #[test]
     fn the_guide_explains_every_setting() {
-        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, appearance: Appearance::Light, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), layouts: serde_json::json!({"example":{"compact":true}}), ..Person::default() };
+        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, appearance: Appearance::Light, updates: UpdateMode::Off, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), layouts: serde_json::json!({"example":{"compact":true}}), ..Person::default() };
         let keys: Vec<String> = serde_json::to_value(&all).unwrap().as_object().unwrap().keys().cloned().collect();
         let guide = include_str!("../defaults/AGENTS.md");
         let section = guide.split("## The person").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or_default();
         let missing: Vec<&String> = keys.iter().filter(|k| !section.contains(&format!("`{k}`"))).collect();
         assert!(missing.is_empty(), "defaults/AGENTS.md (## The person) doesn't explain: {missing:?}");
+    }
+
+    #[test]
+    fn update_modes_round_trip_and_default_to_auto() {
+        let default = parse_person("{}").unwrap();
+        assert_eq!(default.updates, UpdateMode::Auto);
+        assert_eq!(serde_json::to_value(default).unwrap().get("updates"), None);
+        for (value, mode) in [("auto", UpdateMode::Auto), ("notify", UpdateMode::Notify), ("off", UpdateMode::Off)] {
+            let loaded = parse_person(&format!(r#"{{"updates":"{value}"}}"#)).unwrap();
+            assert_eq!(loaded.updates, mode);
+            let saved = serde_json::to_string(&loaded).unwrap();
+            assert_eq!(parse_person(&saved).unwrap().updates, mode);
+        }
+        assert!(parse_person(r#"{"updates":"weekly"}"#).is_err());
     }
 
     #[test]

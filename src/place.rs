@@ -54,8 +54,14 @@ fn uuid(d: &dyn gpui::PlatformDisplay) -> Option<String> {
 /// full screen as it was. Linux: always centered (Wayland doesn't let a window
 /// place itself, and X11 window managers shift it by their frame each time).
 pub fn initial(cx: &App) -> (WindowBounds, Option<DisplayId>) {
-    let Some(p) = NOW.with(|n| n.borrow().clone()) else {
-        return (WindowBounds::Windowed(Bounds::centered(None, size(px(FIRST.0), px(FIRST.1)), cx)), None);
+    open_at(NOW.with(|n| n.borrow().clone()).as_ref(), FIRST, cx)
+}
+
+/// How to open a window last seen at `p` (`initial`'s rules), or `first`
+/// centered when it was never seen. Extra windows keep theirs in windows.json.
+pub fn open_at(p: Option<&Place>, first: (f32, f32), cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let Some(p) = p else {
+        return (WindowBounds::Windowed(Bounds::centered(None, size(px(first.0), px(first.1)), cx)), None);
     };
     let [x, y, w, h] = p.bounds;
     let (w, h) = (w.max(480.0), h.max(320.0));
@@ -71,6 +77,20 @@ pub fn initial(cx: &App) -> (WindowBounds, Option<DisplayId>) {
         State::Fullscreen => WindowBounds::Fullscreen(bounds),
     };
     (wb, display.map(|d| d.id()))
+}
+
+/// Where a window is now, without noting it as the main window's place.
+pub fn of(window: &Window, cx: &App) -> Option<Place> {
+    let (state, b): (State, Bounds<Pixels>) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (State::Windowed, b),
+        WindowBounds::Maximized(b) => (State::Maximized, b),
+        WindowBounds::Fullscreen(b) => (State::Fullscreen, b),
+    };
+    (b.size.width > px(0.0)).then(|| Place {
+        state,
+        bounds: [f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)],
+        display: window.display(cx).and_then(|d| uuid(d.as_ref())),
+    })
 }
 
 /// Notes where the window is now; the place to write if it changed.

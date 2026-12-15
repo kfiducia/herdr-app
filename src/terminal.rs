@@ -2,6 +2,7 @@
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
 
 mod drag_paths;
+mod predict;
 
 use crate::hc::{Core, Stream};
 use crate::vt::{self, CursorShape, Rgb, Select, Vt};
@@ -39,7 +40,7 @@ fn output_turn(
             if ended || Instant::now() >= deadline { return None; }
             rx.try_recv().ok()?
         };
-        ended = !matches!(item, Stream::Data(_));
+        ended = matches!(item, Stream::Closed(_) | Stream::Lost);
         Some(item)
     })
 }
@@ -151,6 +152,9 @@ struct ProgramPadding {
 struct Grid {
     padding: Option<ProgramPadding>,
     vt: Vt,
+    fitted: (u16, u16),
+    size_control: bool,
+    leads: Option<bool>,
     core: Arc<Core>,
     channel: Option<u32>,
     attach_ready: bool,
@@ -186,6 +190,82 @@ struct Grid {
     painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>,
     /// Font size, cell size, cell font, bold weight, loaded fonts, `font_ligatures`, and `terminal_rtl` used to draw.
     painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool),
+    /// Another machine's terminal: its output crosses that machine's link.
+    remote: bool,
+    /// On screen now (the window says, `set_shown`).
+    shown: bool,
+    /// Waiting its turn to attach (`RemoteAttach`): shown meanwhile, it attaches at once.
+    queued: bool,
+    /// Typed keys the other machine hasn't echoed yet (`local_echo`), and what
+    /// of them the last paint drew.
+    predict: predict::Predict,
+    echo_drawn: Vec<(u16, u16, char)>,
+    /// Bytes read but not yet credited back: another machine's terminal off screen
+    /// returns no credit, so its output waits on that core instead of using the link.
+    owed: usize,
+}
+
+/// Credit owed at which an off-screen pane's core has (nearly) used its window
+/// (256 KB, herdr-core `wire::WINDOW`) and is holding output back for it.
+const STARVED: usize = 192 * 1024;
+
+/// What an off-screen remote pane does when it's shown again.
+#[derive(Debug, PartialEq)]
+enum OnShow {
+    Nothing,
+    /// Little was held back: let it through.
+    Credit(usize),
+    /// The core held output back (up to 4 MB): attach again with short history
+    /// instead of pulling the whole backlog over the link.
+    Reattach,
+}
+
+fn on_show(owed: usize) -> OnShow {
+    match owed {
+        0 => OnShow::Nothing,
+        n if n >= STARVED => OnShow::Reattach,
+        n => OnShow::Credit(n),
+    }
+}
+
+/// Off-screen remote attaches in flight at once.
+const REMOTE_ATTACHES: usize = 4;
+
+/// Whether an attach waits its turn (`RemoteAttach`): only another machine's terminal
+/// that's off screen. A shown pane never queues behind off-screen ones stuck on a dead
+/// machine, and this computer's never queue.
+fn takes_attach_turn(remote: bool, shown: bool) -> bool {
+    remote && !shown
+}
+
+/// A turn to attach another machine's terminal (`REMOTE_ATTACHES` at once); dropping it
+/// gives the turn back, so it goes with the attach and returns when that ends.
+struct RemoteAttach;
+
+impl RemoteAttach {
+    fn slots() -> &'static (async_channel::Sender<()>, async_channel::Receiver<()>) {
+        static SLOTS: std::sync::LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+            std::sync::LazyLock::new(|| async_channel::bounded(REMOTE_ATTACHES));
+        &SLOTS
+    }
+
+    async fn take() -> RemoteAttach {
+        let _ = Self::slots().0.send(()).await;
+        RemoteAttach
+    }
+}
+
+impl Drop for RemoteAttach {
+    fn drop(&mut self) {
+        let _ = Self::slots().1.try_recv();
+    }
+}
+
+/// Wait before another attach of a remote terminal after `failures` lost attempts in a
+/// row: 0.5 s, doubling, at most 30 s, so a slow or dropped link isn't hammered.
+fn reattach_backoff(failures: u32) -> Duration {
+    let ms = 500u64.saturating_mul(1u64 << failures.saturating_sub(1).min(16));
+    Duration::from_millis(ms.min(30_000))
 }
 
 pub struct TerminalView {
@@ -220,9 +300,11 @@ pub struct TerminalView {
     grid: Rc<RefCell<Grid>>,
     focus: FocusHandle,
     was_focused: bool,
+    focus_seen: bool,
+    pending_focus: bool,
     /// The window frame this terminal was last put on screen in (`FRAME`).
     shown_in: Cell<u64>,
-    /// When the person last typed here: output right after is shown at once.
+    /// When the person last typed or sent an active pointer event here.
     typed_at: Cell<Option<Instant>>,
     /// Scrolled this gesture, in lines, toward the next whole one.
     scrolled: Point<f32>,
@@ -236,9 +318,17 @@ pub struct TerminalView {
     pending_search_nav: Option<bool>,
     search_task: Option<Task<()>>,
     attach_deadline: Instant,
+    /// Remote attaches lost in a row, and when the next may start (`reattach_backoff`).
+    lost_attaches: u32,
+    next_attach: Option<Instant>,
+    /// The program's pid as the core last listed it (`note_pid`).
+    last_pid: Option<u64>,
     /// Last observed distance; output only publishes transitions to/from the end.
     published_from_bottom: Option<u64>,
     _render_hold: Option<(Instant, Task<()>)>,
+    /// Redraws once unconfirmed local echo would count as wrong, so it goes away
+    /// even if the other machine sends nothing.
+    _predict_expiry: Option<Task<()>>,
     _reader: Option<Task<()>>,
 }
 
@@ -294,12 +384,16 @@ impl Grid {
         }
     }
 
-    fn refresh_theme(&mut self, theme: &vt::Theme, cell: (u32, u32)) {
+    fn refresh_theme(&mut self, theme: &vt::Theme, cell: (u32, u32), preference: Option<(u16, u16)>) {
         self.vt.set_theme(theme.clone());
-        if let Some(chan) = self.channel
-            && let Some(facts) = display_update(&mut self.told_display, theme, cell)
-        {
-            self.core.facts(chan, &facts);
+        if let Some(chan) = self.channel {
+            let mut facts = display_update(&mut self.told_display, theme, cell);
+            if let Some((cols, rows)) = preference {
+                facts.get_or_insert_with(|| json!({}))["size"] = json!({"cols": cols, "rows": rows});
+            }
+            if let Some(facts) = facts {
+                self.core.facts(chan, &facts);
+            }
         }
     }
 
@@ -319,24 +413,47 @@ impl Grid {
         Some(frame)
     }
 
-    /// Sizes the screen to `cols` x `rows` of `cell` at `scale`; the program hears of a change.
     fn fit(&mut self, cols: u16, rows: u16, cell: Size<Pixels>, scale: f32) {
         self.cell = cell;
         self.scale = scale;
+        let changed = self.fitted != (cols, rows);
+        self.fitted = (cols, rows);
         let dev = device_cell(cell, scale);
-        // Before the size, so a program woken by it asks for the new cell.
-        self.refresh_theme(&vt::theme(), dev);
+        self.refresh_theme(&vt::theme(), dev, (self.size_control && changed).then_some(self.fitted));
         self.ready_to_attach();
-        if (cols, rows) == (self.vt.cols, self.vt.rows) && dev == self.vt_cell {
-            return;
+        if self.size_control {
+            if dev != self.vt_cell {
+                self.vt.set_cell_size(dev.0, dev.1);
+                self.vt_cell = dev;
+            }
+        } else if self.resize_vt(cols, rows) {
+            self.request_fit();
+            if let Some(ch) = self.channel {
+                self.core.automatic_input(ch, &self.vt.take_replies());
+            }
         }
-        self.vt.resize(cols, rows, dev.0, dev.1);
+    }
+
+    fn resize_vt(&mut self, cols: u16, rows: u16) -> bool {
+        let dev = device_cell(self.cell, self.scale);
+        if (cols, rows) == (self.vt.cols, self.vt.rows) && dev == self.vt_cell {
+            return false;
+        }
+        // Local echo guesses at cells of the old grid.
+        self.predict.reset();
         self.vt_cell = dev;
-        if let Some(chan) = self.channel {
-            self.core.resize(chan, cols, rows);
-            // Mode 2048 programs wait for this report, not SIGWINCH.
-            let replies = self.vt.take_replies();
-            self.core.automatic_input(chan, &replies);
+        self.vt.resize(cols, rows, dev.0, dev.1);
+        true
+    }
+
+    fn show_fit(&self) -> bool {
+        self.leads == Some(false) && (self.vt.cols, self.vt.rows) != self.fitted
+    }
+
+    fn request_fit(&self) {
+        if let Some(ch) = self.channel {
+            let (cols, rows) = self.fitted;
+            self.core.resize(ch, cols, rows);
         }
     }
 }
@@ -365,8 +482,16 @@ fn track_mouse_button(buttons: &mut Vec<MouseButton>, action: GhosttyMouseAction
 
 impl TerminalView {
     /// Waits for pane layout before replay, bounded so an unpainted view still attaches.
+    #[cfg(test)]
     pub fn attach(core: Arc<Core>, address: String, size_hint: (u16, u16), cx: &mut Context<Self>) -> Self {
-        let attach_deadline = cx.background_executor().now() + Duration::from_millis(100);
+        Self::attach_after(core, address, size_hint, Duration::from_millis(100), cx)
+    }
+
+    /// `attach`, waiting at most `wait` for layout: an off-screen pane is never laid
+    /// out, so this is when it attaches (the window staggers another machine's).
+    pub fn attach_after(core: Arc<Core>, address: String, size_hint: (u16, u16), wait: Duration, cx: &mut Context<Self>) -> Self {
+        let attach_deadline = cx.background_executor().now() + wait;
+        let remote = crate::hc::is_remote(&address);
         let mut view = TerminalView {
             address: address.clone(),
             title: address.clone(),
@@ -390,6 +515,9 @@ impl TerminalView {
             grid: Rc::new(RefCell::new(Grid {
                 padding: None,
                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
+                fitted: (size_hint.0.max(2), size_hint.1.max(1)),
+                size_control: core.supports_size_control(),
+                leads: None,
                 core: core.clone(),
                 channel: None,
                 attach_ready: false,
@@ -404,14 +532,22 @@ impl TerminalView {
                 hover: None,
                 link_spans: Vec::new(),
                 marked: None,
+                predict: predict::Predict::default(),
+                echo_drawn: Vec::new(),
                 cursor_at: None,
                 thumb: None,
                 track: None,
                 painted: Vec::new(),
                 painted_with: (0, Size::default(), font(""), 0, 0, false, false),
+                remote,
+                shown: true,
+                queued: false,
+                owed: 0,
             })),
             focus: cx.focus_handle(),
             was_focused: false,
+            focus_seen: false,
+            pending_focus: false,
             shown_in: Cell::new(0),
             typed_at: Cell::new(None),
             scrolled: point(0.0, 0.0),
@@ -422,8 +558,12 @@ impl TerminalView {
             pending_search_nav: None,
             search_task: None,
             attach_deadline,
+            lost_attaches: 0,
+            next_attach: None,
+            last_pid: None,
             published_from_bottom: None,
             _render_hold: None,
+            _predict_expiry: None,
             _reader: None,
         };
         view.connect(core, cx);
@@ -443,7 +583,100 @@ impl TerminalView {
 
     /// A kept terminal can restart without its core connection changing.
     pub fn reattach_if_needed(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
+        if self.lost && self.next_attach.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
         if self.lost || self.ended.is_some() { self.reattach(core, cx); }
+    }
+
+    /// The core lists the terminal's program (`pid`): a new one (it started again, or
+    /// its machine came back) is worth an attach now, whatever the backoff said.
+    pub fn note_pid(&mut self, pid: Option<u64>) {
+        if pid.is_some() && pid != self.last_pid {
+            self.next_attach = None;
+        }
+        self.last_pid = pid;
+    }
+
+    /// Drawn while marked off screen (the window missed telling it): counts as shown and
+    /// lets held-back output through. Only the flag and credit, never an attach, so this
+    /// can't loop with the window's own updates or skip the reattach backoff.
+    fn mark_drawn(&mut self, cx: &mut Context<Self>) {
+        let mut g = self.grid.borrow_mut();
+        if !g.remote || g.shown {
+            return;
+        }
+        g.shown = true;
+        // Waiting its turn: nothing attached yet, so attaching now can't loop.
+        if g.queued {
+            drop(g);
+            self.attach_now(cx);
+            return;
+        }
+        let owed = std::mem::take(&mut g.owed);
+        if owed > 0 && let Some(ch) = g.channel {
+            g.core.credit(ch, owed);
+        }
+    }
+
+    /// A queued attach starts again outside the queue (the pane is on screen). A live
+    /// channel here would be a stale flag: it's closed first, never left on the core.
+    fn attach_now(&mut self, cx: &mut Context<Self>) {
+        let mut g = self.grid.borrow_mut();
+        g.queued = false;
+        if let Some(ch) = g.channel.take() {
+            g.core.detach(ch);
+        }
+        let core = g.core.clone();
+        drop(g);
+        self.connect(core, cx);
+    }
+
+    /// The window says whether this pane is on screen. Another machine's terminal off
+    /// screen stops crediting its output (it waits on that core, which past 4 MB keeps
+    /// only a repaint), so visible panes and typing get the link.
+    ///
+    /// Trade-offs while held back: this view's title, bells, notices and what mods see of
+    /// its screen stop updating until it's shown (the core's own listing, status and
+    /// `terminal.read` don't depend on it). A pane that filled its window attaches afresh
+    /// when shown: local scrollback past the short replay and its kitty images are gone.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        let mut g = self.grid.borrow_mut();
+        if g.shown == shown {
+            return;
+        }
+        g.shown = shown;
+        // This computer's terminals don't cross a link: they behave as always.
+        if !shown || !g.remote {
+            return;
+        }
+        // Shown while waiting its turn to attach: attach now, outside the queue.
+        if g.queued {
+            drop(g);
+            self.attach_now(cx);
+            return;
+        }
+        // Just shown: a lost pane tries again now, not when its backoff ends.
+        if self.lost {
+            self.next_attach = None;
+            let core = g.core.clone();
+            drop(g);
+            self.reattach(core, cx);
+            return;
+        }
+        let owed = std::mem::take(&mut g.owed);
+        let Some(ch) = g.channel else { return };
+        match on_show(owed) {
+            OnShow::Nothing => {}
+            OnShow::Credit(n) => g.core.credit(ch, n),
+            OnShow::Reattach => {
+                g.core.detach(ch);
+                g.channel = None;
+                let core = g.core.clone();
+                drop(g);
+                self.connect(core, cx);
+            }
+        }
     }
 
     /// Attaches off the UI thread: a terminal on a machine still dialing can
@@ -452,10 +685,13 @@ impl TerminalView {
         self._render_hold = None;
         let fit_ready = {
             let mut g = self.grid.borrow_mut();
-            let (cols, rows) = (g.vt.cols, g.vt.rows);
+            g.leads = None;
+            g.size_control = core.supports_size_control();
+            let (cols, rows) = g.fitted;
             // The core repaints the whole screen (and history) on attach.
             let cell = device_cell(g.cell, g.scale);
             g.vt = Vt::new(cols, rows);
+            g.predict.reset();
             g.vt.resize(cols, rows, cell.0, cell.1);
             if self.search_open {
                 g.vt.start_search(&self.search_query);
@@ -464,6 +700,8 @@ impl TerminalView {
             g.told_display = None;
             g.core = core.clone();
             g.channel = None;
+            g.owed = 0;
+            g.queued = false;
             if g.attach_ready {
                 None
             } else {
@@ -488,14 +726,27 @@ impl TerminalView {
                     }
                 }).await;
             }
-            let Ok((cols, rows, facts)) = this.update(cx, |this, _| {
+            let Ok((cols, rows, facts, queue)) = this.update(cx, |this, _| {
                 let mut g = this.grid.borrow_mut();
                 g.ready_to_attach();
                 let cell = device_cell(g.cell, g.scale);
                 let facts = display_update(&mut g.told_display, &vt::theme(), cell).unwrap();
-                (g.vt.cols, g.vt.rows, facts)
+                (g.fitted.0, g.fitted.1, facts, takes_attach_turn(g.remote, g.shown))
             }) else { return };
-            let attached = cx.background_executor().spawn(async move { core.attach(&address, cols, rows, facts) }).await;
+            // Another machine's attaches take a turn: a dead machine with many tabs ties up
+            // at most REMOTE_ATTACHES background threads while each waits out its timeout.
+            let permit = if queue {
+                let _ = this.update(cx, |this, _| this.grid.borrow_mut().queued = true);
+                let permit = RemoteAttach::take().await;
+                let _ = this.update(cx, |this, _| this.grid.borrow_mut().queued = false);
+                Some(permit)
+            } else {
+                None
+            };
+            let attached = cx.background_executor().spawn(async move {
+                let _permit = permit;
+                core.attach(&address, cols, rows, facts, true)
+            }).await;
             let Ok(Some(rx)) = this.update(cx, |this, cx| this.attached(attached, (cols, rows), cx)) else {
                 return;
             };
@@ -533,9 +784,11 @@ impl TerminalView {
         match attached {
             Ok(attached) => {
                 self.lost = false;
+                self.lost_attaches = 0;
+                self.next_attach = None;
                 let mut g = self.grid.borrow_mut();
                 // Replay uses the size requested by attach, not a newer pane layout.
-                if (g.vt.cols, g.vt.rows) != attached_size {
+                if !attached.size_control && g.fitted != attached_size {
                     g.core.detach(attached.channel);
                     let core = g.core.clone();
                     drop(g);
@@ -543,9 +796,17 @@ impl TerminalView {
                     return None;
                 }
                 g.channel = Some(attached.channel);
-                // The theme or cell may have changed while the attach was in flight.
+                g.size_control = attached.size_control;
+                g.vt.set_core_size_reports(attached.size_control);
+                if !attached.size_control {
+                    g.resize_vt(attached_size.0, attached_size.1);
+                }
                 let cell = device_cell(g.cell, g.scale);
-                g.refresh_theme(&vt::theme(), cell);
+                let preference = (attached.size_control && g.fitted != attached_size).then_some(g.fitted);
+                g.refresh_theme(&vt::theme(), cell, preference);
+                if std::mem::take(&mut self.pending_focus) {
+                    g.core.focus(attached.channel, true);
+                }
                 drop(g);
                 if let Some(t) = attached.terminal.get("title").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
                     self.set_title(t, cx);
@@ -556,6 +817,11 @@ impl TerminalView {
             // Gone for good (removed, finished, unknown) versus a connection problem.
             Err(e) if crate::hc::error_kind(&e) == Some("unavailable") || format!("{e:#}").contains("lost the core") || format!("{e:#}").contains("no reply") => {
                 self.lost = true;
+                // Another machine's link may be slow or down: retry less and less often.
+                if self.grid.borrow().remote {
+                    self.lost_attaches = self.lost_attaches.saturating_add(1);
+                    self.next_attach = Some(Instant::now() + reattach_backoff(self.lost_attaches));
+                }
                 None
             }
             // It ended between being listed and being attached: its pane goes,
@@ -577,7 +843,7 @@ impl TerminalView {
     pub fn refresh_theme(&self) {
         let mut g = self.grid.borrow_mut();
         let cell = device_cell(g.cell, g.scale);
-        g.refresh_theme(&vt::theme(), cell);
+        g.refresh_theme(&vt::theme(), cell, None);
     }
 
     /// Its title as shown (see `shown_title`); news only when that changed.
@@ -634,6 +900,7 @@ impl TerminalView {
     /// Feeds relayed bytes in; returns false once the stream is over.
     fn ingest(&mut self, batch: impl IntoIterator<Item = Stream>, cx: &mut Context<Self>) -> bool {
         let mut open = true;
+        let mut size_changed = false;
         let title = {
             let mut g = self.grid.borrow_mut();
             for item in batch {
@@ -652,19 +919,37 @@ impl TerminalView {
                         #[cfg(not(target_os = "linux"))]
                         let _ = primary;
                         if let Some(ch) = g.channel {
-                            g.core.credit(ch, bytes.len());
+                            if g.remote && !g.shown {
+                                g.owed += bytes.len();
+                            } else {
+                                g.core.credit(ch, bytes.len());
+                            }
                             // What the core leaves to viewers (e.g. kitty graphics replies).
                             let replies = g.vt.take_replies();
                             g.core.automatic_input(ch, &replies);
                         }
                     }
+                    Stream::SizeControl { cols, rows, leads } if g.size_control && cols > 0 && rows > 0 => {
+                        size_changed |= g.leads != Some(leads);
+                        g.leads = Some(leads);
+                        size_changed |= g.resize_vt(cols, rows);
+                    }
+                    Stream::SizeControl { .. } => {}
+                    Stream::Closed(why) if why["reason"] == "size_control_lost" => {
+                        g.channel = None;
+                        self.lost = true;
+                        cx.notify();
+                        return false;
+                    }
                     Stream::Closed(why) => {
                         open = false;
                         g.channel = None;
+                        g.predict.reset();
                         self.ended = Some(why.get("reason").and_then(|r| r.as_str()).unwrap_or("ended").to_owned());
                     }
                     Stream::Lost => {
                         g.channel = None;
+                        g.predict.reset();
                         self.lost = true;
                         cx.notify();
                         return false;
@@ -698,14 +983,18 @@ impl TerminalView {
         // Output in a terminal nobody sees doesn't redraw the window; it's
         // drawn fresh when shown again. Nor does output that changed nothing
         // on screen (an agent spinning its title).
-        if self.on_screen_this_frame() && self.grid.borrow_mut().vt.shows_change() {
-            self.redraw_soon(cx);
+        if self.on_screen_this_frame() {
+            if size_changed {
+                cx.notify();
+            } else if self.grid.borrow_mut().vt.shows_change() {
+                self.redraw_soon(cx);
+            }
         }
         open
     }
 
     /// Output is drawn on a shared clock (~30 a second), so panes printing
-    /// out of step share window frames; right after typing, at once.
+    /// out of step share window frames; right after active input, at once.
     fn redraw_soon(&self, cx: &mut Context<Self>) {
         if self.typed_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
             cx.notify();
@@ -756,6 +1045,8 @@ impl TerminalView {
 
     /// A hidden pane cannot render its focus loss.
     pub fn blur(&mut self) {
+        self.focus_seen = true;
+        self.pending_focus = false;
         if self.was_focused {
             self.was_focused = false;
             let g = self.grid.borrow();
@@ -764,6 +1055,7 @@ impl TerminalView {
             }
         }
     }
+
 
     /// Sizes a terminal that isn't on screen as its pane would be (`AppWindow::fit_hidden_tabs`).
     pub fn fit(&self, cols: u16, rows: u16, cell: Size<Pixels>, scale: f32) {
@@ -775,12 +1067,42 @@ impl TerminalView {
     }
 
     fn send(&self, bytes: &[u8]) {
-        self.typed_at.set(Some(Instant::now()));
+        let now = Instant::now();
+        self.typed_at.set(Some(now));
         let mut g = self.grid.borrow_mut();
         if let Some(ch) = g.channel
             && !bytes.is_empty()
         {
+            if g.remote && crate::settings::get().local_echo {
+                g.predict.input(predict::key(bytes), now);
+            }
             g.vt.scroll_to_bottom();
+            g.core.input(ch, bytes);
+        }
+    }
+
+    /// After a key went to the program: draw its local echo now, and again when an
+    /// unconfirmed one would expire.
+    fn predicted(&mut self, cx: &mut Context<Self>) {
+        let expiry = {
+            let g = self.grid.borrow();
+            (!g.predict.is_empty()).then(|| g.predict.wrong_after() + Duration::from_millis(50))
+        };
+        let Some(expiry) = expiry else { return };
+        cx.notify();
+        self._predict_expiry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(expiry).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+    }
+
+    fn send_pointer_input(&self, g: &Grid, bytes: &[u8], interactive: bool) {
+        if let Some(ch) = g.channel
+            && !bytes.is_empty()
+        {
+            if interactive {
+                self.typed_at.set(Some(Instant::now()));
+            }
             g.core.input(ch, bytes);
         }
     }
@@ -1170,6 +1492,7 @@ impl TerminalView {
         let bytes = key_bytes_with_alt_override(&mut self.grid.borrow_mut().vt, ev, force_alt);
         if let Some(bytes) = bytes {
             self.send(&bytes);
+            self.predicted(cx);
             return true;
         }
         false
@@ -1187,9 +1510,7 @@ impl TerminalView {
         if g.vt.mouse_tracking() {
             let ((x, y), size) = mouse_at(&g, ev.position);
             let out = scroll_mouse_bytes(&mut g.vt, steps, ev.modifiers, x, y, size);
-            if let Some(ch) = g.channel {
-                g.core.input(ch, &out);
-            }
+            self.send_pointer_input(&g, &out, true);
         } else if n == 0 {
             return;
         } else if g.vt.alt_screen() {
@@ -1198,9 +1519,7 @@ impl TerminalView {
             for _ in 0..n {
                 out.extend(g.vt.encode_key(key, 0, 0, None, None));
             }
-            if let Some(ch) = g.channel {
-                g.core.input(ch, &out);
-            }
+            self.send_pointer_input(&g, &out, true);
         } else {
             g.vt.scroll_viewport(if up { -(n as isize) } else { n as isize });
         }
@@ -1278,9 +1597,8 @@ impl TerminalView {
         }
         let any = !g.buttons_down.is_empty();
         let bytes = g.vt.encode_mouse(action, b, mouse_mods(mods), x, y, size, any);
-        if let Some(ch) = g.channel {
-            g.core.input(ch, &bytes);
-        }
+        // Unpressed pointer motion keeps the normal output pacing.
+        self.send_pointer_input(&g, &bytes, action != GHOSTTY_MOUSE_ACTION_MOTION || button.is_some());
         true
     }
 
@@ -2755,6 +3073,37 @@ fn padding_runs(frame: &vt::Frame, base: Option<Rgb>, mut paint: impl FnMut(Grid
     }
 }
 
+fn paint_size_hatch(pane: Bounds<Pixels>, content: Bounds<Pixels>, window: &mut Window) {
+    let border = crate::settings::color("border");
+    let hatch = |bounds: Bounds<Pixels>, window: &mut Window| {
+        let mut path = PathBuilder::stroke(px(0.75));
+        let mut x = bounds.left() - bounds.size.height;
+        // Keep the diagonal phase constant across both clipped strips.
+        x -= px(f32::from(x + bounds.bottom() - pane.left() - pane.top()).rem_euclid(10.0));
+        while x < bounds.right() {
+            path.move_to(point(x, bounds.bottom()));
+            path.line_to(point(x + bounds.size.height, bounds.top()));
+            x += px(10.0);
+        }
+        if let Ok(path) = path.build() {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                window.paint_path(path, border.opacity(0.42));
+            });
+        }
+    };
+    if content.right() < pane.right() {
+        let unused = Bounds::from_corners(point(content.right(), pane.top()), point(pane.right(), content.bottom()));
+        hatch(unused, window);
+        window.paint_quad(fill(Bounds::new(unused.origin, size(px(1.0), unused.size.height)), border));
+    }
+    if content.bottom() < pane.bottom() {
+        let unused = Bounds::from_corners(point(pane.left(), content.bottom()), pane.bottom_right());
+        hatch(unused, window);
+        let edge_width = (content.size.width + px(1.0)).min(unused.size.width);
+        window.paint_quad(fill(Bounds::new(unused.origin, size(edge_width, px(1.0))), border));
+    }
+}
+
 fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) {
     #[derive(PartialEq)]
     enum ImageLayer {
@@ -2806,6 +3155,24 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
     let marked = g.marked.clone();
+    // Typed ahead of another machine's echo, checked against what it has drawn so far.
+    // Right-to-left rows reorder cells as drawn; predictions are placed by column, so not there.
+    let settings = crate::settings::get();
+    if !(g.remote && settings.local_echo) || settings.terminal_rtl {
+        g.predict.reset();
+    }
+    let scrolled_back = |vt: &Vt| {
+        let sb = vt.scrollbar();
+        sb.offset + sb.len < sb.total
+    };
+    let predicted = if g.predict.is_empty() || scrolled_back(&g.vt) {
+        Vec::new()
+    } else {
+        let cols = g.vt.cols;
+        let cell_text = |col: u16, row: u16| frame.rows.get(row as usize)?.get(col as usize).map(|c| c.text.clone());
+        g.predict.reconcile(frame.cursor_cell, cols, cell_text, Instant::now())
+    };
+    g.echo_drawn.clone_from(&predicted);
     drop(g);
 
     window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)));
@@ -3063,6 +3430,18 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
         let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
         window.paint_quad(fill(snap_box(underline), fg));
     }
+    // Local echo: the keys the other machine hasn't echoed yet, faintly underlined.
+    if let Some(&(x0, y0, _)) = predicted.first() {
+        let text: String = predicted.iter().map(|&(_, _, c)| c).collect();
+        let p = at(x0 as usize, y0 as usize);
+        let fg = hsla(vt::theme().fg);
+        let run = TextRun { len: text.len(), font: cell_font(false, false), color: fg, background_color: None, underline: None, strikethrough: None };
+        let line = window.text_system().shape_line(text.into(), px(crate::settings::font_size()), &[run], None);
+        window.paint_quad(fill(snap_box(Bounds::new(p, size(line.width, cell.height))), hsla(frame.bg)));
+        paint_cell_text(&line, p, metrics, window, cx);
+        let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
+        window.paint_quad(fill(snap_box(underline), fg.opacity(0.5)));
+    }
     {
         let mut g = grid.borrow_mut();
         g.cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(visual_column(x, y), y as usize), cell));
@@ -3123,6 +3502,7 @@ impl EntityInputHandler for TerminalView {
         // input methods type into the program as usual.
         if !self.find_field_focused(window, cx) {
             self.send(text.as_bytes());
+            self.predicted(cx);
         }
         cx.notify();
     }
@@ -3157,6 +3537,11 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Drawn means on screen: a remote pane the window forgot to mark shown would
+        // otherwise sit with its output held back.
+        if self.grid.borrow().remote && !self.grid.borrow().shown {
+            cx.defer_in(window, |this, _, cx| this.mark_drawn(cx));
+        }
         self.publish_scroll_if_changed(cx);
         crate::bench::count(&crate::bench::TERMINAL);
         let terminal_focused = self.focus.is_focused(window);
@@ -3169,13 +3554,20 @@ impl Render for TerminalView {
         // only installing the terminal's IME handler when its own focus handle
         // owns keyboard input.
         let focused = terminal_focused || search_focused;
+        let focus_seen = std::mem::replace(&mut self.focus_seen, true);
         if focused != self.was_focused {
             self.was_focused = focused;
             let g = self.grid.borrow();
-            if let Some(ch) = g.channel {
-                g.core.focus(ch, focused);
+            // Restoring the window's focus handle is passive.
+            if focus_seen || !g.size_control {
+                if let Some(ch) = g.channel {
+                    g.core.focus(ch, focused);
+                } else {
+                    self.pending_focus = focused;
+                }
             }
         }
+        let show_fit = self.grid.borrow().show_fit();
         let cell = cell_size(window);
         let hover = self.grid.borrow().hover;
         let found = match hover.filter(|_| link_mods(&window.modifiers())) {
@@ -3187,7 +3579,8 @@ impl Render for TerminalView {
         self.grid.borrow_mut().link_spans = spans.unwrap_or_default();
         let grid = self.grid.clone();
         let grid_paint = self.grid.clone();
-        let selection_view = cx.entity().downgrade();
+        let fit_view = cx.entity().downgrade();
+        let selection_view = fit_view.clone();
         let (input_focus, input_view) = (self.focus.clone(), cx.entity());
         let ended = self.ended.clone().or_else(|| self.lost.then(|| "reconnecting to core…".to_owned()));
         let search_input = self.search_open.then(|| self.search_input.clone()).flatten();
@@ -3249,11 +3642,8 @@ impl Render for TerminalView {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 this.focus.focus(window, cx);
-                let g = this.grid.borrow();
-                if let Some(ch) = g.channel {
-                    g.core.resize(ch, g.vt.cols, g.vt.rows);
-                }
-                drop(g);
+                this.grid.borrow().request_fit();
+                cx.notify();
                 if link_mods(&ev.modifiers) && this.click_link(ev.position, cx) { return; }
                 let mut g = this.grid.borrow_mut();
                 if let (Some(track), Some(thumb)) = (g.track, g.thumb)
@@ -3319,10 +3709,32 @@ impl Render for TerminalView {
                         let (cols, rows) = grid_size(bounds.size, cell);
                         let mut grid = grid.borrow_mut();
                         grid.fit(cols, rows, cell, window.scale_factor());
-                        grid.frame_for_padding()
+                        let foreign = grid.show_fit();
+                        if show_fit != foreign {
+                            let view = fit_view.clone();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                        let mut content = bounds;
+                        if foreign {
+                            let (pad_x, pad_y) = pad();
+                            if grid.vt.cols < cols {
+                                content.size.width = (cell.width * f32::from(grid.vt.cols) + px(2.0 * pad_x)).min(bounds.size.width);
+                            }
+                            if grid.vt.rows < rows {
+                                content.size.height = (cell.height * f32::from(grid.vt.rows) + px(2.0 * pad_y)).min(bounds.size.height);
+                            }
+                        }
+                        (grid.frame_for_padding(), content, foreign)
                     },
-                    move |bounds, frame, window, cx| {
-                        paint_grid(bounds, &grid_paint, focused, frame, window, cx);
+                    move |bounds, (frame, content, foreign), window, cx| {
+                        window.with_content_mask(Some(ContentMask { bounds: content }), |window| {
+                            paint_grid(content, &grid_paint, focused, frame, window, cx);
+                        });
+                        if foreign {
+                            paint_size_hatch(bounds, content, window);
+                        }
                         let view = selection_view.clone();
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture {
@@ -3387,6 +3799,53 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            .when(show_fit, |d| {
+                use crate::settings::color;
+                d.child(
+                    div()
+                        .absolute()
+                        .top(if search_input.is_some() { px(52.0) } else { px(8.0) })
+                        .left_2()
+                        .right_2()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .rounded_full()
+                                .py_1()
+                                .pl_2()
+                                .pr_1()
+                                .border_1()
+                                .border_color(color("border"))
+                                .bg(color("popover"))
+                                .shadow_md()
+                                .text_xs()
+                                .text_color(color("foreground"))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(div().flex_none().size(px(6.0)).rounded_full().bg(color("accent")))
+                                .child(div().min_w_0().truncate().child("Another client is controlling this pane"))
+                                .child(
+                                    div()
+                                        .id("fit-terminal")
+                                        .flex_none()
+                                        .rounded_full()
+                                        .px_2()
+                                        .bg(color("raised"))
+                                        .hover(|d| d.bg(color("hover")))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.focus.focus(window, cx);
+                                            this.grid.borrow().request_fit();
+                                        }))
+                                        .child("Click to fit"),
+                                ),
+                        ),
+                )
+            })
             .when_some(search_input, |d, input| {
                 d.child(
                     div()
@@ -3561,7 +4020,10 @@ mod tests {
 
         let (tx, rx) = async_channel::unbounded();
         let payload: Vec<u8> = (0..50_000).map(|n| n as u8).collect();
-        for chunk in payload.chunks(997) {
+        for (i, chunk) in payload.chunks(997).enumerate() {
+            if i == 1 {
+                tx.try_send(Stream::SizeControl { cols: 90, rows: 24, leads: true }).unwrap();
+            }
             tx.try_send(Stream::Data(chunk.to_vec())).unwrap();
         }
         tx.try_send(Stream::Closed(json!({"reason": "exited"}))).unwrap();
@@ -3584,6 +4046,8 @@ mod tests {
                         assert_eq!(received, payload);
                         ended = true;
                     }
+                    Stream::SizeControl { cols: 90, rows: 24, leads: true } => assert_eq!(received.len(), 997),
+                    Stream::SizeControl { .. } => panic!("unexpected geometry"),
                     Stream::Lost => panic!("unexpected lost connection"),
                 }
             }
@@ -3697,6 +4161,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn fit_and_claim_keep_the_stream_grid_until_the_core_confirms(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        use super::TerminalView;
+
+        let terminal = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (120, 40), cx));
+        let (_tx, stream) = async_channel::unbounded();
+        terminal.update(cx, |terminal, cx| {
+            terminal.fit(114, 30, size(px(8.), px(18.)), 1.);
+            let attached = crate::hc::Attached { channel: 7, stream, terminal: Value::Null, size_control: true };
+            assert!(terminal.attached(Ok(attached), (120, 40), cx).is_some());
+
+            terminal.ingest([super::Stream::SizeControl { cols: 88, rows: 24, leads: false }], cx);
+            assert!(terminal.grid.borrow().show_fit());
+            terminal.fit(110, 30, size(px(8.), px(18.)), 1.5);
+            terminal.grid.borrow().request_fit();
+            assert_eq!(terminal.dimensions(), (88, 24));
+            assert_eq!(terminal.grid.borrow().vt_cell, (12, 27));
+            assert!(terminal.grid.borrow().show_fit());
+
+            terminal.ingest([super::Stream::SizeControl { cols: 88, rows: 24, leads: true }], cx);
+            assert_eq!(terminal.dimensions(), (88, 24));
+            assert!(!terminal.grid.borrow().show_fit());
+            terminal.ingest([super::Stream::SizeControl { cols: 110, rows: 30, leads: true }], cx);
+            assert_eq!(terminal.dimensions(), (110, 30));
+        });
+    }
+
+    #[gpui::test]
     fn terminal_discards_replay_for_an_outdated_pane_size(cx: &mut gpui::TestAppContext) {
         use gpui::*;
 
@@ -3704,7 +4196,7 @@ mod tests {
         let (tx, rx) = async_channel::unbounded();
         terminal.update(cx, |terminal, cx| {
             terminal.fit(114, 30, size(px(8.), px(18.)), 1.);
-            let attached = crate::hc::Attached { channel: 7, stream: rx, terminal: json!({"title": "outdated replay"}) };
+            let attached = crate::hc::Attached { channel: 7, stream: rx, terminal: json!({"title": "outdated replay"}), size_control: false };
             assert!(terminal.attached(Ok(attached), (120, 40), cx).is_none());
             assert!(terminal.grid.borrow().channel.is_none());
             assert_ne!(terminal.title, "outdated replay");
@@ -3756,6 +4248,69 @@ mod tests {
             cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
             assert!(!root.read_with(cx, |root, cx| root.text.read(cx).selected_text()).is_empty());
         }
+    }
+
+    #[gpui::test]
+    fn keys_typed_into_a_slow_remote_terminal_show_before_their_echo(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+
+        struct Root(Entity<super::TerminalView>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+        cx.update(gpui_base::init);
+        let (root, cx) = cx.add_window_view(|_, cx| Root(cx.new(|cx| {
+            // A local test terminal standing in for another machine's (its attach needs a core).
+            let terminal = super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx);
+            terminal.grid.borrow_mut().remote = true;
+            terminal.grid.borrow_mut().vt.write(b"$ ");
+            terminal
+        })));
+        cx.run_until_parked();
+        root.update(cx, |root, cx| root.0.read(cx).grid.borrow_mut().channel = Some(1));
+        let key = |cx: &mut gpui::VisualTestContext, k: &str| root.update(cx, |root, cx| root.0.update(cx, |t, cx| t.send_key(k, cx).unwrap()));
+        let echo = |cx: &mut gpui::VisualTestContext, bytes: &[u8]| root.update(cx, |root, cx| root.0.update(cx, |t, cx| t.ingest_test_output(bytes, cx)));
+        let drawn = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            root.read_with(cx, |root, cx| root.0.read(cx).grid.borrow().echo_drawn.clone())
+        };
+        assert!(root.read_with(cx, |root, cx| root.0.read(cx).grid.borrow().remote));
+
+        key(cx, "l");
+        assert!(drawn(cx).is_empty(), "the first key of a run waits for its echo");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        echo(cx, b"l");
+        key(cx, "s");
+        key(cx, "space");
+        assert_eq!(drawn(cx), vec![(3, 0, 's'), (4, 0, ' ')], "later keys show at once, after the echoed 'l'");
+        echo(cx, b"s ");
+        assert!(drawn(cx).is_empty(), "echoed keys are the program's own drawing again");
+
+        // Enter ends the run: what follows (a password prompt) shows nothing until it echoes.
+        key(cx, "enter");
+        echo(cx, b"\r\nPassword: ");
+        key(cx, "x");
+        key(cx, "y");
+        assert!(drawn(cx).is_empty());
+
+        struct Restore(std::rc::Rc<crate::settings::Settings>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::settings::set((*self.0).clone());
+            }
+        }
+        let _restore = Restore(crate::settings::get());
+        let mut settings = (*crate::settings::get()).clone();
+        settings.local_echo = false;
+        crate::settings::set(settings);
+        echo(cx, b"\r\n$ ");
+        key(cx, "a");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        echo(cx, b"a");
+        key(cx, "b");
+        assert!(drawn(cx).is_empty(), "local_echo: false turns it off");
     }
 
     #[gpui::test]
@@ -4497,6 +5052,52 @@ mod tests {
         assert!(!cache.request(Some(second)));
         assert!(cache.request(None));
         assert!(cache.resolved.is_none());
+    }
+
+    #[gpui::test]
+    fn terminal_pointer_input_prioritizes_wheel_and_button_responses(cx: &mut gpui::TestAppContext) {
+        use super::*;
+
+        cx.update(gpui_base::init);
+        let (terminal, cx) = cx.add_window_view(|_, cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 20), cx));
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.grid.borrow_mut().channel = Some(7);
+            let pos = point(px(27.), px(27.));
+            let wheel = ScrollEvent {
+                position: pos,
+                delta: ScrollDelta::Lines(point(0., 4.)),
+                ..Default::default()
+            };
+            terminal.scroll(&wheel, window, cx);
+            assert!(terminal.typed_at.get().is_none(), "scrollback is local to the app");
+
+            terminal.grid.borrow_mut().vt.write(b"\x1b[?1049h");
+            terminal.scroll(&wheel, window, cx);
+            assert!(terminal.typed_at.replace(None).is_some(), "wheel sent arrow keys to the program");
+
+            terminal.grid.borrow_mut().vt.write(b"\x1b[?1003h\x1b[?1006h");
+            terminal.scroll(&wheel, window, cx);
+            assert!(terminal.typed_at.replace(None).is_some(), "wheel sent mouse input to the program");
+
+            let mods = Modifiers::default();
+            let left = Some(MouseButton::Left);
+            assert!(terminal.mouse(GHOSTTY_MOUSE_ACTION_MOTION, None, pos, mods));
+            assert!(terminal.typed_at.get().is_none(), "hover should keep normal output pacing");
+            assert!(terminal.mouse(GHOSTTY_MOUSE_ACTION_PRESS, left, pos, mods));
+            assert!(terminal.typed_at.replace(None).is_some());
+            let hover = point(px(36.), px(36.));
+            assert!(terminal.mouse(GHOSTTY_MOUSE_ACTION_MOTION, None, hover, mods));
+            assert!(terminal.typed_at.get().is_none(), "an earlier press should not turn hover into a drag");
+            let drag = point(px(45.), px(45.));
+            assert!(terminal.mouse(GHOSTTY_MOUSE_ACTION_MOTION, left, drag, mods));
+            assert!(terminal.typed_at.replace(None).is_some());
+            assert!(terminal.mouse(GHOSTTY_MOUSE_ACTION_RELEASE, left, drag, mods));
+            assert!(terminal.typed_at.replace(None).is_some());
+
+            terminal.grid.borrow_mut().channel = None;
+            terminal.scroll(&wheel, window, cx);
+            assert!(terminal.typed_at.get().is_none(), "a detached pane sends nothing");
+        });
     }
 
     #[test]
@@ -5303,6 +5904,36 @@ mod tests {
                 assert_eq!(wheels, [expected(64, false, 15), expected(66, false, 15)].concat(), "mode {mode}, modifiers {bits}");
             }
         }
+    }
+
+    #[test]
+    fn an_offscreen_remote_pane_shown_again_pays_back_a_little_or_attaches_afresh() {
+        use super::{on_show, OnShow, STARVED};
+        assert_eq!(on_show(0), OnShow::Nothing);
+        assert_eq!(on_show(4096), OnShow::Credit(4096));
+        assert_eq!(on_show(STARVED - 1), OnShow::Credit(STARVED - 1));
+        assert_eq!(on_show(STARVED), OnShow::Reattach, "the core is holding output back");
+        assert!(STARVED < 256 * 1024, "below the core's window, or a starved pane never qualifies");
+    }
+
+    #[test]
+    fn only_offscreen_remote_attaches_wait_their_turn() {
+        use super::takes_attach_turn;
+        assert!(takes_attach_turn(true, false), "another machine's, off screen");
+        assert!(!takes_attach_turn(true, true), "a shown pane never queues behind off-screen ones");
+        assert!(!takes_attach_turn(false, false) && !takes_attach_turn(false, true), "this computer's never queue");
+    }
+
+    #[test]
+    fn lost_remote_attaches_retry_less_and_less_often() {
+        use super::reattach_backoff;
+        use std::time::Duration;
+        assert_eq!(reattach_backoff(1), Duration::from_millis(500), "the first retry is as soon as today's tick");
+        assert_eq!(reattach_backoff(2), Duration::from_secs(1));
+        assert_eq!(reattach_backoff(4), Duration::from_secs(4));
+        assert_eq!(reattach_backoff(7), Duration::from_secs(30));
+        assert_eq!(reattach_backoff(u32::MAX), Duration::from_secs(30));
+        assert_eq!(reattach_backoff(0), Duration::from_millis(500));
     }
 
     #[test]

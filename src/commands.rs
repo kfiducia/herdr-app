@@ -38,15 +38,17 @@ pub const COMMANDS: &[Command] = &[
         "Make a tab in a space (default: the selected one; name default: none, so it's called by its number) with a terminal in folder (default: the focused terminal's), optionally an agent (argv) and its first message (task); or with a mod as its only pane (`mod`, its `props`: a file, a board). It is shown at once; focus false adds it last in its space and keeps the shown space and the target space's selected tab. With no space open, a person's new tab starts a space (as space.new)."),
     cmd("tab.close", &[opt("id"), opt("confirmed")], "Close a tab and end its terminals."),
     cmd("tab.rename", &[opt("id"), opt("name")], "Rename a tab (asks the person when no name; an empty name: called by its number again)."),
-    cmd("tab.move", &[opt("id"), opt("index"), opt("by")], "Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping."),
-    cmd("pane.split", &[req("direction"), opt("pane"), opt("argv"), opt("mod"), opt("props")], "Split a pane (default: the focused one) \"right\" or \"down\" with a new terminal, or with a mod (`mod`, its `props`) beside it."),
+    cmd("tab.move", &[opt("id"), opt("index"), opt("by"), opt("space")], "Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping. With space: into that space on the same machine (at index, default last), keeping its name, splits and running terminals; the shown tab is followed there, and a space left empty closes."),
+    cmd("pane.split", &[req("direction"), opt("pane"), opt("argv"), opt("mod"), opt("props"), opt("machine")], "Split a pane (default: the focused one) \"right\" or \"down\" with a new terminal, or with a mod (`mod`, its `props`) beside it. The terminal runs on the split pane's machine, or on `machine` (`hc machine ls`; empty string: this computer): another machine than the space's makes a mixed tab, its layout still kept by the space's machine."),
     cmd("pane.close", &[opt("pane")], "Close a pane and end its terminal."),
+    cmd("close.undo", &[opt("id")], "Take back a person's close of a pane, tab or space in the last 10 seconds (id: the one its toast names; default the latest): it comes back where it was, its terminals still running. Closes by scripts end their terminals at once."),
     cmd("terminal.open", &[opt("argv"), opt("folder"), opt("place"), opt("name")], "Start a terminal: as a new tab (place \"tab\", default), or \"right\"/\"down\" of the focused pane."),
     cmd("terminal.keep", &[req("terminal"), opt("place"), opt("space")],
         "Give a running terminal without a pane (a sub-agent) a pane: a new tab, or \"right\"/\"down\". space: an existing space's id (default: the shown one); it must be on the terminal's machine."),
     cmd("terminal.park", &[req("terminal")], "Take a terminal's pane away and disable core keep; it keeps running (a sub-agent shows under its parent again)."),
     cmd("terminal.right_click", &[req("to"), opt("terminal")], "Where right-clicks in a terminal (default: the focused one) go when its program takes the mouse: \"program\" or \"menu\" (Herdr's, the default). Shift+right-click is always the menu."),
     cmd("terminal.pin", &[req("terminal"), req("pinned")], "Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pins are kept with the terminal, so every Herdr client shows them, and end with it."),
+    cmd("terminal.mute", &[req("terminal"), req("muted")], "Mute a terminal's attention alerts (muted true) or let it ring again (false): no sound, toast, system notification or phone push when it finishes or needs you; its status, done dot and place in the lists stay. Kept with the terminal as the label herdr.mute=1, so every Herdr client honors it, and ends with it."),
     cmd("terminal.kill", &[req("terminal")], "End a terminal and its sub-agents. Spare branches whose first sub-agent has a pane or a herdr.space label. Core still applies parent-lifetime rules."),
     // What you see.
     cmd("space.select", &[opt("index"), opt("id")], "Show a space (by position or id)."),
@@ -91,6 +93,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("layout.reset", &[opt("name")], "Reset a shipped layout and its clicks (the old file is kept aside)."),
     cmd("mod.open", &[req("name")], "Toggle a mod as the overlay its mod.json describes; calling again closes it."),
     cmd("overlay.close", &[opt("id")], "Close an overlay (default: the top dialog or popup)."),
+    cmd("notification.show", &[req("title"), opt("body"), opt("level"), opt("icon"), opt("timeout"), opt("action"), opt("system"), opt("sound")],
+        "Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: \"done\" or \"blocked\"; default \"blocked\" for level error or warning, else \"done\"; false for none; off when settings turn sounds off, in quiet hours, or on a Mac that isn't the one used last) and, while Herdr is behind other apps, a system notification (system false: the toast only). level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id."),
     // The app.
     cmd("app.help", &[], "Toggle the keys dialog."),
     cmd("app.welcome", &[], "Show the welcome again."),
@@ -98,7 +102,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.feedback", &[opt("message"), opt("from")], "Draft feedback for the person to review and send (from: person or agent)."),
     cmd("app.palette", &[], "Toggle the command palette: every command by name, with its key; calling again closes it."),
     cmd("app.settings", &[opt("section")], "Open Settings. Sections are look, machines, alerts, updates, privacy, and keyboard (macOS only)."),
-    cmd("app.check_updates", &[], "Look for a newer Herdr and herdr-core now."),
+    cmd("app.check_updates", &[], "Look for a newer Herdr and herdr-core now, even when automatic checks are off."),
+    cmd("app.download_update", &[], "Download an available Herdr update and stage it for restart."),
     cmd("app.update_core", &[], "Update herdr-core to its latest release of this generation; terminals keep running."),
     cmd("app.reset", &[], "The escape hatch: set the shown layout and keys aside, back to the default screen."),
     cmd("app.theme", &[req("name")], "Use a theme (a preset or themes/<name>.json)."),
@@ -111,7 +116,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.hide", &[], "Hide the app (macOS)."),
     cmd("app.hide_others", &[], "Hide other apps (macOS)."),
     cmd("app.show_all", &[], "Show all apps (macOS)."),
-    cmd("window.close", &[], "Close the window (on Linux, quits)."),
+    cmd("window.new", &[opt("space"), opt("name"), opt("folder")], "Open another window showing one space: an existing one (space; one another window shows comes to the front instead), else a new space (name, folder, as space.new). A space is shown in one window at a time. Answers {window, space}."),
+    cmd("window.close", &[opt("window")], "Close a window: another window by id (`herdr-app status` lists them; its space goes back to the main window, its terminals keep running), by default the one the key was pressed in. The main window: on Linux, quits."),
     cmd("window.minimize", &[], "Minimize the window."),
     cmd("window.maximize", &[], "Maximize the window, or back."),
 ];
@@ -208,7 +214,7 @@ mod tests {
 
     #[test]
     fn malformed_targets_cannot_fall_back_to_the_current_work() {
-        for (name, arg) in [("tab.close", "id"), ("pane.close", "pane"), ("space.close", "id"), ("tab.new", "space"), ("terminal.show", "terminal"), ("pane.swap", "pane"), ("pane.swap", "target")] {
+        for (name, arg) in [("tab.close", "id"), ("pane.close", "pane"), ("space.close", "id"), ("tab.new", "space"), ("tab.move", "space"), ("terminal.show", "terminal"), ("pane.swap", "pane"), ("pane.swap", "target")] {
             let c = find(name).unwrap();
             for value in [json!(123), json!(false), json!([]), json!({"id": "target"})] {
                 let error = validate_args(c, &json!({arg: value})).unwrap_err();

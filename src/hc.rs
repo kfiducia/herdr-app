@@ -20,9 +20,11 @@ pub const RESIZE: u8 = 3;
 pub const FOCUS: u8 = 4;
 pub const FACTS: u8 = 5;
 pub const AUTOMATIC_INPUT: u8 = 6;
+const SIZE_CONTROL: u8 = 7;
 
 pub enum Stream {
     Data(Vec<u8>),
+    SizeControl { cols: u16, rows: u16, leads: bool },
     /// The core ended the stream; the payload says why (e.g. the program exited).
     Closed(Value),
     /// The connection to the core dropped. The program is most likely still
@@ -62,6 +64,8 @@ pub struct EventLines {
 pub struct Pushed {
     /// A layout document changed, or events were missed: read them again.
     pub docs: bool,
+    /// Which documents changed, by name; "" when it can't tell (events were missed).
+    pub doc_names: Vec<String>,
     pub terminals: bool,
 }
 
@@ -141,12 +145,14 @@ impl EventLines {
                     self.seq = p["seq"].as_u64().unwrap_or(self.seq);
                     self.resynced = true;
                     pushed.docs = true;
+                    pushed.doc_names.push(String::new());
                     pushed.terminals = true;
                 }
                 Some("event") if p["seq"].as_u64().is_none_or(|s| s > self.seq) => {
                     self.seq = p["seq"].as_u64().unwrap_or(self.seq);
                     if p["type"] == "doc" {
                         pushed.docs = true;
+                        pushed.doc_names.push(p["data"]["name"].as_str().unwrap_or_default().to_owned());
                     } else {
                         pushed.terminals |= self.apply(p);
                     }
@@ -231,6 +237,72 @@ struct Routes {
     streams: HashMap<u32, async_channel::Sender<Stream>>,
     /// Frames for a channel whose attach reply hasn't been handled yet.
     early: HashMap<u32, Vec<Stream>>,
+    /// Calls given up on (timed out): a late reply's viewer is closed, not left to fill `early`.
+    abandoned: HashSet<u64>,
+    /// Channels we sent CLOSE on: frames still in flight for them (until the core's
+    /// Closed) are dropped, not parked in `early` where nothing would ever read them.
+    closing: HashSet<u32>,
+}
+
+impl Routes {
+    /// A reply to any call given up on (not only attaches): when it opened a viewer (an
+    /// attach that answered after its timeout), drops what that viewer already sent and
+    /// returns its channel to close.
+    fn abandon_late(&mut self, id: u64, msg: &Value) -> Option<u32> {
+        if !self.abandoned.remove(&id) { return None; }
+        let ch = late_channel(msg)?;
+        self.forget(ch);
+        Some(ch)
+    }
+
+    /// We're closing `channel`: nothing reads it any more. Frames still on the wire are
+    /// dropped until the core's Closed, unless that already came (or the core is gone).
+    fn forget(&mut self, channel: u32) {
+        self.streams.remove(&channel);
+        self.automatic_input.remove(&channel);
+        let ended = self.early.remove(&channel).is_some_and(|items| items.iter().any(|item| matches!(item, Stream::Closed(_))));
+        if !self.closed && !ended {
+            self.closing.insert(channel);
+        }
+    }
+
+    /// Where the reader puts a pane's frame: its stream, `early` while its attach reply
+    /// is on the way, or nowhere for a channel we closed (until the core confirms).
+    fn route(&mut self, channel: u32, item: Stream) {
+        let closing = matches!(item, Stream::Closed(_));
+        if self.closing.contains(&channel) {
+            if closing { self.closing.remove(&channel); }
+            return;
+        }
+        match self.streams.get(&channel) {
+            Some(tx) => {
+                let _ = tx.try_send(item);
+            }
+            None => self.early.entry(channel).or_default().push(item),
+        }
+        if closing {
+            self.automatic_input.remove(&channel);
+            self.streams.remove(&channel);
+        }
+    }
+}
+
+/// A terminal on another machine (`machine/tN`); this computer's are bare `tN`.
+pub fn is_remote(address: &str) -> bool {
+    address.contains('/')
+}
+
+/// History lines replayed on attach. Another machine's arrive over its link (often slow,
+/// cellular, a plane): a shorter replay keeps opening a pane and reconnecting cheap.
+pub fn attach_history(address: &str) -> u32 {
+    if is_remote(address) { REMOTE_HISTORY } else { 2000 }
+}
+pub const REMOTE_HISTORY: u32 = 250;
+
+/// How long an attach may take: another machine's at least as long as the core waits for it
+/// (`machine_timeout`, 30 s by default), so a slow link isn't read as a lost one.
+pub fn attach_timeout(address: &str) -> Duration {
+    if is_remote(address) { Duration::from_secs(45) } else { Duration::from_secs(10) }
 }
 
 /// The supported core API generation; a generation change requires a matching app update.
@@ -310,9 +382,16 @@ pub struct Core {
 }
 
 pub struct Attached {
+    pub size_control: bool,
     pub channel: u32,
     pub stream: async_channel::Receiver<Stream>,
     pub terminal: Value,
+}
+
+/// The viewer channel a late, successful reply opened (an attach or subscribe).
+fn late_channel(msg: &Value) -> Option<u32> {
+    if msg.get("error").is_some() { return None; }
+    msg.get("result")?.get("channel")?.as_u64().and_then(|c| u32::try_from(c).ok()).filter(|c| *c != 0)
 }
 
 fn encode(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -429,6 +508,7 @@ impl Core {
 
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (lost_tx, lost) = async_channel::bounded::<()>(1);
+        let closer = writer.clone();
         let core = Arc::new(Core {
             hello: hello.get("result").cloned().unwrap_or(Value::Null),
             writer,
@@ -449,29 +529,27 @@ impl Core {
                             Some(e) => Err(e.clone()),
                             None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                         });
+                    } else if let Some(ch) = r.abandon_late(id, &msg) {
+                        let _ = closer.send(encode(ch, CLOSE, &[]));
                     }
                     continue;
                 }
                 let item = match kind {
                     DATA => Stream::Data(payload),
+                    SIZE_CONTROL if let [c0, c1, r0, r1, flags] = payload.as_slice() => Stream::SizeControl {
+                        cols: u16::from_le_bytes([*c0, *c1]),
+                        rows: u16::from_le_bytes([*r0, *r1]),
+                        leads: flags & 1 != 0,
+                    },
                     CLOSE => Stream::Closed(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
                     _ => continue,
                 };
-                let closing = matches!(item, Stream::Closed(_));
-                match r.streams.get(&channel) {
-                    Some(tx) => {
-                        let _ = tx.try_send(item);
-                    }
-                    None => r.early.entry(channel).or_default().push(item),
-                }
-                if closing {
-                    r.automatic_input.remove(&channel);
-                    r.streams.remove(&channel);
-                }
+                r.route(channel, item);
             }
             // The core went away: tell every pane, and fail calls still waiting.
             let mut r = routes.lock().unwrap();
             r.closed = true;
+            r.closing.clear();
             r.automatic_input.clear();
             for (_, tx) in r.streams.drain() {
                 let _ = tx.try_send(Stream::Lost);
@@ -511,7 +589,15 @@ impl Core {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(anyhow::Error::new(RpcError(e)).context(method.to_owned())),
             Err(_) => {
-                self.routes.lock().unwrap().replies.remove(&id);
+                let mut routes = self.routes.lock().unwrap();
+                // The reader answers under this lock: a reply that came in the gap is here now.
+                match rx.try_recv() {
+                    Ok(Ok(v)) => return Ok(v),
+                    Ok(Err(e)) => return Err(anyhow::Error::new(RpcError(e)).context(method.to_owned())),
+                    Err(_) => {}
+                }
+                routes.replies.remove(&id);
+                routes.abandoned.insert(id);
                 Err(anyhow!("{method}: no reply from core"))
             },
         }
@@ -547,22 +633,49 @@ impl Core {
         Ok((channel, rx, result))
     }
 
-    pub fn attach(&self, terminal: &str, cols: u16, rows: u16, display: Value) -> Result<Attached> {
-        let result = self.call(
-            "terminal.attach",
-            json!({"terminal": terminal, "cols": cols, "rows": rows, "history": 2000, "display": display}),
-        )?;
-        let channel = result["channel"].as_u64().ok_or_else(|| anyhow!("attach returned no channel"))? as u32;
+    pub fn supports_size_control(&self) -> bool {
+        self.hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == "size_control"))
+    }
+
+    pub fn attach(&self, terminal: &str, cols: u16, rows: u16, display: Value, resumed: bool) -> Result<Attached> {
+        let size_control = self.supports_size_control();
+        let mut params = json!({"terminal": terminal, "cols": cols, "rows": rows, "history": attach_history(terminal), "display": display});
+        if size_control {
+            params["size_control"] = true.into();
+            params["resumed"] = resumed.into();
+        }
+        let channel_of = |result: &Value| {
+            result["channel"].as_u64().map(|ch| ch as u32).ok_or_else(|| anyhow!("attach returned no channel"))
+        };
+        let timeout = attach_timeout(terminal);
+        let mut result = self.call_timeout("terminal.attach", params.clone(), timeout)?;
+        let mut channel = channel_of(&result)?;
+        if size_control && resumed && result["size_control"] != true {
+            // The fallback paint may use another viewer's grid. Claim before
+            // replay and keep a viewer attached while making the switch.
+            params["resumed"] = false.into();
+            params["size_control"] = false.into();
+            let active = self.call_timeout("terminal.attach", params.clone(), timeout);
+            self.detach(channel);
+            result = active?;
+            channel = channel_of(&result)?;
+        }
         let (tx, rx) = async_channel::unbounded();
         let mut r = self.routes.lock().unwrap();
+        // A channel number the core hands out again is live, whatever we closed before.
+        r.closing.remove(&channel);
+        let mut closed = r.closed;
         for item in r.early.remove(&channel).unwrap_or_default() {
+            closed |= matches!(item, Stream::Closed(_));
             let _ = tx.try_send(item);
         }
-        r.streams.insert(channel, tx);
-        if self.hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == "automatic_input")) && result["automatic_input"] == true {
+        if !closed {
+            r.streams.insert(channel, tx);
+        }
+        if !closed && self.hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == "automatic_input")) && result["automatic_input"] == true {
             r.automatic_input.insert(channel);
         }
-        Ok(Attached { channel, stream: rx, terminal: result["terminal"].clone() })
+        Ok(Attached { channel, stream: rx, terminal: result["terminal"].clone(), size_control: params["size_control"] == true && result["size_control"] == true })
     }
 
     pub fn input(&self, channel: u32, bytes: &[u8]) {
@@ -600,10 +713,7 @@ impl Core {
     }
 
     pub fn detach(&self, channel: u32) {
-        let mut routes = self.routes.lock().unwrap();
-        routes.streams.remove(&channel);
-        routes.automatic_input.remove(&channel);
-        drop(routes);
+        self.routes.lock().unwrap().forget(channel);
         self.send(channel, CLOSE, &[]);
     }
 }
@@ -636,9 +746,101 @@ pub fn offline() -> Arc<Core> {
     })
 }
 
+/// A core that answers every call with `{}` and keeps each request it got
+/// (`{method, params, ...}`), in order, for tests that check what was sent.
+#[cfg(test)]
+pub fn recording() -> (Arc<Core>, Arc<Mutex<Vec<Value>>>) {
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
+    let routes = Arc::new(Mutex::new(Routes::default()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (answer, got) = (routes.clone(), seen.clone());
+    std::thread::spawn(move || {
+        for frame in frames {
+            let Some(req) = frame.get(HEADER..).and_then(|b| serde_json::from_slice::<Value>(b).ok()) else { continue };
+            let id = req["id"].as_u64();
+            got.lock().unwrap().push(req);
+            if let Some(tx) = id.and_then(|id| answer.lock().unwrap().replies.remove(&id)) {
+                let _ = tx.send(Ok(json!({})));
+            }
+        }
+    });
+    let (lost_tx, lost) = async_channel::bounded(1);
+    std::mem::forget(lost_tx);
+    let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let core = Arc::new(Core { hello: Value::Null, writer, routes, next_id: AtomicU64::new(1), child: Mutex::new(child), lost });
+    (core, seen)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_machines_terminals_attach_lighter_and_wait_longer() {
+        assert_eq!(attach_history("t2g"), 2000);
+        assert_eq!(attach_history("studio/t1d"), REMOTE_HISTORY);
+        assert_eq!(attach_timeout("t2g"), Duration::from_secs(10));
+        assert!(attach_timeout("studio/t1d") >= Duration::from_secs(30), "at least the core's machine_timeout");
+    }
+
+    #[test]
+    fn a_late_attach_reply_names_the_viewer_to_close() {
+        assert_eq!(late_channel(&json!({"id": 4, "result": {"channel": 9, "terminal": {}}})), Some(9));
+        assert_eq!(late_channel(&json!({"id": 4, "result": {"ok": true}})), None);
+        assert_eq!(late_channel(&json!({"id": 4, "error": {"message": "x"}})), None);
+        assert_eq!(late_channel(&json!({"id": 4, "result": {"channel": 0}})), None, "channel 0 is the control channel");
+    }
+
+    #[test]
+    fn a_call_given_up_on_closes_its_late_viewer_and_drops_its_frames() {
+        let (writer, frames) = mpsc::channel();
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        let (_lost_tx, lost) = async_channel::bounded(1);
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let core = Core { hello: Value::Null, writer, routes: routes.clone(), next_id: AtomicU64::new(1), child: Mutex::new(child), lost };
+        assert!(core.call_timeout("terminal.attach", json!({}), Duration::from_millis(1)).is_err());
+        let sent = frames.recv().unwrap();
+        let id = serde_json::from_slice::<Value>(&sent[HEADER..]).unwrap()["id"].as_u64().unwrap();
+        assert!(routes.lock().unwrap().abandoned.contains(&id));
+        // The viewer's first frames beat its reply: they wait in `early`.
+        routes.lock().unwrap().early.insert(9, vec![Stream::Data(b"x".to_vec())]);
+        let mut r = routes.lock().unwrap();
+        assert!(r.replies.is_empty(), "the reply has no waiter");
+        assert_eq!(r.abandon_late(id, &json!({"id": id, "result": {"channel": 9}})), Some(9));
+        assert!(r.early.is_empty() && r.abandoned.is_empty());
+        assert_eq!(r.abandon_late(id, &json!({"id": id, "result": {"channel": 9}})), None, "only once");
+        assert_eq!(r.abandon_late(77, &json!({"id": 77, "result": {"channel": 3}})), None, "not a call we gave up on");
+    }
+
+    #[test]
+    fn frames_after_we_close_a_channel_are_dropped_until_the_core_confirms() {
+        let mut r = Routes::default();
+        let (tx, rx) = async_channel::unbounded();
+        r.streams.insert(5, tx);
+        r.forget(5);
+        // In flight when we sent CLOSE: dropped, not parked in `early`.
+        r.route(5, Stream::Data(b"late".to_vec()));
+        r.route(5, Stream::Data(b"later".to_vec()));
+        assert!(r.early.is_empty() && rx.is_empty());
+        // The core's Closed ends it; the channel is forgotten entirely.
+        r.route(5, Stream::Closed(Value::Null));
+        assert!(r.closing.is_empty() && r.early.is_empty() && r.streams.is_empty());
+        // An attach that hasn't been answered yet still collects its first frames.
+        r.route(6, Stream::Data(b"first".to_vec()));
+        assert_eq!(r.early.get(&6).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_late_attach_reply_closes_its_viewer_and_drops_its_later_frames() {
+        let mut r = Routes::default();
+        r.abandoned.insert(4);
+        r.route(9, Stream::Data(b"before the reply".to_vec()));
+        assert_eq!(r.abandon_late(4, &json!({"id": 4, "result": {"channel": 9}})), Some(9));
+        r.route(9, Stream::Data(b"after the reply".to_vec()));
+        assert!(r.early.is_empty(), "nothing parked for a viewer nobody reads");
+        r.route(9, Stream::Closed(Value::Null));
+        assert!(r.closing.is_empty());
+    }
 
     #[test]
     fn startup_errors_keep_the_cores_message_and_recovery_hint() {
@@ -820,6 +1022,46 @@ mod tests {
     }
 
     #[test]
+    fn an_older_relay_path_gets_an_active_attach_before_its_paint_is_drawn() {
+        let (writer, frames) = mpsc::channel();
+        let (_lost_tx, lost) = async_channel::bounded(1);
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        let core = Core {
+            hello: json!({"features": ["size_control"]}), writer, routes: routes.clone(),
+            next_id: AtomicU64::new(1), child: Mutex::new(child), lost,
+        };
+        let peer = std::thread::spawn(move || {
+            let request = || {
+                let frame = frames.recv_timeout(Duration::from_secs(1)).unwrap();
+                serde_json::from_slice::<Value>(&frame[HEADER..]).unwrap()
+            };
+            let first = request();
+            assert_eq!(first["params"]["resumed"], true);
+            assert_eq!(first["params"]["size_control"], true);
+            let reply = |request: Value, channel, paint: &[u8]| {
+                let mut routes = routes.lock().unwrap();
+                routes.early.insert(channel, vec![Stream::Data(paint.to_vec())]);
+                routes.replies.remove(&request["id"].as_u64().unwrap()).unwrap()
+                    .send(Ok(json!({"channel": channel, "size_control": false}))).unwrap();
+            };
+            reply(first, 7, b"wrong grid");
+            let second = request();
+            assert_eq!(second["params"]["resumed"], false);
+            assert_eq!(second["params"]["size_control"], false);
+            assert_eq!(second["params"]["cols"], 120);
+            assert_eq!(second["params"]["rows"], 40);
+            reply(second, 8, b"fitted grid");
+            assert_eq!(frames.recv_timeout(Duration::from_secs(1)).unwrap(), encode(7, CLOSE, &[]));
+        });
+        let attached = core.attach("older/t1", 120, 40, json!({}), true).unwrap();
+        assert!(!attached.size_control);
+        assert_eq!(attached.channel, 8);
+        assert!(matches!(attached.stream.try_recv(), Ok(Stream::Data(bytes)) if bytes == b"fitted grid"));
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn replies_are_tagged_only_on_capable_attach_channels() {
         let (writer, frames) = mpsc::channel();
         let (_lost_tx, lost) = async_channel::bounded(1);
@@ -858,13 +1100,15 @@ mod tests {
         );
         let result = core.call("terminal.run", json!({"argv": ["sh", "-c", program]})).unwrap();
         let t = result["address"].as_str().unwrap();
-        let idle = core.attach(t, 80, 24, json!({})).unwrap();
-        let leader = core.attach(t, 100, 30, json!({})).unwrap();
+        let idle = core.attach(t, 80, 24, json!({}), false).unwrap();
+        let leader = core.attach(t, 100, 30, json!({}), false).unwrap();
         let capable = core.routes.lock().unwrap().automatic_input.contains(&idle.channel);
         let mut idle_vt = crate::vt::Vt::new(80, 24);
         let mut leader_vt = crate::vt::Vt::new(100, 30);
         idle_vt.resize(80, 24, 10, 20);
         leader_vt.resize(100, 30, 10, 20);
+        idle_vt.set_core_size_reports(idle.size_control);
+        leader_vt.set_core_size_reports(leader.size_control);
         for round in 0..3 {
             std::fs::write(root.join(format!("query{round}")), "").unwrap();
             for (name, viewer, vt, expected) in [
@@ -881,6 +1125,7 @@ mod tests {
                             core.credit(viewer.channel, bytes.len());
                             replies.extend(vt.take_replies());
                         }
+                        Ok(Stream::SizeControl { cols, rows, .. }) => vt.resize(cols, rows, 10, 20),
                         Ok(_) => panic!("viewer disconnected"),
                         Err(_) => std::thread::sleep(Duration::from_millis(10)),
                     }

@@ -49,8 +49,9 @@ export function pickFolder(options?: { prompt?: string }): Promise<string | null
 export function pickFiles(options?: { prompt?: string; multiple?: boolean }): Promise<string[] | null>;
 
 /** Plays "done" or "blocked" (the attention sounds, or the files settings.json names), or an MP3
- *  file (absolute, or relative to ~/.config/herdr-app). */
-export function playSound(sound: string): null;
+ *  file (absolute, or relative to ~/.config/herdr-app). Silent during quiet hours
+ *  (settings.json `sounds.quiet`) unless `always` is set: a sound the person asked to hear. */
+export function playSound(sound: string, options?: { always?: boolean }): null;
 
 /**
  * Runs a command, the same ones keys.json binds (`herdr-app commands` lists them all with their
@@ -63,12 +64,13 @@ export function playSound(sound: string): null;
  *   space.move {id, index}, space.select {index | id}, space.next, space.prev.
  * Tabs: tab.new {name?, space?, folder?, argv?, task?, focus?} (argv: an agent, task: its first message)
  *   or {name?, space?, mod, props?, focus?} (a tab whose only pane is a mod),
- *   tab.close {id?}, tab.rename {id?, name}, tab.move {id?, index | by} (by: -1 left, 1 right, wrapping), tab.select {index | id},
+ *   tab.close {id?}, tab.rename {id?, name}, tab.move {id?, index | by} (by: -1 left, 1 right, wrapping)
+ *   or {id?, space, index?} (into another space on the same machine, with its splits and terminals), tab.select {index | id},
  *   tab.next, tab.prev.
  * New spaces and tabs take focus by default. Boolean focus: false keeps the shown
  * space, selected tab and keyboard focus; background tabs are appended in creation order.
  * With no space shown, a new space is shown even with focus: false.
- * Panes: pane.split {direction: "right" | "down", pane?}, pane.close {pane?}, pane.zoom {pane?}, pane.rename {pane?, name},
+ * Panes: pane.split {direction: "right" | "down", pane?, machine?}, pane.close {pane?}, pane.zoom {pane?}, pane.rename {pane?, name},
  *   pane.resize {direction, pane?, px?},
  *   pane.focus {pane | terminal}, pane.go {direction}, pane.swap {pane?, direction | target}.
  *   Pane menus get target { pane, terminal }.
@@ -147,6 +149,8 @@ export interface SpaceInfo {
   branch: string | null;
   /** The shown space. */
   active: boolean;
+  /** The other window showing it (`window.new`); absent when the main window can. */
+  window?: string;
   /** Most urgent agent status in it (blocked > done > working > idle), or null. */
   status: Status | null;
   tabs: TabInfo[];
@@ -243,6 +247,10 @@ export interface PaneInfo {
   zoomed: boolean;
   /** The app's top-center grip can rearrange this pane. False when zoomed or alone. */
   movable: boolean;
+  /** Where it sits in its tab, as fractions of the tab: [x, y, w, h] in 0..1, from the split
+   *  tree's weights (the shape, not measured pixels). null when hidden or an unshown stack slot.
+   *  Draw a tab's layout in miniature from its panes' rects. */
+  rect?: [number, number, number, number] | null;
   /** History scroll for a terminal pane's attached view; null for mod panes / alt-screen. Live. */
   scroll?: PaneScroll | null;
   /** Solid program background as #rrggbb under an opted-in header, including
@@ -351,8 +359,9 @@ export function window(): {
 export function setWindowTitle(title: string | null): null;
 
 /** Sets the badge on the app's icon: the red label on the macOS Dock icon, e.g. how many agents
- *  need you. The last call wins, whichever mod made it; null or "" clears it. Other platforms
- *  ignore it for now. It doesn't outlive the app, so set it again when your mod starts. Call it
+ *  need you. Until a mod shows something there, Herdr shows how many agents need you itself;
+ *  from then on the badge is the mods' until the app quits. The last call wins, whichever mod
+ *  made it; null or "" clears it. Other platforms ignore it for now. It doesn't outlive the app, so set it again when your mod starts. Call it
  *  when the text changes, not on every render. */
 export function setBadge(text: string | null): null;
 
@@ -381,17 +390,20 @@ export function themes(): { name: string; light: boolean; colors: Record<string,
 /** The font families on this machine, by name. */
 export function fonts(): string[];
 
-/** Herdr's and herdr-core's versions and what's waiting. `app.updates`: false for a build from
- *  source (it never updates). `core.managed`: the package manager that owns the core (homebrew,
- *  nix, mise), which the app never updates. `checked`: unix seconds of the last successful
- *  check; null before success or after a failed check.
- *  `checks`: anything is checked at all (not in a build from source); `checking`: looking now
- *  (`app.check_updates` starts a look). */
+/** Herdr's and herdr-core's versions and what's waiting. `app.available` can be downloaded and
+ *  `app.ready` is staged for restart. `app.updates` indicates that this installation can update
+ *  itself. `core.managed` names the package manager that owns the core, if there is one.
+ *  `mode` is the setting. `off_because` names the environment override when set.
+ *  `checks` indicates that a manual check is supported. `checking` indicates a check in progress.
+ *  `checked` records the last successful check in unix seconds and clears on failure. */
 export function updates(): {
-  app: { version: string; ready: string | null; updates: boolean };
+  app: { version: string; available: string | null; ready: string | null; updates: boolean; downloading: boolean; error: string | null };
   notes: { version: string; date: string; items: { headline: string; detail: string; fixed: boolean; media: { path: string; width: number; height: number }[] }[]; spotlight: boolean }[];
   core: { version: string | null; managed: string | null; ready: string | null; updating: boolean; error: string | null };
+  mode: "auto" | "notify" | "off";
+  off_because: "HERDR_APP_NO_UPDATE" | null;
   checked: number | null;
+  check_failed: boolean;
   checks: boolean;
   checking: boolean;
 };
@@ -431,7 +443,8 @@ export function sendFeedback(body: import("gpui-kit").HostValue, images?: string
  *  padding and opacity, terminal_line_height, terminal_cell_width and terminal_scroll_speed) with the
  *  person's zoom and sounds. terminal_line_height and terminal_cell_width: number, default 1, clamped
  *  to 0.8..2; terminal_scroll_speed: number, default 1, clamped to 0.1..5. Layout values override
- *  settings.json. On Windows, `wsl` is the active WSL distribution name when
+ *  settings.json.
+ *  On Windows, `wsl` is the active WSL distribution name when
  *  Herdr is using WSL. The field is omitted otherwise. */
 export function settings(): Record<string, unknown>;
 

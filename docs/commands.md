@@ -93,17 +93,18 @@ Rename a tab (asks the person when no name; an empty name: called by its number 
 
 ## `tab.move`
 
-Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping.
+Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping. With space: into that space on the same machine (at index, default last), keeping its name, splits and running terminals; the shown tab is followed there, and a space left empty closes.
 
 | Argument | Required |
 |---|---|
 | `id` | no |
 | `index` | no |
 | `by` | no |
+| `space` | no |
 
 ## `pane.split`
 
-Split a pane (default: the focused one) "right" or "down" with a new terminal, or with a mod (`mod`, its `props`) beside it.
+Split a pane (default: the focused one) "right" or "down" with a new terminal, or with a mod (`mod`, its `props`) beside it. The terminal runs on the split pane's machine, or on `machine` (`hc machine ls`; empty string: this computer): another machine than the space's makes a mixed tab, its layout still kept by the space's machine.
 
 | Argument | Required |
 |---|---|
@@ -112,6 +113,7 @@ Split a pane (default: the focused one) "right" or "down" with a new terminal, o
 | `argv` | no |
 | `mod` | no |
 | `props` | no |
+| `machine` | no |
 
 ## `pane.close`
 
@@ -120,6 +122,14 @@ Close a pane and end its terminal.
 | Argument | Required |
 |---|---|
 | `pane` | no |
+
+## `close.undo`
+
+Take back a person's close of a pane, tab or space in the last 10 seconds (id: the one its toast names; default the latest): it comes back where it was, its terminals still running. Closes by scripts end their terminals at once.
+
+| Argument | Required |
+|---|---|
+| `id` | no |
 
 ## `terminal.open`
 
@@ -167,6 +177,15 @@ Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pi
 |---|---|
 | `terminal` | yes |
 | `pinned` | yes |
+
+## `terminal.mute`
+
+Mute a terminal's attention alerts (muted true) or let it ring again (false): no sound, toast, system notification or phone push when it finishes or needs you; its status, done dot and place in the lists stay. Kept with the terminal as the label herdr.mute=1, so every Herdr client honors it, and ends with it.
+
+| Argument | Required |
+|---|---|
+| `terminal` | yes |
+| `muted` | yes |
 
 ## `terminal.kill`
 
@@ -514,6 +533,21 @@ Close an overlay (default: the top dialog or popup).
 |---|---|
 | `id` | no |
 
+## `notification.show`
+
+Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: "done" or "blocked"; default "blocked" for level error or warning, else "done"; false for none; off when settings turn sounds off, in quiet hours, or on a Mac that isn't the one used last) and, while Herdr is behind other apps, a system notification (system false: the toast only). level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id.
+
+| Argument | Required |
+|---|---|
+| `title` | yes |
+| `body` | no |
+| `level` | no |
+| `icon` | no |
+| `timeout` | no |
+| `action` | no |
+| `system` | no |
+| `sound` | no |
+
 ## `app.help`
 
 Toggle the keys dialog.
@@ -557,7 +591,13 @@ Open Settings. Sections are look, machines, alerts, updates, privacy, and keyboa
 
 ## `app.check_updates`
 
-Look for a newer Herdr and herdr-core now.
+Look for a newer Herdr and herdr-core now, even when automatic checks are off.
+
+No arguments.
+
+## `app.download_update`
+
+Download an available Herdr update and stage it for restart.
 
 No arguments.
 
@@ -635,11 +675,23 @@ Show all apps (macOS).
 
 No arguments.
 
+## `window.new`
+
+Open another window showing one space: an existing one (space; one another window shows comes to the front instead), else a new space (name, folder, as space.new). A space is shown in one window at a time. Answers {window, space}.
+
+| Argument | Required |
+|---|---|
+| `space` | no |
+| `name` | no |
+| `folder` | no |
+
 ## `window.close`
 
-Close the window (on Linux, quits).
+Close a window: another window by id (`herdr-app status` lists them; its space goes back to the main window, its terminals keep running), by default the one the key was pressed in. The main window: on Linux, quits.
 
-No arguments.
+| Argument | Required |
+|---|---|
+| `window` | no |
 
 ## `window.minimize`
 

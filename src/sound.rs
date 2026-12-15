@@ -27,7 +27,16 @@ const PLAYERS: &[(&str, &[&str])] = &[
 const PLAYER_LIMIT: Duration = Duration::from_secs(15);
 
 /// `done`, `blocked`, or a file (absolute, or relative to ~/.config/herdr-app). Off the UI thread.
+/// Silent during quiet hours (settings.json `sounds.quiet`).
 pub fn play(sound: &str) {
+    if quiet_now() {
+        return;
+    }
+    play_always(sound);
+}
+
+/// As `play`, also during quiet hours: a sound the person asked to hear (Settings' Play).
+pub fn play_always(sound: &str) {
     if std::env::var_os("HERDR_APP_NO_SOUND").is_some() {
         return;
     }
@@ -47,6 +56,31 @@ pub fn play(sound: &str) {
             tracing::warn!("sound {sound}: {e}");
         }
     });
+}
+
+/// Whether it is quiet hours now, by this computer's clock.
+pub fn quiet_now() -> bool {
+    local_minute().is_some_and(|m| crate::settings::get().sounds.quiet.covers(m))
+}
+
+/// Minutes since local midnight.
+#[cfg(unix)]
+fn local_minute() -> Option<u32> {
+    // SAFETY: time(NULL) and localtime_r with our own buffer are thread-safe.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return None;
+        }
+        Some(tm.tm_hour as u32 * 60 + tm.tm_min as u32)
+    }
+}
+
+/// Windows: no local clock read yet (it needs another windows-sys feature), so quiet hours never apply there.
+#[cfg(windows)]
+fn local_minute() -> Option<u32> {
+    None
 }
 
 fn resolve(path: &str) -> PathBuf {

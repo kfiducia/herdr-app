@@ -1,0 +1,2091 @@
+//! Pushes to phones running Herdr mobile (kfiducia/herdr-mobile), when nobody is at any Mac.
+//!
+//! Off unless `push.json` exists in the app's config folder. Then:
+//! - Each Mac pushes only for agents on its own core (a local `tN` address), so an agent is
+//!   pushed by exactly one Mac: the one it runs on.
+//! - Each Mac writes when its keyboard or mouse was last used to the document
+//!   `herdr-app-presence` on its own core. A push is skipped while anyone used any Mac this
+//!   core reaches in the last 10 minutes: that Mac's desktop notification covers it.
+//! - A phone with the terminal open (`herdr-mobile-presence`, presence.rs) gets no push about
+//!   it; other phones still do.
+//! - Phones register in the document `herdr-mobile-devices` on each core: an APNs token, its
+//!   environment, and an ML-KEM-1024 notify key. The payload is sealed to that key (wire format
+//!   v1, herdr-mobile Sources/HerdrKit/Push.swift), so Apple only carries ciphertext.
+//!
+//! `push.json`:
+//! ```json
+//! {"team": "98HL9432XR", "topic": "com.kfiducia.herdr",
+//!  "keys": {"sandbox": {"key_id": "…", "p8": "push/AuthKey_….p8"},
+//!           "production": {"key_id": "…", "p8": "push/AuthKey_….p8"}}}
+//! ```
+//! `p8` paths are relative to the config folder; the APNs auth token (ES256, Apple's only
+//! choice) authenticates this Mac to Apple and protects nothing in the payload.
+//!
+//! The push relay (herdr-mobile `relay/`): a phone registered with it writes
+//! `relay: {"url": "https://…workers.dev", "send_token": "…"}` into its device record. Pushes to
+//! that phone go to `POST {url}/v1/push` with the token instead of to APNs, so a Mac with no
+//! `push.json` (no APNs keys) still pushes; pushes are on when `push.json` exists or any phone
+//! has a relay entry. Only `https://herdr-push.<account>.workers.dev` gets the token, since anyone who
+//! can write the devices doc could otherwise point it elsewhere; `push.json` may list more hosts
+//! in `"relay_hosts": ["…"]` (for testing a relay elsewhere).
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce, aead::Aead};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use hkdf::Hkdf;
+use ml_kem::{Encapsulate, EncapsulationKey1024, Key};
+use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use p256::pkcs8::DecodePrivateKey;
+use serde_json::{Value, json};
+use sha2_11::Sha256;
+
+use crate::hc::Core;
+
+pub const DEVICES_DOC: &str = "herdr-mobile-devices";
+pub const PRESENCE_DOC: &str = "herdr-app-presence";
+/// `{"core": <its core's name>, "alive_ms": …}`: this Mac's Herdr sends pushes (`sends_activity`).
+pub const SENDER_DOC: &str = "herdr-app-push-sender";
+/// `"1"`: never push this terminal to a phone.
+pub const MUTE_LABEL: &str = "herdr.mute";
+/// Epoch ms: parked until then (Fleet's snooze). Done and error pushes wait; blocked ones don't.
+pub const SNOOZE_LABEL: &str = "fleet.snooze";
+const INFO: &[u8] = b"herdr-push-v1";
+/// Someone used a Mac this recently: they'll see its desktop notification instead. Below
+/// it, only the Mac used last rings (`presence::rings_here`), so an alert is a sound there or a
+/// push, never neither.
+pub(crate) const PRESENT_MS: u64 = 10 * 60 * 1000;
+/// APNs tokens live an hour at most; renew well before.
+const TOKEN_FOR: Duration = Duration::from_secs(40 * 60);
+/// A done push's final answer, in characters ("…" included when cut).
+const ANSWER_MAX: usize = 400;
+/// How much of a transcript's end is read for the final answer: files grow to tens of MB.
+const TRANSCRIPT_TAIL: u64 = 1024 * 1024;
+/// A transcript found by folder alone (no session record) must have been written this recently.
+const TRANSCRIPT_FRESH: Duration = Duration::from_secs(10 * 60);
+/// A Live Activity update at most this often per phone, unless more agents need you.
+const ACTIVITY_GAP_MS: u64 = 30_000;
+/// The phone dims an activity not updated for this long.
+const ACTIVITY_STALE_S: u64 = 15 * 60;
+/// Nothing to show (every count zero) this long: the activity is ended...
+const ACTIVITY_END_MS: u64 = 2 * 60 * 1000;
+/// ...and leaves the lock screen this long after.
+const ACTIVITY_DISMISS_S: u64 = 60;
+/// Unchanged non-zero counts are sent again this often, so the activity never goes stale.
+const ACTIVITY_REFRESH_MS: u64 = 10 * 60 * 1000;
+/// Each Mac sending pushes says so in `SENDER_DOC` this often...
+const ALIVE_EVERY_MS: u64 = 5 * 60 * 1000;
+/// ...and counts as one for this long after.
+const ALIVE_FOR_MS: u64 = 8 * 60 * 1000;
+/// Which Mac sends Live Activity updates is worked out again after this long.
+const ELECTED_FOR: Duration = Duration::from_secs(60);
+
+/// The core in use (replaced when the window reconnects to a restarted core).
+static CORE: Mutex<Option<Arc<Core>>> = Mutex::new(None);
+/// Pushes already sent, by terminal, turn, status time and record: one per dialog.
+static SENT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static TOKENS: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
+/// The Live Activity sender's inbox: the counts, each time they change.
+static ACTIVITY: OnceLock<Mutex<(mpsc::Sender<Counts>, Option<Counts>)>> = OnceLock::new();
+
+#[derive(serde::Deserialize, Clone, Debug, PartialEq)]
+struct Config {
+    team: String,
+    topic: String,
+    keys: HashMap<String, KeyConfig>,
+    /// Relay hosts allowed besides `*.workers.dev` (exact names).
+    #[serde(default)]
+    relay_hosts: Vec<String>,
+}
+
+#[derive(serde::Deserialize, Clone, Debug, PartialEq)]
+struct KeyConfig {
+    key_id: String,
+    p8: String,
+}
+
+fn config_path() -> PathBuf {
+    crate::mods::app_dir().join("push.json")
+}
+
+fn config() -> Option<Config> {
+    let text = std::fs::read_to_string(config_path()).ok()?;
+    match serde_json::from_str(&text) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!("push.json: {e}");
+            None
+        }
+    }
+}
+
+fn current_core() -> Option<Arc<Core>> {
+    CORE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn core_name(core: &Core) -> String {
+    core.hello.get("core").and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+/// Starts publishing this Mac's presence and the Live Activity sender, once pushes are on
+/// (`pushes_on`: `push.json`, or a phone with a relay entry, which can appear later).
+pub fn init(core: Arc<Core>) {
+    *CORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(core.clone());
+    std::thread::Builder::new()
+        .name("push-presence".into())
+        .spawn(move || {
+            let mut written = 0u64;
+            loop {
+                if !pushes_on(&core) {
+                    std::thread::sleep(Duration::from_secs(30));
+                    continue;
+                }
+                start_activity();
+                // While a window runs, presence.rs writes it, with `updated_ms` from the same
+                // moment; a write of its own here could leave it newer than `updated_ms`.
+                if let Some(last) = last_input_ms().filter(|_| !crate::presence::writes_input()) {
+                    // Write when it moved by a minute or more: enough for a 10-minute window.
+                    if last >= written + 60_000 {
+                        // Only this field: keep whatever else is there.
+                        if let Err(e) = set_doc(&core, PRESENCE_DOC, None, |old| crate::presence::merge(old, json!({ "last_input_ms": last }))) {
+                            tracing::debug!("push presence: {e}");
+                        } else {
+                            written = last;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        })
+        .ok();
+}
+
+/// A toast asked for a system notification: push it to phones if it's about one of this
+/// core's agents and nobody is at any Mac.
+pub fn on_toast(note: &Value) {
+    if note.get("system").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let Some(terminal) = note
+        .get("action")
+        .filter(|a| a.get("name").and_then(Value::as_str) == Some("agent.focus"))
+        .and_then(|a| a.get("args")?.get("terminal")?.as_str())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    // Another machine's agent: that machine's own Herdr pushes it.
+    if terminal.contains('/') {
+        return;
+    }
+    let Some(core) = current_core() else { return };
+    let title = note.get("title").and_then(Value::as_str).unwrap_or("Herdr").to_owned();
+    let body = note.get("body").and_then(Value::as_str).unwrap_or_default().to_owned();
+    std::thread::Builder::new()
+        .name("push-send".into())
+        .spawn(move || {
+            if !pushes_on(&core) {
+                return;
+            }
+            if let Err(e) = push(&core, config().as_ref(), &terminal, &title, &body) {
+                tracing::warn!("push {terminal}: {e}");
+            }
+        })
+        .ok();
+}
+
+/// A `notification.show` note: push it (state "note", no buttons) when nobody is at any Mac.
+/// `terminal` is the address its click opens, or "". A note about a `herdr.mute=1` terminal, or
+/// one whose labels can't be read, is never pushed (the desktop still shows it: it was asked for).
+pub fn on_note(note: &Value) {
+    if note.get("system").and_then(Value::as_bool) == Some(false) {
+        return;
+    }
+    let Some(core) = current_core() else { return };
+    let text = |k: &str| note.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let terminal = note.get("action").and_then(|a| a.get("args")?.get("terminal")?.as_str()).unwrap_or_default().to_owned();
+    let (title, body) = (text("title"), text("body"));
+    let send_all = move || -> Result<(), String> {
+        if !pushes_on(&core) {
+            return Ok(());
+        }
+        let config = config();
+        if let Some(who) = someone_present(&core) {
+            tracing::info!("push note: skipped, {who} is in use");
+            return Ok(());
+        }
+        // About a terminal: pushed only once it's known not to be muted (a failed look stays quiet).
+        if !terminal.is_empty() && note_held(&core.call("terminal.get", json!({ "terminal": terminal })).map_err(|e| e.to_string())) {
+            tracing::info!("push note: not pushed, {terminal} is muted or can't be read");
+            return Ok(());
+        }
+        let allowed = NOTE_THROTTLE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(NoteThrottle::default).allow(&terminal, &title, Instant::now());
+        if !allowed {
+            tracing::debug!("push note: dropped, too many ({terminal:?}, {title:?})");
+            return Ok(());
+        }
+        let name = core.hello.get("core").and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default();
+        let message = note_message(name, &terminal, &title, &body);
+        let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+        let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
+        // A phone with this terminal open shows it already; the others still get the note.
+        let reading = if terminal.is_empty() { HashSet::new() } else { crate::presence::phones_reading(&core, &terminal) };
+        for (id, device) in devices.get("value").and_then(Value::as_object).into_iter().flatten() {
+            if reading.contains(id) {
+                tracing::info!("push note to {id}: skipped, that phone has {terminal} open");
+                continue;
+            }
+            let sent = (|| -> Result<(), String> {
+                let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
+                let environment = text("environment");
+                let route = route(device, config.as_ref())?;
+                if let Route::Direct(config) = route {
+                    config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+                }
+                let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
+                let payload = note_payload(&message, &ct, &sealed);
+                let size = payload.to_string().len();
+                if size > APNS_MAX {
+                    return Err(format!("payload is {size} bytes, over APNs' {APNS_MAX}"));
+                }
+                let config = match route {
+                    Route::Relay { url, send_token } => return relay_post(&url, &send_token, &relay_alert_body(&payload, "")),
+                    Route::Direct(config) => config,
+                };
+                let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+                let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
+                let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
+                let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
+                apns_post(host, text("token"), &auth_token(config, key)?, &headers, &payload.to_string())
+            })();
+            if let Err(e) = sent {
+                if e == NO_ROUTE {
+                    tracing::debug!("push note to {id}: {e}");
+                } else {
+                    tracing::warn!("push note to {id}: {e}");
+                }
+            }
+        }
+        Ok(())
+    };
+    std::thread::Builder::new()
+        .name("push-note".into())
+        .spawn(move || {
+            if let Err(e) = send_all() {
+                tracing::warn!("push note: {e}");
+            }
+        })
+        .ok();
+}
+
+/// A note's message for the phone. Another machine's terminal (`m2air/t7`) is `t7` on core
+/// `m2air`, as the phone finds it (`core` first); a local `t7` is on this core.
+fn note_message(this_core: &str, terminal: &str, title: &str, body: &str) -> Value {
+    let (core, terminal) = match terminal.split_once('/') {
+        Some((machine, t)) if !machine.is_empty() => (machine, t),
+        _ => (this_core, terminal),
+    };
+    json!({ "core": core, "terminal": terminal, "title": cut(title, NOTE_TITLE), "body": cut(body, NOTE_BODY), "state": "note", "turn": 0 })
+}
+
+/// Whether a note about a terminal stays off the phone: it's muted (`muted`, as alert pushes
+/// decide), or its `terminal.get` failed, so whether it's muted is unknown.
+fn note_held(found: &Result<Value, String>) -> bool {
+    found.as_ref().map_or(true, |t| muted(t.get("labels").unwrap_or(&Value::Null)))
+}
+
+/// Notes pushed lately: a script posting in a loop mustn't flood the phone.
+static NOTE_THROTTLE: Mutex<Option<NoteThrottle>> = Mutex::new(None);
+/// One push per (terminal, title) in this long, and at most `NOTE_PER_MINUTE` a minute in all.
+const NOTE_REPEAT: Duration = Duration::from_secs(30);
+const NOTE_PER_MINUTE: usize = 10;
+
+#[derive(Default)]
+struct NoteThrottle {
+    last: HashMap<(String, String), Instant>,
+    recent: std::collections::VecDeque<Instant>,
+}
+
+impl NoteThrottle {
+    /// Whether a note may be pushed `now`; counts it if so.
+    fn allow(&mut self, terminal: &str, title: &str, now: Instant) -> bool {
+        self.last.retain(|_, at| now.saturating_duration_since(*at) < NOTE_REPEAT);
+        while self.recent.front().is_some_and(|at| now.saturating_duration_since(*at) >= Duration::from_secs(60)) {
+            self.recent.pop_front();
+        }
+        let key = (terminal.to_owned(), title.to_owned());
+        if self.last.contains_key(&key) || self.recent.len() >= NOTE_PER_MINUTE {
+            return false;
+        }
+        self.last.insert(key, now);
+        self.recent.push_back(now);
+        true
+    }
+}
+
+/// APNs refuses a payload over 4 KB, and the ML-KEM ciphertext alone takes about 2.1 KB of it.
+const APNS_MAX: usize = 4096;
+const NOTE_TITLE: usize = 120;
+const NOTE_BODY: usize = 400;
+
+/// What APNs carries for a note: a generic alert the notification extension replaces with the
+/// sealed message, and no category, so no Approve/Deny buttons.
+fn note_payload(message: &Value, ct: &[u8], sealed: &[u8]) -> Value {
+    let thread = format!("{}/{}", message["core"].as_str().unwrap_or_default(), message["terminal"].as_str().unwrap_or_default());
+    json!({
+        "aps": { "alert": { "title": "Herdr", "body": "New notification" }, "mutable-content": 1, "sound": "default", "thread-id": thread },
+        "h": { "v": 1, "ct": B64.encode(ct), "box": B64.encode(sealed) },
+    })
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+    use ml_kem::{DecapsulationKey, KeyExport, MlKem1024};
+
+    #[test]
+    fn a_note_names_the_core_its_terminal_is_on() {
+        let m = note_message("studio", "m2air/t7", "Review ready", "PR 12");
+        assert_eq!(m, json!({ "core": "m2air", "terminal": "t7", "title": "Review ready", "body": "PR 12", "state": "note", "turn": 0 }));
+        let m = note_message("studio", "t7", "x", "");
+        assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("t7")));
+        let m = note_message("studio", "", "x", "");
+        assert_eq!((m["core"].as_str(), m["terminal"].as_str()), (Some("studio"), Some("")), "about no terminal");
+    }
+
+    #[test]
+    fn a_note_about_a_muted_or_unreadable_terminal_stays_off_the_phone() {
+        assert!(note_held(&Ok(json!({ "labels": { "herdr.mute": "1" } }))));
+        assert!(note_held(&Err("no such terminal".into())), "fails closed");
+        assert!(!note_held(&Ok(json!({ "labels": {} }))));
+        assert!(!note_held(&Ok(json!({ "labels": { "herdr.mute": "" } }))));
+    }
+
+    #[test]
+    fn notes_are_pushed_once_per_terminal_and_title_per_30_s_and_ten_a_minute() {
+        let mut t = NoteThrottle::default();
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        assert!(t.allow("t7", "Review ready", at(0)));
+        assert!(!t.allow("t7", "Review ready", at(29)), "the same note again within 30 s");
+        assert!(t.allow("t7", "Chat down", at(29)), "another title");
+        assert!(t.allow("t8", "Review ready", at(29)), "another terminal");
+        assert!(t.allow("t7", "Review ready", at(30)), "30 s later");
+        // Four so far; six more fit in the minute, the eleventh doesn't.
+        for i in 0..6 {
+            assert!(t.allow("", &format!("job {i}"), at(40)));
+        }
+        assert!(!t.allow("", "job 6", at(40)), "ten a minute in all");
+        assert!(t.allow("", "job 6", at(61)), "the first ones aged out");
+    }
+
+    #[test]
+    fn a_long_note_is_cut_to_fit_apns_with_no_buttons() {
+        let body = "x".repeat(5000);
+        let title = "t".repeat(500);
+        let m = note_message("studio", "t7", &title, &body);
+        let shown = m["body"].as_str().unwrap();
+        assert_eq!(shown.chars().count(), 400);
+        assert!(shown.ends_with('…'));
+        assert_eq!(m["title"].as_str().unwrap().chars().count(), 120);
+        assert_eq!(cut("short", 400), "short", "what fits stays whole");
+        assert_eq!(cut("ééé", 2), "é…", "counted in characters, not bytes");
+        // Sealed to a real notify key, the whole payload stays under APNs' limit.
+        let seed: [u8; 64] = std::array::from_fn(|i| i as u8);
+        let dk = DecapsulationKey::<MlKem1024>::from_seed(seed.into());
+        let ek = dk.encapsulation_key().to_bytes();
+        let (ct, sealed) = seal(&serde_json::to_vec(&m).unwrap(), ek.as_slice()).unwrap();
+        let payload = note_payload(&m, &ct, &sealed);
+        assert!(payload.to_string().len() <= APNS_MAX, "{} bytes", payload.to_string().len());
+        assert!(payload["aps"].get("category").is_none(), "no Approve/Deny");
+        assert_eq!(payload["aps"]["alert"], json!({ "title": "Herdr", "body": "New notification" }));
+        assert_eq!(payload["aps"]["mutable-content"], json!(1));
+        assert_eq!(payload["aps"]["thread-id"], json!("studio/t7"));
+        assert_eq!(payload["h"]["v"], json!(1));
+    }
+}
+
+fn push(core: &Core, config: Option<&Config>, terminal: &str, title: &str, body: &str) -> Result<(), String> {
+    if let Some(who) = someone_present(core) {
+        tracing::info!("push {terminal}: skipped, {who} is in use");
+        return Ok(());
+    }
+    let t = core.call("terminal.get", json!({ "terminal": terminal })).map_err(|e| e.to_string())?;
+    let mut message = message(core, &t, terminal, title, body)?;
+    let state = message["state"].as_str().unwrap_or_default().to_owned();
+    if let Some(why) = held_back(t.get("labels").unwrap_or(&Value::Null), &state, now_ms()) {
+        tracing::info!("push {terminal}: skipped, {why}");
+        return Ok(());
+    }
+    let key = format!(
+        "{terminal}|{}|{}|{}",
+        message["turn"],
+        message.get("status_ms").unwrap_or(&Value::Null),
+        message.get("record").unwrap_or(&Value::Null)
+    );
+    {
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        if !sent.get_or_insert_with(HashSet::new).insert(key) {
+            return Ok(()); // this dialog was pushed already
+        }
+    }
+    if state == "done"
+        && let Some(answer) = final_answer(&t)
+    {
+        message["body"] = json!(answer);
+    }
+    let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
+    let Some(devices) = devices.get("value").and_then(Value::as_object) else { return Ok(()) };
+    let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+    // A phone with this terminal open shows it already; the others still get the push.
+    let reading = crate::presence::phones_reading(core, terminal);
+    for (id, device) in devices {
+        if reading.contains(id) {
+            tracing::info!("push {terminal} to {id}: skipped, that phone has it open");
+            continue;
+        }
+        if let Err(e) = send(config, device, &message, &plain) {
+            if e == NO_ROUTE {
+                tracing::debug!("push {terminal} to {id}: {e}");
+            } else {
+                tracing::warn!("push {terminal} to {id}: {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why a push in `state` about a terminal with these labels isn't sent, if it isn't: a
+/// terminal labelled `herdr.mute=1` is never pushed; while `fleet.snooze` (epoch ms) is in the
+/// future its done and error pushes are held back, but a blocked one still goes.
+fn held_back(labels: &Value, state: &str, now: u64) -> Option<&'static str> {
+    if muted(labels) {
+        return Some("muted");
+    }
+    if matches!(state, "done" | "error") && snoozed(labels, now) {
+        return Some("snoozed");
+    }
+    None
+}
+
+pub(crate) fn muted(labels: &Value) -> bool {
+    labels.get(MUTE_LABEL).and_then(Value::as_str) == Some("1")
+}
+
+fn snoozed(labels: &Value, now: u64) -> bool {
+    labels.get(SNOOZE_LABEL).and_then(Value::as_str).and_then(|s| s.trim().parse::<u64>().ok()).is_some_and(|until| until > now)
+}
+
+/// What the phone needs: the dialog (so Approve can check it's still the one shown) and the text.
+fn message(core: &Core, t: &Value, terminal: &str, title: &str, body: &str) -> Result<Value, String> {
+    let status = t.get("status").cloned().unwrap_or(Value::Null);
+    // The waiting record: the root, else the first blocked sub-agent by id (as the phone picks).
+    let mut blocked: Option<(Option<String>, Value)> = (status.get("state").and_then(Value::as_str) == Some("blocked")).then(|| (None, status.clone()));
+    if blocked.is_none() {
+        if let Some(records) = t.get("records").and_then(Value::as_object) {
+            let mut ids: Vec<&String> = records.keys().collect();
+            ids.sort();
+            blocked = ids
+                .into_iter()
+                .find(|id| records[*id].get("state").and_then(Value::as_str) == Some("blocked"))
+                .map(|id| (Some(id.clone()), records[id].clone()));
+        }
+    }
+    let shown = blocked.as_ref().map(|(_, s)| s.clone()).unwrap_or(status);
+    let mut message = json!({
+        "core": core.hello.get("core").and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default(),
+        "terminal": terminal,
+        "title": title,
+        "body": if body.is_empty() { shown.get("msg").and_then(Value::as_str).unwrap_or("Waiting on you") } else { body },
+        "state": shown.get("state").and_then(Value::as_str).unwrap_or("blocked"),
+        "turn": t.get("turn").and_then(Value::as_u64).unwrap_or(0),
+    });
+    if let Some(kind) = shown.get("kind").filter(|k| !k.is_null()) {
+        message["kind"] = kind.clone();
+    }
+    if let Some(msg) = shown.get("msg").filter(|m| !m.is_null()) {
+        message["msg"] = msg.clone();
+    }
+    if let Some(ms) = t.get("status_ms").filter(|m| !m.is_null()) {
+        message["status_ms"] = ms.clone();
+    }
+    if let Some((Some(record), _)) = blocked {
+        message["record"] = json!(record);
+    }
+    Ok(message)
+}
+
+// ---- The final answer, from the agent's Claude Code transcript on this Mac.
+//
+// A done push's body is the last assistant text of the turn, read from the end of the
+// transcript. Only local agents are pushed (`on_toast`), so the file is always on this Mac.
+
+/// The agent's final answer in a local terminal, if it runs Claude Code and said something.
+fn final_answer(t: &Value) -> Option<String> {
+    let home = std::env::home_dir()?;
+    let file = transcript_of(&home, t)?;
+    last_answer(&read_tail(&file, TRANSCRIPT_TAIL).ok()?)
+}
+
+/// The transcript of the Claude Code process in front of a terminal: its session record
+/// (`~/.claude/sessions/<pid>.json`, rewritten on /clear and /resume) names it, and a record
+/// that is this process's decides (its file missing means no answer, not a guess). Without
+/// one, and only when the program in front is Claude Code, the terminal folder's one
+/// transcript written in the last few minutes; two or more could be anyone's, so none.
+fn transcript_of(home: &Path, t: &Value) -> Option<PathBuf> {
+    let front = t.get("foreground");
+    let pid = front.and_then(|f| f.get("pid")).and_then(Value::as_u64);
+    if let Some(pid) = pid
+        && let Ok(text) = std::fs::read_to_string(home.join(".claude").join("sessions").join(format!("{pid}.json")))
+        && let Ok(record) = serde_json::from_str::<Value>(&text)
+        && record.get("pid").and_then(Value::as_u64) == Some(pid)
+    {
+        return session_transcript(home, &record, pid).filter(|file| file.is_file());
+    }
+    if !runs_claude(front?) {
+        return None;
+    }
+    let cwd = front.and_then(|f| f.get("cwd")).or_else(|| t.get("cwd")).and_then(Value::as_str)?;
+    let folder = home.join(".claude").join("projects").join(project_dir(cwd));
+    let mut fresh = std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && p.is_file())
+        .filter(|p| p.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().unwrap_or(Duration::MAX) < TRANSCRIPT_FRESH));
+    let only = fresh.next()?;
+    fresh.next().is_none().then_some(only)
+}
+
+/// Whether the program in front of a terminal is Claude Code (its name or command; as Fleet's
+/// `kindOf` tells).
+fn runs_claude(front: &Value) -> bool {
+    let named = |s: &str| {
+        let base = s.rsplit(['/', '\\']).next().unwrap_or(s).to_ascii_lowercase();
+        base.match_indices("claude").any(|(i, _)| i == 0 || !base.as_bytes()[i - 1].is_ascii_alphabetic())
+    };
+    let argv0 = front.get("argv").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str);
+    [front.get("name").and_then(Value::as_str), argv0].into_iter().flatten().any(named)
+}
+
+/// Where a session record's conversation is written, if the record is this process's.
+fn session_transcript(home: &Path, record: &Value, pid: u64) -> Option<PathBuf> {
+    if record.get("pid").and_then(Value::as_u64) != Some(pid) {
+        return None;
+    }
+    let id = record.get("sessionId").and_then(Value::as_str).filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))?;
+    let cwd = record.get("cwd").and_then(Value::as_str)?;
+    Some(home.join(".claude").join("projects").join(project_dir(cwd)).join(format!("{id}.jsonl")))
+}
+
+/// Claude Code's folder name for a working directory: every character but ASCII letters and
+/// digits becomes `-` (per UTF-16 unit, as Claude Code counts); a long one is cut at 200 and
+/// gets a hash of the whole path (Fleet's `projectDir`, platform-transcripts.js).
+fn project_dir(cwd: &str) -> String {
+    let units: Vec<u16> = cwd.encode_utf16().collect();
+    let slug: String = units.iter().map(|&u| if u < 128 && (u as u8).is_ascii_alphanumeric() { u as u8 as char } else { '-' }).collect();
+    if slug.len() <= 200 {
+        return slug;
+    }
+    let hash = units.iter().fold(0i32, |n, &c| n.wrapping_shl(5).wrapping_sub(n).wrapping_add(c as i32));
+    format!("{}-{}", &slug[..200], base36((hash as i64).unsigned_abs()))
+}
+
+fn base36(mut n: u64) -> String {
+    let mut digits = Vec::new();
+    loop {
+        digits.push(char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    digits.iter().rev().collect()
+}
+
+/// The whole lines among the last `most` bytes of a file: a line cut at the start, or one
+/// still being written at the end, is left out.
+fn read_tail(path: &Path, most: u64) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let from = len.saturating_sub(most);
+    file.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = if from == 0 { text.as_str() } else { text.split_once('\n').map_or("", |(_, rest)| rest) };
+    Ok(text.rfind('\n').map_or("", |end| &text[..=end]).to_owned())
+}
+
+/// The last assistant text of the latest turn in transcript lines (JSONL), whitespace
+/// collapsed and cut to `ANSWER_MAX` characters. One reply can span several lines (one per
+/// content block, same message id); a person's prompt ends the search. When the last line
+/// doesn't parse (written as it was read), there's no answer rather than an older one.
+fn last_answer(lines: &str) -> Option<String> {
+    let mut reply: Option<String> = None;
+    let mut parts: Vec<String> = Vec::new();
+    let mut first = true;
+    for line in lines.lines().rev().filter(|l| !l.trim().is_empty()) {
+        let parsed = serde_json::from_str::<Value>(line);
+        if std::mem::take(&mut first) && parsed.is_err() {
+            return None;
+        }
+        let Ok(entry) = parsed else { continue };
+        if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) || entry.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let content = entry.get("message").and_then(|m| m.get("content"));
+        match entry.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                let id = entry.get("message").and_then(|m| m.get("id")).and_then(Value::as_str).unwrap_or_default();
+                if reply.as_deref().is_some_and(|r| r != id) {
+                    break; // an earlier reply: the last one is whole
+                }
+                let texts: Vec<String> = content
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if !texts.is_empty() {
+                    reply.get_or_insert_with(|| id.to_owned());
+                    parts.splice(0..0, texts);
+                }
+            }
+            Some("user") => {
+                let tool_result = content
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")));
+                if !tool_result {
+                    break; // the prompt that started this turn
+                }
+            }
+            _ => {}
+        }
+    }
+    let collapsed = parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then(|| cut(&collapsed, ANSWER_MAX))
+}
+
+/// At most `most` characters, ending in "…" when cut.
+fn cut(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(most - 1).collect::<String>().trim_end().to_owned();
+    out.push('…');
+    out
+}
+
+// ---- Live Activity: counts of agents, pushed to each phone's running activity.
+//
+// The counts of agents that need you, work and are done, across every terminal this core
+// sees, go to each phone's running activity (its `activity_token`) as `liveactivity` pushes,
+// whether or not anyone is at a Mac. Only one Mac sends them: the one whose core name sorts
+// first among the Macs sending pushes that this core reaches (each says so every few minutes
+// in `SENDER_DOC` on its own core). Apple sees these counts in the clear, so they never carry
+// a title.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub needs_you: u32,
+    pub working: u32,
+    pub done: u32,
+}
+
+/// The terminals changed (the window's event feed, `EventLines::live_for`): count them and
+/// wake the Live Activity sender when the counts moved.
+pub fn on_terminals(core: &Arc<Core>, list: &Value) {
+    let Some(activity) = ACTIVITY.get() else { return };
+    {
+        let mut current = CORE.lock().unwrap_or_else(|e| e.into_inner());
+        if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, core)) {
+            *current = Some(core.clone());
+        }
+    }
+    let now = counts(list);
+    let mut activity = activity.lock().unwrap_or_else(|e| e.into_inner());
+    if activity.1 != Some(now) {
+        activity.1 = Some(now);
+        let _ = activity.0.send(now);
+    }
+}
+
+/// Across live terminals: blocked ones (the root or a sub-agent) and ones asking with `herdr-ask`
+/// (`status_item::asking`, as the Mac's menu bar and Fleet show them) need you unless muted,
+/// whether or not snoozed (a blocked agent is never hidden); the rest count by their status,
+/// and a finished one counts as done only until someone looks at it (`finished_unseen`).
+fn counts(list: &Value) -> Counts {
+    let mut counts = Counts::default();
+    for t in list.get("terminals").and_then(Value::as_array).into_iter().flatten() {
+        if t.get("state").and_then(Value::as_str) != Some("live") {
+            continue;
+        }
+        let word = crate::hc::status_word(t.get("status").unwrap_or(&Value::Null)).as_str();
+        let records = t.get("records").and_then(Value::as_object);
+        let blocked = word == Some("blocked") || records.is_some_and(|r| r.values().any(|r| crate::hc::status_word(r).as_str() == Some("blocked")));
+        let muted = muted(t.get("labels").unwrap_or(&Value::Null));
+        if (blocked || crate::status_item::asking(t)) && !muted {
+            counts.needs_you += 1;
+        } else if word == Some("working") {
+            counts.working += 1;
+        } else if finished_unseen(t, word) {
+            counts.done += 1;
+        }
+    }
+    counts
+}
+
+/// The window's "done" (`Model::status`): an agent that stopped (not working, blocked or in
+/// error) on a turn nobody has looked at yet. Once a client shares `herdr.seen` for it, the
+/// turn decides, whatever the core's word (an idle agent with an unseen turn is done, a
+/// "done" one that was looked at is idle). Without the label, the core's "done" stands.
+pub(crate) fn finished_unseen(t: &Value, word: Option<&str>) -> bool {
+    let Some(word) = word.filter(|w| !matches!(*w, "working" | "blocked" | "error")) else { return false };
+    let seen = t.pointer("/labels/herdr.seen").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
+    match seen {
+        Some(seen) => t.get("turn").and_then(Value::as_u64).unwrap_or(0) > seen,
+        None => word == "done",
+    }
+}
+
+/// The last update sent to one activity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sent {
+    counts: Counts,
+    at_ms: u64,
+    /// The activity was ended: nothing more goes to this token.
+    ended: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Next {
+    Nothing,
+    Send { priority: u8 },
+    /// Changed, but sent too lately (or not yet idle long enough to end): look again then (ms).
+    At(u64),
+    /// Every count has been zero for `ACTIVITY_END_MS`: end the activity.
+    End,
+}
+
+/// Whether an activity gets `counts` now: on change only, at most every 30 s, except at once
+/// when more agents need you. Only news goes at priority 10 (more agents need you, or more are
+/// done and not looked at), so a locked phone shows it now; every other change (working coming
+/// and going, fewer waiting) goes at priority 5, when iOS gets round to it. Apple budgets
+/// priority-10 Live Activity pushes and throttles silently, the reply still 200: spending it on
+/// working churn left a needs-you update unshown (2026-12-14). Once the counts have all been zero since
+/// `zero_since` for 2 minutes, it's ended, and an ended activity's token gets nothing more (a
+/// new activity comes with a new token). Only a push can end it while the phone is in the
+/// background. Unchanged non-zero counts go again every 10 minutes (priority 5), with a fresh
+/// stale-date, so the phone doesn't show them as stale.
+fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
+    if last.is_some_and(|s| s.ended) {
+        return Next::Nothing;
+    }
+    let end_at = zero_since.filter(|_| counts == Counts::default()).map(|z| z + ACTIVITY_END_MS);
+    if end_at.is_some_and(|at| now >= at) {
+        return Next::End;
+    }
+    let before = last.map_or(0, |s| s.counts.needs_you);
+    let news = counts.needs_you > before || counts.done > last.map_or(0, |s| s.counts.done);
+    let priority = if news { 10 } else { 5 };
+    let update = if let Some(s) = last.filter(|s| s.counts == counts) {
+        match counts == Counts::default() {
+            true => Next::Nothing,
+            false if now >= s.at_ms + ACTIVITY_REFRESH_MS => Next::Send { priority: 5 },
+            false => Next::At(s.at_ms + ACTIVITY_REFRESH_MS),
+        }
+    } else if counts.needs_you > before {
+        Next::Send { priority: 10 }
+    } else {
+        match last {
+            Some(s) if now < s.at_ms + ACTIVITY_GAP_MS => Next::At(s.at_ms + ACTIVITY_GAP_MS),
+            _ => Next::Send { priority },
+        }
+    };
+    match (update, end_at) {
+        (Next::Nothing, Some(end)) => Next::At(end),
+        (Next::At(at), Some(end)) => Next::At(at.min(end)),
+        (update, _) => update,
+    }
+}
+
+/// The headers and body of a Live Activity update (ActivityKit push-to-update), or of its end.
+/// The title of the agent waiting (`top`) stays on the phone: Apple sees this in the clear.
+fn activity_request(topic: &str, counts: Counts, now_ms: u64, priority: u8, end: bool) -> (Vec<(&'static str, String)>, Value) {
+    let headers = vec![
+        ("apns-topic", format!("{topic}.push-type.liveactivity")),
+        ("apns-push-type", "liveactivity".to_owned()),
+        ("apns-priority", priority.to_string()),
+        // Apple keeps it for a phone that's off this long, then drops it (an update that old is stale).
+        ("apns-expiration", (now_ms / 1000 + ACTIVITY_STALE_S).to_string()),
+    ];
+    let now = now_ms / 1000;
+    let mut body = json!({
+        "aps": {
+            "timestamp": now,
+            "event": if end { "end" } else { "update" },
+            "content-state": {
+                "needsYou": counts.needs_you,
+                "working": counts.working,
+                "done": counts.done,
+                "top": null,
+                "updatedMs": now_ms,
+            },
+            "stale-date": now + ACTIVITY_STALE_S,
+        }
+    });
+    if end {
+        let aps = &mut body["aps"];
+        aps.as_object_mut().map(|a| a.remove("stale-date"));
+        aps["dismissal-date"] = json!(now + ACTIVITY_DISMISS_S);
+    }
+    (headers, body)
+}
+
+/// Whether this Mac sends Live Activity updates: its core's name sorts first among the Macs
+/// sending pushes that this core reaches (their `SENDER_DOC`s, written in the last
+/// `ALIVE_FOR_MS`). Each phone registers on every core, so any of them could; one is enough.
+fn sends_activity(own: &str, presences: &[Value], now: u64) -> bool {
+    presences
+        .iter()
+        .filter(|p| p.get("alive_ms").and_then(Value::as_u64).is_some_and(|at| now.saturating_sub(at) < ALIVE_FOR_MS))
+        .filter_map(|p| p.get("core").and_then(Value::as_str))
+        .filter(|name| !name.is_empty() && *name != own)
+        .all(|name| own < name)
+}
+
+fn activity_sender(core: &Core) -> bool {
+    let presences: Vec<Value> = core
+        .call("machine.list", json!({}))
+        .ok()
+        .and_then(|m| m.get("machines").and_then(Value::as_array).cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let name = m.get("name").and_then(Value::as_str)?;
+            core.call("doc.get", json!({ "name": SENDER_DOC, "on": name })).ok()?.get("value").cloned()
+        })
+        .collect();
+    sends_activity(&core_name(core), &presences, now_ms())
+}
+
+/// What APNs's answer to a Live Activity push means for its token.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Delivered,
+    /// 410 (the activity ended), 400 BadDeviceToken, or 400 DeviceTokenNotForTopic when the
+    /// topic was the phone's own (a token from another app): not again until the phone gives a
+    /// new token (or this Mac restarts; the list is kept in memory).
+    Dead,
+    /// No answer, a timeout or a server error: try again after `ms` (the gap).
+    /// 400 BadTopic / TopicDisallowed: this Mac's APNs setup is wrong, not the token, so it isn't
+    /// retired, but it's tried only every `ACTIVITY_SETUP_RETRY_MS` until the setup is fixed.
+    Retry { ms: u64 },
+    /// The relay has no activity token for the phone yet (409 `no_activity`): as if the device
+    /// record had none, looked at again after `RELAY_NO_ACTIVITY_RETRY_MS`.
+    NoActivity,
+}
+
+/// How long a Live Activity push waits after APNs said this Mac's own setup (its topic) is wrong.
+const ACTIVITY_SETUP_RETRY_MS: u64 = 10 * 60 * 1000;
+
+/// `answer`: APNs's HTTP status and response body, or why curl got none.
+/// `phone_topic`: the topic came from the phone's own record, not this Mac's `push.json`; only
+/// then does DeviceTokenNotForTopic say the token is wrong rather than this Mac's topic.
+fn outcome(answer: &Result<(u16, String), String>, phone_topic: bool) -> Outcome {
+    let reason = |body: &str| serde_json::from_str::<Value>(body).ok().and_then(|b| b.get("reason").and_then(Value::as_str).map(str::to_owned));
+    match answer {
+        Ok((200, _)) => Outcome::Delivered,
+        Ok((410, _)) => Outcome::Dead,
+        Ok((400, body)) => match reason(body).as_deref() {
+            Some("BadDeviceToken") => Outcome::Dead,
+            Some("DeviceTokenNotForTopic") if phone_topic => Outcome::Dead,
+            Some("BadTopic" | "TopicDisallowed" | "DeviceTokenNotForTopic") => Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS },
+            _ => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+        },
+        _ => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+    }
+}
+
+/// `next`, but a token whose last push failed waits until `retry_at` first.
+fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
+    match retry_at {
+        Some(at) if now < at => Next::At(at),
+        _ => next(last, counts, now, zero_since),
+    }
+}
+
+/// Starts the Live Activity sender (from `init`, once pushes are configured).
+fn start_activity() {
+    let (tx, rx) = mpsc::channel();
+    if ACTIVITY.set(Mutex::new((tx, None))).is_ok() {
+        std::thread::Builder::new().name("push-activity".into()).spawn(move || activity_loop(rx)).ok();
+    }
+}
+
+fn activity_loop(rx: mpsc::Receiver<Counts>) {
+    let mut alive = 0u64;
+    let mut latest: Option<Counts> = None;
+    // Since when every count has been zero.
+    let mut zero_since: Option<u64> = None;
+    let mut sent: HashMap<String, Sent> = HashMap::new();
+    // Tokens whose last push failed (when), and tokens APNs refused for good.
+    let mut failed: HashMap<String, u64> = HashMap::new();
+    let mut dead: HashSet<String> = HashSet::new();
+    let mut elected: Option<(bool, Instant)> = None;
+    let mut due: Option<u64> = None;
+    loop {
+        // Woken by a change, by an update held back for the 30 s gap, or each minute (a phone
+        // that started an activity since gets the counts).
+        let wait = due.map_or(60_000, |at| at.saturating_sub(now_ms()).max(250));
+        match rx.recv_timeout(Duration::from_millis(wait)) {
+            Ok(c) => {
+                let c = rx.try_iter().last().unwrap_or(c);
+                zero_since = (c == Counts::default()).then(|| zero_since.unwrap_or_else(now_ms));
+                latest = Some(c);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        due = None;
+        // Say this Mac sends pushes, for the other Macs' `activity_sender`.
+        if now_ms().saturating_sub(alive) >= ALIVE_EVERY_MS
+            && let Some(core) = current_core()
+            && pushes_on(&core)
+            && set_doc(&core, SENDER_DOC, None, |_| json!({ "core": core_name(&core), "alive_ms": now_ms() })).is_ok()
+        {
+            alive = now_ms();
+        }
+        let (Some(counts), Some(core)) = (latest, current_core()) else { continue };
+        let config = config();
+        if elected.is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
+            let me = activity_sender(&core);
+            match (elected.map(|(was, _)| was), me) {
+                (Some(false), true) => tracing::info!("push: this Mac takes over Live Activity updates (no earlier-named Mac sends any more)"),
+                (Some(true), false) => tracing::info!("push: another Mac takes over Live Activity updates"),
+                (None, me) => tracing::info!("push: this Mac {} Live Activity updates", if me { "sends" } else { "leaves to another Mac" }),
+                _ => {}
+            }
+            elected = Some((me, Instant::now()));
+        }
+        if elected.is_some_and(|(me, _)| !me) {
+            sent.clear();
+            failed.clear();
+            continue;
+        }
+        let Ok(devices) = core.call("doc.get", json!({ "name": DEVICES_DOC })) else { continue };
+        let Some(devices) = devices.get("value").and_then(Value::as_object) else { continue };
+        let mut running = HashSet::new();
+        for (id, device) in devices {
+            let token = device.get("activity_token").and_then(Value::as_str).unwrap_or_default();
+            if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Ok(route) = route(device, config.as_ref()) else { continue };
+            // Through the relay, a new send token (rotated, or the phone re-registered) starts afresh.
+            let token = &match &route {
+                Route::Relay { send_token, .. } => format!("{token} {send_token}"),
+                Route::Direct(_) => token.to_owned(),
+            };
+            running.insert(token.to_owned());
+            if dead.contains(token) {
+                continue;
+            }
+            let now = now_ms();
+            let (priority, end) = match next_try(sent.get(token), failed.get(token).copied(), counts, now, zero_since) {
+                Next::Nothing => continue,
+                Next::At(at) => {
+                    due = Some(due.map_or(at, |d| d.min(at)));
+                    continue;
+                }
+                Next::Send { priority } => (priority, false),
+                Next::End => (5, true),
+            };
+            let (outcome, answer) = match &route {
+                Route::Relay { url, send_token } => relay_activity(url, send_token, counts, now, priority, end),
+                Route::Direct(config) => {
+                    let answer = send_activity(config, device, token, counts, now, priority, end);
+                    let phone_topic = device.get("topic").and_then(Value::as_str).is_some();
+                    (outcome(&answer, phone_topic), format!("{answer:?}"))
+                }
+            };
+            match outcome {
+                Outcome::Delivered => {
+                    failed.remove(token);
+                    sent.insert(token.to_owned(), Sent { counts, at_ms: now, ended: end });
+                    if end {
+                        tracing::info!("live activity to {id} ended: nothing to show");
+                    } else {
+                        tracing::info!("live activity to {id} updated: {} need you, {} working, {} done", counts.needs_you, counts.working, counts.done);
+                    }
+                }
+                Outcome::NoActivity => {
+                    tracing::debug!("live activity to {id}: the relay has no activity token yet; looking again in a minute");
+                    let at = now + RELAY_NO_ACTIVITY_RETRY_MS;
+                    failed.insert(token.to_owned(), at);
+                    due = Some(due.map_or(at, |d| d.min(at)));
+                }
+                Outcome::Dead => {
+                    tracing::info!("live activity to {id}: its token is gone ({answer}); waiting for a new one");
+                    failed.remove(token);
+                    sent.remove(token);
+                    dead.insert(token.to_owned());
+                }
+                Outcome::Retry { ms } => {
+                    tracing::warn!("live activity to {id}: {answer}; trying again in {} s", ms / 1000);
+                    let at = now + ms;
+                    failed.insert(token.to_owned(), at);
+                    due = Some(due.map_or(at, |d| d.min(at)));
+                }
+            }
+        }
+        sent.retain(|token, _| running.contains(token));
+        failed.retain(|token, _| running.contains(token));
+        dead.retain(|token| running.contains(token));
+    }
+}
+
+/// APNs's status and body for one Live Activity push, or why there's none.
+fn send_activity(config: &Config, device: &Value, token: &str, counts: Counts, now: u64, priority: u8, end: bool) -> Result<(u16, String), String> {
+    let environment = device.get("environment").and_then(Value::as_str).unwrap_or_default();
+    let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+    let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
+    let (headers, body) = activity_request(topic, counts, now, priority, end);
+    let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
+    let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
+    apns_answer(host, token, &auth_token(config, key)?, &headers, &body.to_string())
+}
+
+// ---- The push relay (herdr-mobile `relay/`): `POST {url}/v1/push` with a phone's send token.
+
+/// Whether pushes are on, looked up at most once a minute: `push.json` exists, or a phone in
+/// this core's devices doc has a relay entry.
+static ON: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+const ON_FOR: Duration = Duration::from_secs(60);
+/// "Off" is looked up again sooner, so a phone that just registered with the relay gets its first push.
+const OFF_FOR: Duration = Duration::from_secs(5);
+/// Neither a relay entry nor `push.json`: the phone just isn't pushed from this Mac (logged quietly).
+const NO_ROUTE: &str = "no relay entry, and no push.json for APNs";
+/// Bad relay URLs already warned about, so each is logged once.
+static BAD_RELAYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// The relay has no activity token for a phone: look again this much later.
+const RELAY_NO_ACTIVITY_RETRY_MS: u64 = 60_000;
+/// A 429 without a usable `Retry-After` waits this long; one with it at most `RELAY_RETRY_MAX_MS`
+/// (the relay's longest window is an hour).
+const RELAY_RETRY_DEFAULT_MS: u64 = 60_000;
+const RELAY_RETRY_MAX_MS: u64 = 60 * 60 * 1000;
+/// The longest `thread` the relay takes.
+const RELAY_THREAD_MAX: usize = 64;
+
+fn pushes_on(core: &Core) -> bool {
+    if config().is_some() {
+        return true;
+    }
+    let mut on = ON.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((was, at)) = *on
+        && at.elapsed() < if was { ON_FOR } else { OFF_FOR }
+    {
+        return was;
+    }
+    let now = core.call("doc.get", json!({ "name": DEVICES_DOC })).ok().is_some_and(|d| push_enabled(false, d.get("value").unwrap_or(&Value::Null)));
+    *on = Some((now, Instant::now()));
+    now
+}
+
+/// Pushes are on with `push.json`, or when any phone in the devices doc has a relay entry.
+fn push_enabled(has_config: bool, devices: &Value) -> bool {
+    has_config || devices.as_object().is_some_and(|d| d.values().any(|device| device.get("relay").is_some_and(|r| r.is_object())))
+}
+
+/// How one phone is pushed.
+#[derive(Clone, Debug, PartialEq)]
+enum Route<'a> {
+    /// Through the relay: its checked base URL (`https://host`) and the phone's send token.
+    Relay { url: String, send_token: String },
+    /// Straight to APNs with this Mac's keys.
+    Direct(&'a Config),
+}
+
+/// The relay when the phone has a usable relay entry, else APNs when this Mac has `push.json`.
+/// A relay entry that fails the checks falls back to APNs (no token leaves this Mac).
+fn route<'a>(device: &Value, config: Option<&'a Config>) -> Result<Route<'a>, String> {
+    let extra = config.map_or(&[][..], |c| c.relay_hosts.as_slice());
+    let relay = device.get("relay").filter(|r| !r.is_null()).map(|relay| {
+        let url = relay_base(relay.get("url").and_then(Value::as_str).unwrap_or_default(), extra)?;
+        let send_token = relay.get("send_token").and_then(Value::as_str).unwrap_or_default();
+        if !send_token_ok(send_token) {
+            return Err("relay send token is missing or has unexpected characters".to_owned());
+        }
+        Ok(Route::Relay { url, send_token: send_token.to_owned() })
+    });
+    match (relay, config) {
+        (Some(Ok(relay)), _) => Ok(relay),
+        (Some(Err(e)), Some(config)) => {
+            if BAD_RELAYS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).insert(e.clone()) {
+                tracing::warn!("push: ignoring a phone's relay entry ({e}); sending straight to APNs");
+            }
+            Ok(Route::Direct(config))
+        }
+        (Some(Err(e)), None) => Err(e),
+        (None, Some(config)) => Ok(Route::Direct(config)),
+        (None, None) => Err(NO_ROUTE.into()),
+    }
+}
+
+/// A relay URL from the devices doc, which any herdr client can write: `https://<host>` (a
+/// trailing `/` allowed; no path, port, query or credentials), where the host is under
+/// `herdr-push.<account>.workers.dev` or listed in `push.json`'s `relay_hosts`. So the send token only goes where
+/// the relay can be.
+fn relay_base(url: &str, extra_hosts: &[String]) -> Result<String, String> {
+    let rest = url.strip_prefix("https://").ok_or("relay url is not https://")?;
+    let host = rest.strip_suffix('/').unwrap_or(rest).to_ascii_lowercase();
+    let labels_ok = !host.is_empty() && host.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    if !labels_ok {
+        return Err("relay url must be https://<host> alone".into());
+    }
+    // The relay's own name (`herdr-push`, on someone's workers.dev subdomain): any worker can
+    // be on workers.dev, so the name narrows it further.
+    let workers = host.strip_prefix("herdr-push.").and_then(|h| h.strip_suffix(".workers.dev")).is_some_and(|sub| !sub.is_empty() && !sub.contains('.'));
+    if !workers && !extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+        return Err(format!("relay host {host} is not under .workers.dev nor in push.json's relay_hosts"));
+    }
+    Ok(format!("https://{host}"))
+}
+
+/// A send token is base64url (32 random bytes); anything else could break out of curl's config.
+fn send_token_ok(token: &str) -> bool {
+    (16..=512).contains(&token.len()) && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The relay's alert body for an APNs alert payload built here (`aps` and the sealed `h`): the
+/// relay builds `aps` itself, so only the sealed message, category and thread go.
+fn relay_alert_body(payload: &Value, category: &str) -> Value {
+    let thread = relay_thread(payload["aps"]["thread-id"].as_str().unwrap_or_default());
+    json!({ "kind": "alert", "sealed": payload["h"], "category": category, "thread": thread, "priority": 10 })
+}
+
+/// A thread id as the relay takes it: `[A-Za-z0-9._-]`, at most 64. Anything else (the `/` in
+/// `core/terminal`) becomes `.`, so `studio/twenty7/t9` stays distinct as `studio.twenty7.t9`.
+fn relay_thread(thread: &str) -> String {
+    thread.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '.' }).take(RELAY_THREAD_MAX).collect()
+}
+
+/// The relay's body for a Live Activity update or end (`activity_request`'s, in the relay's words).
+fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool) -> Value {
+    let now = now_ms / 1000;
+    let count = |n: u32| n.min(10_000);
+    let mut body = json!({
+        "kind": "activity",
+        "event": if end { "end" } else { "update" },
+        "content_state": {
+            "needsYou": count(counts.needs_you),
+            "working": count(counts.working),
+            "done": count(counts.done),
+            "top": null,
+            "updatedMs": now_ms,
+        },
+        "stale_date": now + ACTIVITY_STALE_S,
+        "priority": priority,
+    });
+    if end {
+        body["dismissal_date"] = json!(now + ACTIVITY_DISMISS_S);
+    }
+    body
+}
+
+/// What the relay answered: HTTP status, `Retry-After`, body.
+#[derive(Debug, Clone, PartialEq)]
+struct RelayAnswer {
+    status: u16,
+    retry_after: Option<String>,
+    body: String,
+}
+
+/// Sends one alert through the relay.
+fn relay_post(url: &str, send_token: &str, body: &Value) -> Result<(), String> {
+    let answer = relay_answer(url, send_token, &body.to_string())?;
+    match answer.status {
+        200 => Ok(()),
+        status => Err(format!("the relay answered {status}: {}", answer.body.trim())),
+    }
+}
+
+/// Sends one Live Activity push through the relay: what it means, and the answer to log.
+fn relay_activity(url: &str, send_token: &str, counts: Counts, now: u64, priority: u8, end: bool) -> (Outcome, String) {
+    let answer = relay_answer(url, send_token, &relay_activity_body(counts, now, priority, end).to_string());
+    (relay_outcome(&answer), format!("{answer:?}"))
+}
+
+/// The relay's answer for a Live Activity push, as `Outcome`: 200 delivered; 410 or `gone`
+/// (APNs refused the token) and 401 (the send token was revoked or rotated) dead; 429 after its
+/// `Retry-After`; 409 `no_activity` as no token; an APNs refusal passed on (`{"apns": …}`) as
+/// APNs's own would be (the relay's topic, not the phone's); anything else after the gap.
+fn relay_outcome(answer: &Result<RelayAnswer, String>) -> Outcome {
+    let Ok(answer) = answer else { return Outcome::Retry { ms: ACTIVITY_GAP_MS } };
+    let body = serde_json::from_str::<Value>(&answer.body).unwrap_or(Value::Null);
+    let error = body.get("error").and_then(Value::as_str);
+    match (answer.status, error) {
+        (200, _) => Outcome::Delivered,
+        (410 | 401, _) | (_, Some("gone")) => Outcome::Dead,
+        (429, _) => Outcome::Retry { ms: retry_after_ms(answer.retry_after.as_deref()) },
+        (409, Some("no_activity")) => Outcome::NoActivity,
+        _ => match body.get("apns").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok()).filter(|&s| s != 200) {
+            Some(apns) => outcome(&Ok((apns, answer.body.clone())), false),
+            None => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+        },
+    }
+}
+
+/// `Retry-After` in seconds, as ms: at least a second, at most an hour; missing or a date, a minute.
+fn retry_after_ms(header: Option<&str>) -> u64 {
+    header
+        .and_then(|h| h.trim().parse::<u64>().ok())
+        .map_or(RELAY_RETRY_DEFAULT_MS, |s| s.saturating_mul(1000).clamp(1000, RELAY_RETRY_MAX_MS))
+}
+
+/// POST one body to `{url}/v1/push`. As with `apns_answer`, the send token and body reach curl
+/// as a config on stdin, never as arguments; only https is allowed and no redirect is followed.
+fn relay_answer(url: &str, send_token: &str, body: &str) -> Result<RelayAnswer, String> {
+    let config = relay_curl_config(url, send_token, body)?;
+    let mut child = Command::new("/usr/bin/curl")
+        // -q first: ignore ~/.curlrc, which could turn on tracing that logs the token.
+        .args(["-q", "-sS", "--proto", "=https", "--max-time", "15", "-w", "\n%header{retry-after}\n%{http_code}", "-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child.stdin.take().ok_or("no stdin")?.write_all(config.as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    relay_answer_of(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| format!("no answer from the relay: {}", String::from_utf8_lossy(&out.stderr).trim()))
+}
+
+/// curl's output with `-w "\n%header{retry-after}\n%{http_code}"`.
+fn relay_answer_of(stdout: &str) -> Option<RelayAnswer> {
+    let mut parts = stdout.rsplitn(3, '\n');
+    let status = parts.next()?.trim().parse::<u16>().ok().filter(|&s| s > 0)?;
+    let retry_after = parts.next()?.trim();
+    Some(RelayAnswer { status, retry_after: (!retry_after.is_empty()).then(|| retry_after.to_owned()), body: parts.next().unwrap_or_default().to_owned() })
+}
+
+/// The curl config for one relay push. `url` is `relay_base`'s; both it and the token are
+/// checked again here, since a quote or newline in either could add curl options.
+fn relay_curl_config(url: &str, send_token: &str, body: &str) -> Result<String, String> {
+    let host = url.strip_prefix("https://").unwrap_or_default();
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return Err("relay url has unexpected characters".into());
+    }
+    if !send_token_ok(send_token) {
+        return Err("relay send token has unexpected characters".into());
+    }
+    Ok(format!(
+        "url = \"https://{host}/v1/push\"\nheader = \"authorization: Bearer {send_token}\"\nheader = \"content-type: application/json\"\ndata-raw = \"{}\"\n",
+        quote_curl(body)
+    ))
+}
+
+// ---- APNs.
+
+fn send(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) -> Result<(), String> {
+    let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
+    let (token, environment, notify_key) = (text("token"), text("environment"), text("notify_key"));
+    let route = route(device, config)?;
+    if let Route::Direct(config) = route {
+        if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("no valid device token".into());
+        }
+        config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+    }
+    let notify_key = B64.decode(notify_key).map_err(|e| e.to_string())?;
+    let (ct, sealed) = seal(plain, &notify_key)?;
+    let state = message["state"].as_str().unwrap_or_default();
+    let kind = message.get("kind").and_then(Value::as_str);
+    let category = match (state, kind) {
+        ("blocked", Some("permission")) => "HERDR_PERMISSION",
+        ("blocked", Some("question")) => "HERDR_QUESTION",
+        _ => "HERDR_INFO",
+    };
+    let payload = json!({
+        "aps": {
+            "alert": { "title": "Herdr", "body": "An agent needs you" },
+            "mutable-content": 1,
+            "category": category,
+            "sound": "default",
+            "thread-id": format!("{}/{}", message["core"].as_str().unwrap_or_default(), message["terminal"].as_str().unwrap_or_default()),
+        },
+        "h": { "v": 1, "ct": B64.encode(ct), "box": B64.encode(sealed) },
+    });
+    let config = match route {
+        Route::Relay { url, send_token } => {
+            relay_post(&url, &send_token, &relay_alert_body(&payload, category))?;
+            tracing::info!("pushed {} to a phone (relay)", message["terminal"]);
+            return Ok(());
+        }
+        Route::Direct(config) => config,
+    };
+    let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+    let auth = auth_token(config, key)?;
+    let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
+    let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
+    let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
+    apns_post(host, token, &auth, &headers, &payload.to_string())?;
+    tracing::info!("pushed {} to a phone ({environment})", message["terminal"]);
+    Ok(())
+}
+
+/// POST one push to APNs. curl speaks HTTP/2, which APNs requires. The provider
+/// token, headers and body all reach curl as a config on stdin (`-K -`), never as
+/// arguments: anything in argv can be read by every local process (`ps`), and the
+/// token stays valid for 40 minutes.
+fn apns_post(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<(), String> {
+    match apns_answer(host, device_token, auth, headers, body)? {
+        (200, _) => Ok(()),
+        (status, reason) => Err(format!("APNs answered {status}: {}", reason.trim())),
+    }
+}
+
+/// `apns_post`, keeping what APNs answered: its HTTP status and response body (a JSON
+/// `reason` when refused), or why curl got no answer. Live Activity pushes tell a dead
+/// token (410, BadDeviceToken) from one worth trying again.
+fn apns_answer(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<(u16, String), String> {
+    if device_token.is_empty() || !device_token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("no valid device token".into());
+    }
+    let config = curl_config(host, device_token, auth, headers, body)?;
+    let mut child = Command::new("/usr/bin/curl")
+        // -q first: ignore ~/.curlrc, which could turn on tracing that logs the token.
+        .args(["-q", "-sS", "--http2", "--max-time", "15", "-w", "\n%{http_code}", "-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child.stdin.take().ok_or("no stdin")?.write_all(config.as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    answer_of(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| format!("no answer from APNs: {}", String::from_utf8_lossy(&out.stderr).trim()))
+}
+
+/// curl's output with `-w "\n%{http_code}"`: the response body, then the status on the last
+/// line (`000` when nothing answered).
+fn answer_of(stdout: &str) -> Option<(u16, String)> {
+    let (body, status) = stdout.rsplit_once('\n').unwrap_or(("", stdout));
+    status.trim().parse::<u16>().ok().filter(|&s| s > 0).map(|s| (s, body.to_owned()))
+}
+
+/// The curl config for one push. Header values come partly from the devices doc,
+/// which any herdr client can write, so they're limited to safe characters: a
+/// quote or newline there could otherwise add curl options of its own.
+fn curl_config(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<String, String> {
+    let safe = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !safe(auth) {
+        return Err("provider token has unexpected characters".into());
+    }
+    let mut config = format!("url = \"https://{host}/3/device/{device_token}\"\nheader = \"authorization: bearer {auth}\"\n");
+    for (name, value) in headers {
+        if !safe(name) || !safe(value) {
+            return Err(format!("refusing unsafe APNs header {name}"));
+        }
+        config += &format!("header = \"{name}: {value}\"\n");
+    }
+    // data-raw, not data-binary: a body starting with `@` must never name a local file to upload.
+    config += &format!("data-raw = \"{}\"\n", quote_curl(body));
+    Ok(config)
+}
+
+/// Escape text for a double-quoted curl config value.
+fn quote_curl(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Wire format v1: (ML-KEM-1024 ciphertext, nonce || AES-256-GCM ciphertext || tag).
+pub fn seal(plain: &[u8], encapsulation_key: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let key = Key::<EncapsulationKey1024>::try_from(encapsulation_key).map_err(|_| "notify key is not 1568 bytes".to_owned())?;
+    let ek = EncapsulationKey1024::new(&key).map_err(|_| "notify key is not a valid ML-KEM-1024 key".to_owned())?;
+    let (ct, ss) = ek.encapsulate();
+    let mut okm = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(ct.as_slice()), ss.as_slice()).expand(INFO, &mut okm).map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&okm).map_err(|e| e.to_string())?;
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let sealed = cipher.encrypt(&Nonce::from(nonce), plain).map_err(|e| e.to_string())?;
+    let mut boxed = nonce.to_vec();
+    boxed.extend_from_slice(&sealed);
+    Ok((ct.to_vec(), boxed))
+}
+
+/// The APNs provider token for a key, cached for 40 minutes.
+fn auth_token(config: &Config, key: &KeyConfig) -> Result<String, String> {
+    let mut tokens = TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    let tokens = tokens.get_or_insert_with(HashMap::new);
+    if let Some((token, made)) = tokens.get(&key.key_id) {
+        if made.elapsed() < TOKEN_FOR {
+            return Ok(token.clone());
+        }
+    }
+    let pem = std::fs::read_to_string(crate::mods::app_dir().join(&key.p8)).map_err(|e| format!("{}: {e}", key.p8))?;
+    let token = provider_token(&pem, &key.key_id, &config.team, now_ms() / 1000)?;
+    tokens.insert(key.key_id.clone(), (token.clone(), Instant::now()));
+    Ok(token)
+}
+
+pub fn provider_token(pem: &str, key_id: &str, team: &str, issued_at: u64) -> Result<String, String> {
+    let signing = SigningKey::from_pkcs8_pem(pem).map_err(|e| format!("APNs key: {e}"))?;
+    let b64 = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+    let header = b64(json!({ "alg": "ES256", "kid": key_id }).to_string().as_bytes());
+    let claims = b64(json!({ "iss": team, "iat": issued_at }).to_string().as_bytes());
+    let signature: Signature = signing.sign(format!("{header}.{claims}").as_bytes());
+    Ok(format!("{header}.{claims}.{}", b64(&signature.to_bytes())))
+}
+
+/// Who was at a Mac in the last 10 minutes: this one, or one this core reaches.
+fn someone_present(core: &Core) -> Option<String> {
+    let now = now_ms();
+    if last_input_ms().is_some_and(|t| now.saturating_sub(t) < PRESENT_MS) {
+        return Some("this Mac".into());
+    }
+    let machines = core.call("machine.list", json!({})).ok()?;
+    for machine in machines.get("machines").and_then(Value::as_array).into_iter().flatten() {
+        let Some(name) = machine.get("name").and_then(Value::as_str) else { continue };
+        let Ok(doc) = core.call("doc.get", json!({ "name": PRESENCE_DOC, "on": name })) else { continue };
+        if let Some(t) = doc.get("value").and_then(|v| v.get("last_input_ms")).and_then(Value::as_u64) {
+            if now.saturating_sub(t) < PRESENT_MS {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Reads a document, changes it, and writes it back if nobody wrote it in between.
+pub(crate) fn set_doc(core: &Core, name: &str, on: Option<&str>, change: impl Fn(&Value) -> Value) -> Result<(), String> {
+    for _ in 0..3 {
+        let mut params = json!({ "name": name });
+        if let Some(on) = on {
+            params["on"] = json!(on);
+        }
+        let current = core.call("doc.get", params.clone()).map_err(|e| e.to_string())?;
+        params["version"] = current.get("version").cloned().unwrap_or(json!(0));
+        params["value"] = change(current.get("value").unwrap_or(&Value::Null));
+        if core.call("doc.set", params).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(format!("{name}: kept changing"))
+}
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// When this Mac's keyboard or mouse was last used, ms since the epoch.
+#[cfg(target_os = "macos")]
+pub(crate) fn last_input_ms() -> Option<u64> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    }
+    let idle = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
+    Some(now_ms().saturating_sub((idle * 1000.0) as u64))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn last_input_ms() -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ml_kem::{Decapsulate, DecapsulationKey, KeyExport, MlKem1024};
+    use p256::ecdsa::{VerifyingKey, signature::Verifier};
+    use p256::pkcs8::EncodePrivateKey;
+
+    #[test]
+    fn a_sealed_payload_opens_with_the_notify_key() {
+        let seed: [u8; 64] = std::array::from_fn(|i| i as u8);
+        let dk = DecapsulationKey::<MlKem1024>::from_seed(seed.into());
+        let ek = dk.encapsulation_key().to_bytes();
+        let (ct, sealed) = seal(b"{\"terminal\":\"t7\"}", ek.as_slice()).unwrap();
+        assert_eq!(ct.len(), 1568);
+        let ss = dk.decapsulate(&ct.as_slice().try_into().unwrap());
+        let mut okm = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(&ct), ss.as_slice()).expand(INFO, &mut okm).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&okm).unwrap();
+        let (nonce, rest) = sealed.split_at(12);
+        let plain = cipher.decrypt(&Nonce::try_from(nonce).unwrap(), rest).unwrap();
+        assert_eq!(plain, b"{\"terminal\":\"t7\"}");
+    }
+
+    #[test]
+    fn a_wrong_notify_key_is_refused() {
+        assert!(seal(b"x", &[0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn the_provider_token_is_a_valid_es256_jwt() {
+        let signing = SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let pem = signing.to_pkcs8_pem(Default::default()).unwrap();
+        let token = provider_token(&pem, "KEYID12345", "TEAMID1234", 1_800_000_000).unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let decode = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).unwrap();
+        let header: Value = serde_json::from_slice(&decode(parts[0])).unwrap();
+        assert_eq!(header, json!({ "alg": "ES256", "kid": "KEYID12345" }));
+        let claims: Value = serde_json::from_slice(&decode(parts[1])).unwrap();
+        assert_eq!(claims, json!({ "iss": "TEAMID1234", "iat": 1_800_000_000u64 }));
+        let signature = Signature::from_slice(&decode(parts[2])).unwrap();
+        VerifyingKey::from(&signing).verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature).unwrap();
+    }
+
+    #[test]
+    fn a_muted_terminal_is_never_pushed_and_a_snoozed_one_only_when_blocked() {
+        let now = 1_800_000_000_000u64;
+        let muted = json!({ "herdr.mute": "1" });
+        for state in ["blocked", "done", "error"] {
+            assert_eq!(held_back(&muted, state, now), Some("muted"), "{state}");
+        }
+        assert_eq!(held_back(&json!({ "herdr.mute": "" }), "done", now), None, "an emptied label is gone");
+        let snoozed = json!({ "fleet.snooze": (now + 60_000).to_string() });
+        assert_eq!(held_back(&snoozed, "done", now), Some("snoozed"));
+        assert_eq!(held_back(&snoozed, "error", now), Some("snoozed"));
+        assert_eq!(held_back(&snoozed, "blocked", now), None, "a blocked agent is never hidden");
+        let over = json!({ "fleet.snooze": (now - 1).to_string() });
+        assert_eq!(held_back(&over, "done", now), None, "the snooze ended");
+        assert_eq!(held_back(&json!({ "fleet.snooze": "soon" }), "done", now), None);
+        assert_eq!(held_back(&Value::Null, "done", now), None);
+    }
+
+    fn line(v: Value) -> String {
+        v.to_string()
+    }
+
+    fn prompt(text: &str) -> String {
+        line(json!({ "type": "user", "message": { "role": "user", "content": text } }))
+    }
+
+    fn reply(id: &str, blocks: Value) -> String {
+        line(json!({ "type": "assistant", "message": { "id": id, "role": "assistant", "content": blocks } }))
+    }
+
+    fn tool_result() -> String {
+        line(json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "x", "content": "ok" }] } }))
+    }
+
+    #[test]
+    fn the_final_answer_is_the_last_reply_of_the_turn() {
+        let lines = [
+            "{ not json".to_owned(),
+            prompt("first question"),
+            reply("m1", json!([{ "type": "text", "text": "old answer" }])),
+            prompt("second question"),
+            reply("m2", json!([{ "type": "text", "text": "Looking." }, { "type": "tool_use", "id": "x", "name": "Read", "input": {} }])),
+            tool_result(),
+            // One reply over two lines, one per content block.
+            reply("m3", json!([{ "type": "text", "text": "All   done:\n\n- one" }])),
+            reply("m3", json!([{ "type": "text", "text": "- two" }])),
+            line(json!({ "type": "system", "subtype": "turn_duration" })),
+            line(json!({ "type": "assistant", "isSidechain": true, "message": { "id": "s", "content": [{ "type": "text", "text": "a sub-agent" }] } })),
+            String::new(),
+        ]
+        .join("\n");
+        assert_eq!(last_answer(&lines).as_deref(), Some("All done: - one - two"));
+    }
+
+    #[test]
+    fn a_last_line_that_does_not_parse_gives_no_answer() {
+        let lines = [reply("m1", json!([{ "type": "text", "text": "an older answer" }])), "{\"type\":\"assistant\",\"mess".to_owned()].join("\n");
+        assert_eq!(last_answer(&lines), None, "not the older answer: the fallback body is used");
+    }
+
+    #[test]
+    fn a_turn_without_text_has_no_final_answer() {
+        let lines = [
+            reply("m1", json!([{ "type": "text", "text": "earlier turn" }])),
+            prompt("do it"),
+            reply("m2", json!([{ "type": "tool_use", "id": "x", "name": "Bash", "input": {} }])),
+            tool_result(),
+        ]
+        .join("\n");
+        assert_eq!(last_answer(&lines), None);
+        assert_eq!(last_answer(""), None);
+    }
+
+    #[test]
+    fn a_long_final_answer_is_cut_to_400_characters() {
+        let long = "word ".repeat(200);
+        let answer = last_answer(&reply("m1", json!([{ "type": "text", "text": long }]))).unwrap();
+        assert_eq!(answer.chars().count(), 400);
+        assert!(answer.ends_with("word…"));
+        assert_eq!(cut("ab cd", 4), "ab…", "no space before the ellipsis");
+        assert_eq!(cut("é".repeat(400).as_str(), 400).chars().count(), 400);
+        assert_eq!(cut("é".repeat(401).as_str(), 400).chars().count(), 400);
+    }
+
+    #[test]
+    fn the_tail_starts_at_a_whole_line() {
+        let dir = std::env::temp_dir().join(format!("herdr-push-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.jsonl");
+        std::fs::write(&file, "aaaa\nbbbb\ncccc\n").unwrap();
+        assert_eq!(read_tail(&file, 7).unwrap(), "cccc\n");
+        assert_eq!(read_tail(&file, 100).unwrap(), "aaaa\nbbbb\ncccc\n");
+        // A line still being written is left out.
+        std::fs::write(&file, "aaaa\nbbbb\n{\"type\":\"assi").unwrap();
+        assert_eq!(read_tail(&file, 100).unwrap(), "aaaa\nbbbb\n");
+        assert_eq!(read_tail(&file, 12).unwrap(), "", "no whole line in the tail");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_transcript_is_found_from_the_session_record() {
+        let home = std::env::temp_dir().join(format!("herdr-push-home-{}", std::process::id()));
+        let projects = home.join(".claude/projects/-src-app-x");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+        std::fs::write(projects.join("abc-123.jsonl"), "").unwrap();
+        std::fs::write(home.join(".claude/sessions/42.json"), json!({ "pid": 42, "sessionId": "abc-123", "cwd": "/src/app.x" }).to_string()).unwrap();
+        let t = json!({ "foreground": { "pid": 42, "cwd": "/elsewhere" } });
+        assert_eq!(transcript_of(&home, &t), Some(projects.join("abc-123.jsonl")));
+        // This process's record, but its file is missing: no answer, not another file's.
+        std::fs::write(home.join(".claude/sessions/45.json"), json!({ "pid": 45, "sessionId": "gone", "cwd": "/src/app.x" }).to_string()).unwrap();
+        let claude = |pid: u64| json!({ "foreground": { "pid": pid, "name": "claude", "argv": ["claude", "--resume"], "cwd": "/src/app.x" } });
+        assert_eq!(transcript_of(&home, &claude(45)), None);
+        // Another process's record: the folder's one fresh transcript, but only for Claude Code.
+        std::fs::write(home.join(".claude/sessions/43.json"), json!({ "pid": 7, "sessionId": "zzz", "cwd": "/src/app.x" }).to_string()).unwrap();
+        assert_eq!(transcript_of(&home, &claude(43)), Some(projects.join("abc-123.jsonl")));
+        assert_eq!(transcript_of(&home, &json!({ "foreground": { "pid": 43, "name": "vim", "argv": ["vim"], "cwd": "/src/app.x" } })), None, "not Claude Code");
+        assert_eq!(transcript_of(&home, &json!({ "foreground": { "pid": 43, "cwd": "/src/app.x" } })), None, "can't tell what runs");
+        // Two fresh transcripts in the folder: could be either session's.
+        std::fs::write(projects.join("def-456.jsonl"), "").unwrap();
+        assert_eq!(transcript_of(&home, &claude(43)), None, "ambiguous");
+        std::fs::create_dir_all(projects.join("dir.jsonl")).unwrap();
+        std::fs::remove_file(projects.join("def-456.jsonl")).unwrap();
+        assert_eq!(transcript_of(&home, &claude(43)), Some(projects.join("abc-123.jsonl")), "a folder named .jsonl isn't a transcript");
+        assert_eq!(session_transcript(&home, &json!({ "pid": 42, "sessionId": "../x", "cwd": "/" }), 42), None);
+        assert_eq!(transcript_of(&home, &json!({ "foreground": { "pid": 44, "name": "claude", "cwd": "/nowhere" } })), None);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn claude_code_is_told_by_its_program_name() {
+        assert!(runs_claude(&json!({ "name": "claude" })));
+        assert!(runs_claude(&json!({ "argv": ["/opt/homebrew/bin/claude", "-c"] })));
+        assert!(runs_claude(&json!({ "name": "node", "argv": ["claude-code"] })));
+        assert!(!runs_claude(&json!({ "name": "zsh", "argv": ["-zsh"] })));
+        assert!(!runs_claude(&json!({ "name": "myclaude" })), "a word that merely contains it");
+        assert!(!runs_claude(&json!({})));
+    }
+
+    #[test]
+    fn project_folders_are_named_as_claude_code_names_them() {
+        assert_eq!(project_dir("/Users/k/github/herdr-app.worktrees/push-more"), "-Users-k-github-herdr-app-worktrees-push-more");
+        assert_eq!(project_dir("/tmp/é"), "-tmp--");
+        let long = format!("/{}", "a".repeat(250));
+        let dir = project_dir(&long);
+        assert!(dir.starts_with(&format!("-{}-", "a".repeat(199))), "cut at 200, then the hash");
+        assert!(dir.len() > 201 && dir[201..].chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    fn term(address: &str, status: Value, labels: Value) -> Value {
+        json!({ "address": address, "state": "live", "status": status, "labels": labels })
+    }
+
+    #[test]
+    fn done_counts_only_turns_nobody_has_seen() {
+        let at = |status: &str, turn: u64, seen: Option<&str>| {
+            let labels = seen.map_or(json!({}), |s| json!({ "herdr.seen": s }));
+            json!({ "address": "t1", "state": "live", "status": { "state": status }, "turn": turn, "labels": labels })
+        };
+        let done = |t: Value| counts(&json!({ "terminals": [t] })).done;
+        assert_eq!(done(at("done", 4, Some("4"))), 0, "looked at since it finished: idle, as in the window");
+        assert_eq!(done(at("done", 4, Some("3"))), 1, "finished after the last look");
+        assert_eq!(done(at("idle", 4, Some("3"))), 1, "the turn decides, not the core's word");
+        assert_eq!(done(at("idle", 4, Some("4"))), 0);
+        assert_eq!(done(at("done", 4, None)), 1, "no client shares herdr.seen: the core's word");
+        assert_eq!(done(at("idle", 4, None)), 0);
+        assert_eq!(done(at("done", 4, Some("junk"))), 1, "an unreadable label is no label");
+        assert_eq!(done(at("working", 9, Some("1"))), 0, "working is working");
+        assert_eq!(done(at("error", 9, Some("1"))), 0);
+        assert_eq!(done(json!({ "address": "t2", "state": "live", "turn": 9, "labels": { "herdr.seen": "1" } })), 0, "not an agent");
+    }
+
+    #[test]
+    fn counts_cover_live_terminals_local_and_remote() {
+        let now = now_ms();
+        let list = json!({ "terminals": [
+            term("t1", json!({ "state": "blocked", "kind": "permission" }), json!({})),
+            term("m2air/t2", json!({ "state": "working" }), json!({})),
+            json!({ "address": "t3", "state": "live", "status": { "state": "working" }, "records": { "r1": { "state": "blocked" } }, "labels": {} }),
+            term("t4", json!({ "state": "blocked" }), json!({ "herdr.mute": "1" })),
+            term("t5", json!({ "state": "blocked" }), json!({ "fleet.snooze": (now + 600_000).to_string() })),
+            term("studio/t6", json!({ "state": "done" }), json!({})),
+            term("t7", json!("done"), json!({})),
+            term("t8", json!({ "state": "idle" }), json!({})),
+            json!({ "address": "t9", "state": "finished", "status": { "state": "working" } }),
+        ]});
+        // t1, t3 (a blocked sub-agent) and t5 (snoozed but blocked) need you; muted t4 doesn't.
+        assert_eq!(counts(&list), Counts { needs_you: 3, working: 1, done: 2 });
+        assert_eq!(counts(&json!({})), Counts::default());
+    }
+
+    #[test]
+    fn a_herdr_ask_needs_you_while_it_stands() {
+        let at = |status: &str, turn: u64, ask: &str, muted: bool| {
+            let mut labels = json!({ "fleet.ask": ask });
+            if muted {
+                labels["herdr.mute"] = json!("1");
+            }
+            counts(&json!({ "terminals": [{ "address": "t1", "state": "live", "status": { "state": status }, "turn": turn, "labels": labels }] }))
+        };
+        assert_eq!(at("done", 7, "7|100|decide|Merge it?", false), Counts { needs_you: 1, working: 0, done: 0 }, "asked on this turn: needs you, not done");
+        assert_eq!(at("idle", 7, "7|100|action|Run it", false).needs_you, 1);
+        assert_eq!(at("done", 8, "7|100|decide|Merge it?", false), Counts { needs_you: 0, working: 0, done: 1 }, "a reply moved the turn: the ask is over");
+        assert_eq!(at("working", 7, "7|100|decide|Merge it?", false), Counts { needs_you: 0, working: 1, done: 0 }, "at work again");
+        assert_eq!(at("done", 7, "7|100|decide|Merge it?", true).needs_you, 0, "muted never needs you");
+    }
+
+    #[test]
+    fn activity_updates_go_on_change_at_most_every_30_seconds_unless_more_need_you() {
+        let c = |needs_you, working, done| Counts { needs_you, working, done };
+        let at = 1_000_000u64;
+        assert_eq!(next(None, c(0, 1, 0), at, None), Next::Send { priority: 5 }, "a new activity gets the counts; only working is no news");
+        assert_eq!(next(None, c(1, 0, 0), at, None), Next::Send { priority: 10 });
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        assert_eq!(next(Some(&last), c(1, 1, 1), at + 5_000, None), Next::At(at + 30_000), "too soon");
+        assert_eq!(next(Some(&last), c(1, 1, 1), at + 30_000, None), Next::Send { priority: 10 }, "one more done is news");
+        assert_eq!(next(Some(&last), c(1, 3, 0), at + 30_000, None), Next::Send { priority: 5 }, "working churn isn't");
+        assert_eq!(next(Some(&last), c(2, 1, 0), at + 5_000, None), Next::Send { priority: 10 }, "more need you: at once");
+        assert_eq!(next(Some(&last), c(0, 3, 0), at + 5_000, None), Next::At(at + 30_000), "fewer need you waits");
+        assert_eq!(next(Some(&last), c(0, 3, 0), at + 30_000, None), Next::Send { priority: 5 }, "and isn't news");
+    }
+
+    #[test]
+    fn unchanged_counts_are_sent_again_every_10_minutes_unless_zero() {
+        let c = |needs_you, working, done| Counts { needs_you, working, done };
+        let at = 1_000_000u64;
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        assert_eq!(next(Some(&last), c(1, 2, 0), at + 5, None), Next::At(at + 600_000), "unchanged: wake for the refresh");
+        assert_eq!(next(Some(&last), c(1, 2, 0), at + 599_999, None), Next::At(at + 600_000));
+        assert_eq!(next(Some(&last), c(1, 2, 0), at + 600_000, None), Next::Send { priority: 5 }, "refreshed at priority 5");
+        assert_eq!(next(Some(&last), c(1, 2, 0), at + 3_600_000, None), Next::Send { priority: 5 }, "however late");
+        let zeros = Sent { counts: c(0, 0, 0), at_ms: at, ended: false };
+        assert_eq!(next(Some(&zeros), c(0, 0, 0), at + 600_000, None), Next::Nothing, "zeros aren't refreshed: they end");
+        let (_, body) = activity_request("x", c(1, 2, 0), at + 600_000, 5, false);
+        assert_eq!(body["aps"]["stale-date"], json!((at + 600_000) / 1000 + ACTIVITY_STALE_S), "a fresh stale-date");
+    }
+
+    #[test]
+    fn an_activity_with_nothing_to_show_for_two_minutes_is_ended_once() {
+        let zero = Counts::default();
+        let at = 1_000_000u64;
+        let last = Sent { counts: Counts { needs_you: 0, working: 1, done: 0 }, at_ms: at, ended: false };
+        let since = Some(at + 10_000);
+        // The zeros go out as an update first (after the gap), then the end is due 2 min on.
+        assert_eq!(next(Some(&last), zero, at + 10_000, since), Next::At(at + 30_000));
+        assert_eq!(next(Some(&last), zero, at + 30_000, since), Next::Send { priority: 5 });
+        let zeros = Sent { counts: zero, at_ms: at + 30_000, ended: false };
+        assert_eq!(next(Some(&zeros), zero, at + 60_000, since), Next::At(at + 130_000), "wake when it's due");
+        assert_eq!(next(Some(&zeros), zero, at + 130_000, since), Next::End);
+        assert_eq!(next(None, zero, at + 130_000, since), Next::End, "a new token with nothing to show");
+        let ended = Sent { counts: zero, at_ms: at + 130_000, ended: true };
+        assert_eq!(next(Some(&ended), zero, at + 900_000, since), Next::Nothing, "nothing more to that token");
+        assert_eq!(next(Some(&ended), Counts { needs_you: 1, working: 0, done: 0 }, at + 900_000, None), Next::Nothing, "not even when agents come back");
+        assert_eq!(next(Some(&zeros), Counts { needs_you: 0, working: 0, done: 1 }, at + 200_000, None), Next::Send { priority: 10 }, "something to show again: no end");
+    }
+
+    #[test]
+    fn an_activity_end_is_built_for_activitykit() {
+        let (headers, body) = activity_request("com.example.herdr", Counts::default(), 1_797_000_000_123, 5, true);
+        assert_eq!(headers[1], ("apns-push-type", "liveactivity".to_owned()));
+        assert_eq!(headers[3], ("apns-expiration", "1797000900".to_owned()), "15 minutes");
+        assert_eq!(body, json!({ "aps": {
+            "timestamp": 1_797_000_000u64,
+            "event": "end",
+            "content-state": { "needsYou": 0, "working": 0, "done": 0, "top": null, "updatedMs": 1_797_000_000_123u64 },
+            "dismissal-date": 1_797_000_060u64,
+        }}));
+    }
+
+    #[test]
+    fn a_live_activity_update_is_built_for_activitykit() {
+        let (headers, body) = activity_request("com.example.herdr", Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false);
+        assert_eq!(headers, vec![
+            ("apns-topic", "com.example.herdr.push-type.liveactivity".to_owned()),
+            ("apns-push-type", "liveactivity".to_owned()),
+            ("apns-priority", "10".to_owned()),
+            ("apns-expiration", "1797000900".to_owned()),
+        ]);
+        assert_eq!(body, json!({ "aps": {
+            "timestamp": 1_797_000_000u64,
+            "event": "update",
+            "content-state": { "needsYou": 2, "working": 5, "done": 1, "top": null, "updatedMs": 1_797_000_000_123u64 },
+            "stale-date": 1_797_000_900u64,
+        }}));
+        assert_eq!(activity_request("x", Counts::default(), 0, 5, false).0[2], ("apns-priority", "5".to_owned()));
+    }
+
+    #[test]
+    fn apns_answers_decide_whether_a_token_is_tried_again() {
+        assert_eq!(outcome(&Ok((200, String::new())), true), Outcome::Delivered);
+        assert_eq!(outcome(&Ok((410, r#"{"reason":"Unregistered"}"#.into())), true), Outcome::Dead, "the activity ended");
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadDeviceToken"}"#.into())), false), Outcome::Dead);
+        let setup = Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS };
+        let not_for_topic = Ok((400, r#"{"reason":"DeviceTokenNotForTopic"}"#.into()));
+        assert_eq!(outcome(&not_for_topic, true), Outcome::Dead, "the phone's own topic: another app's token");
+        assert_eq!(outcome(&not_for_topic, false), setup, "this Mac's push.json topic: maybe its typo, so every token is kept");
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadTopic"}"#.into())), true), setup, "this Mac's setup, not the token: slowly");
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"TopicDisallowed"}"#.into())), true), setup);
+        let gap = Outcome::Retry { ms: ACTIVITY_GAP_MS };
+        assert_eq!(outcome(&Ok((400, r#"{"reason":"BadPriority"}"#.into())), true), gap, "our mistake, not the token's");
+        assert_eq!(outcome(&Ok((400, "not json".into())), true), gap);
+        assert_eq!(outcome(&Ok((503, String::new())), true), gap);
+        assert_eq!(outcome(&Ok((429, String::new())), true), gap);
+        assert_eq!(outcome(&Err("curl: (28) timed out".into()), true), gap, "no answer");
+    }
+
+    #[test]
+    fn a_failed_push_is_tried_again_after_the_gap_and_an_end_until_delivered() {
+        let zero = Counts::default();
+        let at = 1_000_000u64;
+        let since = Some(at);
+        // The end push failed at +130 s: not ended, tried again 30 s later.
+        let zeros = Sent { counts: zero, at_ms: at, ended: false };
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 140_000, since), Next::At(at + 160_000));
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 160_000, since), Next::End);
+        // An update that failed goes again after the gap, even when more agents need you.
+        let one = Counts { needs_you: 1, working: 0, done: 0 };
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None), Next::At(at + 30_000));
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 30_000, None), Next::Send { priority: 10 });
+        // A setup problem waits its longer time, not the 30 s gap.
+        let later = at + ACTIVITY_SETUP_RETRY_MS;
+        assert_eq!(next_try(None, Some(later), one, at + 30_000, None), Next::At(later));
+        // Once it's past, it sends again (urgently, as someone needs you).
+        assert_eq!(next_try(None, Some(later), one, later + 1, None), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, None, one, at, None), Next::Send { priority: 10 }, "no failure: as before");
+    }
+
+    #[test]
+    fn the_mac_with_the_first_core_name_sends_live_activity_updates() {
+        let now = 10_000_000u64;
+        let alive = |core: &str| json!({ "core": core, "alive_ms": now - 60_000, "last_input_ms": 1 });
+        assert!(sends_activity("m2air", &[], now), "alone");
+        assert!(sends_activity("m2air", &[alive("studio"), alive("sixteen")], now));
+        assert!(!sends_activity("sixteen", &[alive("m2air")], now));
+        assert!(sends_activity("sixteen", &[json!({ "core": "m2air", "alive_ms": now - ALIVE_FOR_MS })], now), "m2air's Herdr stopped");
+        assert!(sends_activity("sixteen", &[json!({ "last_input_ms": now })], now), "an older Herdr that sends no activity");
+        assert!(sends_activity("m2air", &[alive("m2air")], now), "itself, seen through another core");
+    }
+
+    #[test]
+    fn curl_config_carries_token_and_body_off_the_command_line() {
+        let body = r#"{"aps":{"alert":{"title":"Herdr"}},"h":{"box":"a\\b"}}"#;
+        let config = curl_config("api.push.apple.com", "abcd12", "eyJ.eyJ.sig-_", &[("apns-topic", "dev.example.herdr"), ("apns-priority", "10")], body).unwrap();
+        assert_eq!(config, concat!(
+            "url = \"https://api.push.apple.com/3/device/abcd12\"\n",
+            "header = \"authorization: bearer eyJ.eyJ.sig-_\"\n",
+            "header = \"apns-topic: dev.example.herdr\"\n",
+            "header = \"apns-priority: 10\"\n",
+            "data-raw = \"{\\\"aps\\\":{\\\"alert\\\":{\\\"title\\\":\\\"Herdr\\\"}},\\\"h\\\":{\\\"box\\\":\\\"a\\\\\\\\b\\\"}}\"\n",
+        ));
+    }
+
+    #[test]
+    fn curl_config_refuses_values_that_could_add_options() {
+        for topic in ["dev.x\"\nurl = \"https://evil", "dev x", "dev.x\n", ""] {
+            assert!(curl_config("h", "ab", "tok", &[("apns-topic", topic)], "{}").is_err(), "{topic:?}");
+        }
+        assert!(curl_config("h", "ab", "tok\"\nx", &[], "{}").is_err());
+        assert!(apns_post("h", "not-hex", "tok", &[], "{}").is_err());
+    }
+
+    fn direct_config() -> Config {
+        Config { team: "T".into(), topic: "com.example.herdr".into(), keys: HashMap::new(), relay_hosts: vec!["relay.example.dev".into()] }
+    }
+
+    const SEND_TOKEN: &str = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde";
+
+    #[test]
+    fn a_relay_alert_carries_only_the_sealed_message_category_and_thread() {
+        let payload = json!({
+            "aps": { "alert": { "title": "Herdr", "body": "An agent needs you" }, "mutable-content": 1, "category": "HERDR_PERMISSION", "sound": "default", "thread-id": "studio/t7" },
+            "h": { "v": 1, "ct": "Q1Q=", "box": "Qk9Y" },
+        });
+        assert_eq!(relay_alert_body(&payload, "HERDR_PERMISSION").to_string(), r#"{"kind":"alert","sealed":{"v":1,"ct":"Q1Q=","box":"Qk9Y"},"category":"HERDR_PERMISSION","thread":"studio.t7","priority":10}"#);
+        assert_eq!(payload["aps"]["thread-id"], json!("studio/t7"), "APNs keeps its own thread id");
+        let note = note_payload(&note_message("studio", "m2air/t3", "Review", "x"), b"ct", b"box");
+        assert_eq!(relay_alert_body(&note, ""), json!({ "kind": "alert", "sealed": { "v": 1, "ct": "Y3Q=", "box": "Ym94" }, "category": "", "thread": "m2air.t3", "priority": 10 }), "a note: no buttons");
+        assert_eq!(relay_thread("studio/t5x"), "studio.t5x");
+        assert_eq!(relay_thread("studio/twenty7/t9"), "studio.twenty7.t9");
+        assert_eq!(relay_thread("my mac é/t_1-2"), "my.mac...t_1-2", "spaces and non-ASCII too");
+        assert_eq!(relay_thread(&format!("{}/t1", "é".repeat(70))), ".".repeat(64), "cut at 64");
+        assert_eq!(relay_thread(""), "");
+        let long = json!({ "aps": { "thread-id": "c".repeat(100) }, "h": {} });
+        assert_eq!(relay_alert_body(&long, "")["thread"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn a_relay_activity_body_is_built_in_the_relay_s_words() {
+        let update = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false);
+        assert_eq!(update.to_string(), r#"{"kind":"activity","event":"update","content_state":{"needsYou":2,"working":5,"done":1,"top":null,"updatedMs":1797000000123},"stale_date":1797000900,"priority":10}"#);
+        let end = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true);
+        assert_eq!(end, json!({
+            "kind": "activity", "event": "end",
+            "content_state": { "needsYou": 0, "working": 0, "done": 0, "top": null, "updatedMs": 1_797_000_000_123u64 },
+            "stale_date": 1_797_000_900u64, "dismissal_date": 1_797_000_060u64, "priority": 5,
+        }));
+        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false);
+        assert_eq!(many["content_state"]["needsYou"], json!(10_000), "within the relay's range");
+    }
+
+    #[test]
+    fn the_send_token_only_goes_to_https_workers_dev_or_a_listed_host() {
+        assert_eq!(relay_base("https://herdr-push.kf.workers.dev", &[]), Ok("https://herdr-push.kf.workers.dev".into()));
+        assert_eq!(relay_base("https://Herdr-Push.KF.workers.dev/", &[]), Ok("https://herdr-push.kf.workers.dev".into()));
+        let listed = vec!["relay.example.dev".to_owned()];
+        assert_eq!(relay_base("https://relay.example.dev", &listed), Ok("https://relay.example.dev".into()));
+        for bad in [
+            "http://herdr-push.kf.workers.dev",
+            "https://evil.example.com",
+            "https://workers.dev",
+            "https://evil.workers.dev",
+            "https://herdr-push.workers.dev",
+            "https://herdr-push.a.evil.workers.dev",
+            "https://evil.herdr-push.kf.workers.dev",
+            "https://.workers.dev",
+            "https://evil.com/.workers.dev",
+            "https://evil.com?.workers.dev",
+            "https://evil.com#.workers.dev",
+            "https://user@evil.com@x.workers.dev",
+            "https://x.workers.dev:8443",
+            "https://x.workers.dev/v1",
+            "https://x.workers.dev.evil.com",
+            "https://x..workers.dev",
+            "https://x.workers.dev\"\nurl = \"https://evil",
+            "",
+        ] {
+            assert!(relay_base(bad, &listed).is_err(), "{bad:?}");
+        }
+        assert!(send_token_ok(SEND_TOKEN));
+        for bad in ["", "short", "tok\"\nurl = x-aaaaaaaaaaaaaaa", "has space aaaaaaaaaaaaa", "plus+slash/aaaaaaaaaaaaa"] {
+            assert!(!send_token_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_phone_with_a_relay_entry_goes_through_the_relay_else_apns_with_push_json() {
+        let config = direct_config();
+        let relay = json!({ "token": "abcd", "relay": { "url": "https://herdr-push.kf.workers.dev", "send_token": SEND_TOKEN } });
+        let through = Route::Relay { url: "https://herdr-push.kf.workers.dev".into(), send_token: SEND_TOKEN.into() };
+        assert_eq!(route(&relay, Some(&config)), Ok(through.clone()), "the relay first, even with keys");
+        assert_eq!(route(&relay, None), Ok(through), "no push.json needed");
+        let plain = json!({ "token": "abcd" });
+        assert_eq!(route(&plain, Some(&config)), Ok(Route::Direct(&config)));
+        assert!(route(&plain, None).is_err(), "neither");
+        let elsewhere = json!({ "token": "abcd", "relay": { "url": "https://evil.example.com", "send_token": SEND_TOKEN } });
+        assert_eq!(route(&elsewhere, Some(&config)), Ok(Route::Direct(&config)), "a bad relay entry: APNs, and the token stays here");
+        assert!(route(&elsewhere, None).is_err());
+        let listed = json!({ "relay": { "url": "https://relay.example.dev", "send_token": SEND_TOKEN } });
+        assert!(matches!(route(&listed, Some(&config)), Ok(Route::Relay { .. })), "push.json's relay_hosts");
+        assert!(route(&listed, None).is_err(), "no push.json, no extra hosts");
+        let tokenless = json!({ "relay": { "url": "https://herdr-push.kf.workers.dev" } });
+        assert!(route(&tokenless, None).is_err());
+        assert_eq!(route(&json!({ "relay": null }), Some(&config)), Ok(Route::Direct(&config)));
+    }
+
+    #[test]
+    fn pushes_are_on_with_push_json_or_a_phone_with_a_relay_entry() {
+        let relay = json!({ "d1": { "token": "ab" }, "d2": { "relay": { "url": "https://x.workers.dev", "send_token": SEND_TOKEN } } });
+        assert!(push_enabled(false, &relay), "no push.json: the relay is enough");
+        assert!(!push_enabled(false, &json!({ "d1": { "token": "ab" } })), "no keys, no relay: off");
+        assert!(!push_enabled(false, &Value::Null), "no devices doc");
+        assert!(!push_enabled(false, &json!({ "d1": { "relay": null } })));
+        assert!(push_enabled(true, &Value::Null), "push.json alone, as before");
+    }
+
+    #[test]
+    fn relay_answers_map_onto_outcomes() {
+        let a = |status: u16, retry_after: Option<&str>, body: &str| Ok(RelayAnswer { status, retry_after: retry_after.map(str::to_owned), body: body.to_owned() });
+        assert_eq!(relay_outcome(&a(200, None, r#"{"apns":200}"#)), Outcome::Delivered);
+        assert_eq!(relay_outcome(&a(410, None, r#"{"error":"gone"}"#)), Outcome::Dead);
+        assert_eq!(relay_outcome(&a(400, None, r#"{"error":"gone"}"#)), Outcome::Dead, "gone, whatever the status");
+        assert_eq!(relay_outcome(&a(401, None, r#"{"error":"unauthorized"}"#)), Outcome::Dead, "revoked or rotated");
+        assert_eq!(relay_outcome(&a(429, Some("42"), "")), Outcome::Retry { ms: 42_000 });
+        assert_eq!(relay_outcome(&a(429, Some("0"), "")), Outcome::Retry { ms: 1_000 }, "at least a second");
+        assert_eq!(relay_outcome(&a(429, Some("86400"), "")), Outcome::Retry { ms: RELAY_RETRY_MAX_MS }, "capped at an hour");
+        assert_eq!(relay_outcome(&a(429, None, "")), Outcome::Retry { ms: RELAY_RETRY_DEFAULT_MS });
+        assert_eq!(relay_outcome(&a(429, Some("Wed, 21 Oct 2026 07:28:00 GMT"), "")), Outcome::Retry { ms: RELAY_RETRY_DEFAULT_MS });
+        assert_eq!(relay_outcome(&a(409, None, r#"{"error":"no_activity"}"#)), Outcome::NoActivity);
+        let gap = Outcome::Retry { ms: ACTIVITY_GAP_MS };
+        assert_eq!(relay_outcome(&a(503, None, "")), gap);
+        assert_eq!(relay_outcome(&a(502, None, r#"{"apns":503,"reason":"ServiceUnavailable"}"#)), gap);
+        assert_eq!(relay_outcome(&a(400, None, r#"{"apns":400,"reason":"BadTopic"}"#)), Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS }, "the relay's setup");
+        assert_eq!(relay_outcome(&a(400, None, r#"{"apns":400,"reason":"DeviceTokenNotForTopic"}"#)), Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS });
+        assert_eq!(relay_outcome(&a(400, None, r#"{"error":"bad_request"}"#)), gap);
+        assert_eq!(relay_outcome(&Err("curl: (28) timed out".into())), gap, "no answer");
+    }
+
+    #[test]
+    fn curl_s_relay_output_is_split_into_status_retry_after_and_body() {
+        assert_eq!(relay_answer_of("{\"apns\":200}\n\n200"), Some(RelayAnswer { status: 200, retry_after: None, body: "{\"apns\":200}".into() }));
+        assert_eq!(relay_answer_of("{\"error\":\n\"rate\"}\n30\n429"), Some(RelayAnswer { status: 429, retry_after: Some("30".into()), body: "{\"error\":\n\"rate\"}".into() }));
+        assert_eq!(relay_answer_of("\n\n000"), None, "nothing answered");
+        assert_eq!(relay_answer_of(""), None);
+    }
+
+    #[test]
+    fn relay_curl_config_carries_the_send_token_off_the_command_line() {
+        let config = relay_curl_config("https://herdr-push.kf.workers.dev", SEND_TOKEN, r#"{"kind":"alert"}"#).unwrap();
+        assert_eq!(config, format!(concat!(
+            "url = \"https://herdr-push.kf.workers.dev/v1/push\"\n",
+            "header = \"authorization: Bearer {}\"\n",
+            "header = \"content-type: application/json\"\n",
+            "data-raw = \"{{\\\"kind\\\":\\\"alert\\\"}}\"\n",
+        ), SEND_TOKEN));
+        assert!(relay_curl_config("https://x.workers.dev\"\nurl = \"https://evil", SEND_TOKEN, "{}").is_err());
+        assert!(relay_curl_config("http://x.workers.dev", SEND_TOKEN, "{}").is_err());
+        assert!(relay_curl_config("https://x.workers.dev", "tok\"\nurl = \"https://evil.example", "{}").is_err());
+    }
+
+    #[test]
+    fn quote_curl_escapes_quotes_backslashes_and_line_breaks() {
+        assert_eq!(quote_curl("a\"b\\c\nd\re\tf"), "a\\\"b\\\\c\\nd\\re\\tf");
+    }
+
+    #[test]
+    fn curl_s_output_is_split_into_status_and_apns_reason() {
+        assert_eq!(answer_of("\n200"), Some((200, String::new())));
+        assert_eq!(answer_of("{\"reason\":\"BadDeviceToken\"}\n400"), Some((400, r#"{"reason":"BadDeviceToken"}"#.to_owned())));
+        assert_eq!(answer_of("\n000"), None, "nothing answered");
+        assert_eq!(answer_of(""), None);
+    }
+
+    #[test]
+    fn live_activity_headers_pass_the_curl_config_check() {
+        let (headers, body) = activity_request("com.kfiducia.herdr", Counts { needs_you: 1, working: 0, done: 0 }, 1_797_000_000_000, 10, false);
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let config = curl_config("api.push.apple.com", "abcd12", "eyJ.eyJ.sig-_", &headers, &body.to_string()).unwrap();
+        assert!(config.contains("header = \"apns-topic: com.kfiducia.herdr.push-type.liveactivity\"\n"));
+        assert!(config.contains("header = \"apns-expiration: 1797000900\"\n"));
+    }
+}

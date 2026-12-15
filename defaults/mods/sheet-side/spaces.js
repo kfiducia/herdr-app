@@ -1,7 +1,8 @@
 // Workspace spaces adapted from Herdr's shipped spaces mod. Worktrees sit under their checkout,
 // grouped by machine when more than one is known. After a space's name, the repo
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
-// switch, right-click for its menu, drag to reorder.
+// switch, right-click for its menu, drag to reorder. A tab dragged here from the tab bar
+// (sheet-tabs shares it as "sheet.tab-drag") drops into the space under it.
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -31,6 +32,8 @@ function spaceLocations(sp, ps) {
   return { spaceByTab, locations };
 }
 const RAIL_CELL = 32;
+// { id, space } of a tab being dragged out of the tab bar (sheet-tabs sets and clears it).
+const TAB_DRAG = "sheet.tab-drag";
 // A space's name and its git tail never shrink below this, so a short one ("api")
 // stays readable instead of turning into an ellipsis next to a long branch.
 const SIDE_MIN = 48;
@@ -120,6 +123,8 @@ export class SpaceList {
     this.born = {};
     this.pressed = null;
     this.over = null;
+    this.tabDrag = null; // the tab being dragged from the tab bar, if any
+    this.tabOver = null; // the space it would drop into
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
     this.machinesLoaded = false;
@@ -538,6 +543,7 @@ export class SpaceList {
       .when(on, (el) => el.bg(t.selected))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
+      .when(this.tabOver === w.id, (el) => el.bg(t.hover).child(div().absolute().top(0).bottom(0).left(0).w(2).rounded(1).bg(t.accent)))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
           .when(fromIndex < i, line => line.bottom(0))
@@ -548,6 +554,7 @@ export class SpaceList {
         this.over = w.id;
       })
       .on_mouse_move((_e, cx) => {
+        this.tabHover(w, cx);
         if (this.pressed === null) return;
         const source = sp.find(s => s.id === this.pressed);
         const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
@@ -557,6 +564,7 @@ export class SpaceList {
         }
       })
       .on_mouse_up("left", (_e, cx) => {
+        if (this.tabDrop(w)) { cx.notify(); return; }
         const from = this.pressed;
         const over = this.over;
         this.pressed = null;
@@ -593,6 +601,11 @@ export class SpaceList {
       .items_center()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(this.tabOver === w.id, (el) => el.bg(t.hover).border_1().border_color(t.accent))
+      .on_mouse_move((_e, cx) => this.tabHover(w, cx))
+      // A press here starts no tab drag: a release after it is a plain click.
+      .on_mouse_down("left", () => { this.tabDrag = null; })
+      .on_mouse_up("left", (_e, cx) => { if (this.tabDrop(w)) cx.notify(); })
       .on_click(() => run("space.select", { id: w.id }))
       .on_mouse_down("right", () => this.menu(w))
       .tooltip(w.name)
@@ -603,7 +616,35 @@ export class SpaceList {
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
+  // A dragged tab can go into another space on its own machine (its terminals stay there).
+  tabTarget(w) {
+    const drag = this.tabDrag;
+    if (!drag || drag.space === w.id) return false;
+    const from = spaces().find(s => s.id === drag.space);
+    return Boolean(from) && (from.machine ?? null) === (w.machine ?? null);
+  }
+
+  tabHover(w, cx) {
+    if (!this.tabDrag) return;
+    const over = this.tabTarget(w) ? w.id : null;
+    if (this.tabOver !== over) { this.tabOver = over; cx.notify(); }
+  }
+
+  // Released over a space: true when a tab drag ended here (moved or not).
+  tabDrop(w) {
+    const drag = this.tabDrag;
+    if (!drag || this.pressed !== null) return false;
+    const go = this.tabTarget(w);
+    this.tabDrag = null;
+    this.tabOver = null;
+    setShared(TAB_DRAG, null);
+    if (go) run("tab.move", { id: drag.id, space: w.id });
+    return true;
+  }
+
   rows(t, collapsed, sp) {
+    this.tabDrag = shared(TAB_DRAG) ?? null;
+    if (!this.tabDrag) this.tabOver = null;
     const ms = machines();
     const colors = { ...(shared("space.colors") ?? {}) };
     let changed = false;

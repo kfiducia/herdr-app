@@ -121,6 +121,14 @@ the highlighted line shows where it will land.
   space's repo from its first terminal.
   If starting in an inherited folder fails, new spaces, tabs and splits retry in
   that machine's home. Explicit invalid folders still fail.
+  A **mixed tab** has a pane on another machine than its space's:
+  `pane.split {direction, machine}` (`machine` from `hc machine ls`, "" this
+  computer; the pane menu offers "Split right on <machine>"). The space's machine
+  keeps the layout; a split without `machine` stays on the split pane's machine.
+  Its document names such a terminal by core id (`<core id>/tN`); each screen
+  shows it as its own `machine/tN`, or a note in the pane when it doesn't know
+  that machine. The borrowed terminal has empty `herdr.space`/`herdr.tab` (so
+  its own machine doesn't make a space of it) and `herdr.home=<core id>/<space>/<tab>`.
 - A **tab** is a piece of work in a space: its terminals and how they're
   split right and down. One nobody named is called by its place (1, 2,
   ...), as in Herdr; `tab.rename` names it ("fix login"). A space
@@ -792,6 +800,11 @@ The main ones:
   in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
   closes its space and asks first unless confirmed),
   `tab.rename {id?, name}` ("": its number again), `tab.move {id?, index | by}` (by: places left (-) or right (+), skipping settled tabs as `tab.next` does, wrapping),
+  `tab.move {id?, space, index?}` (into another space on the same machine, index default
+  last: the same tab with its name, splits and running terminals, keep included; a space
+  on another machine is refused; the shown tab is followed there; a space left without
+  tabs closes). In the main layout, a tab's menu has Move to space, and a tab dragged
+  from the tab bar onto a space in the sidebar moves there,
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
@@ -801,6 +814,9 @@ The main ones:
   such tabs go last in their space, in the order made. `focus` is a boolean.
 - Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?}` (a new
   terminal, or a mod pane), `pane.close {pane?}`,
+  `close.undo {id?}` (a person's pane, tab or space close stays undoable for
+  10 s: its terminals run on hidden, and a toast offers the undo; closes by
+  scripts and agents end terminals at once),
   `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`,
   `pane.swap {pane?, direction | target}`, `pane.rename {pane?, name}` ("": unnamed
   again; `panes()[i].name`, kept with its tab), `pane.resize {direction, pane?, px?}` (moves
@@ -871,7 +887,16 @@ The main ones:
   Selection is null when absent or when no terminal view is attached.
   `terminal.pin {terminal, pinned}` (pins an agent to the top of the agent lists;
   kept on the terminal as `herdr.pinned`, so every Herdr client shows it, and
-  gone when the terminal ends; read it as `agents()` `pinned`). Copy, paste, paste-image and implicit
+  gone when the terminal ends; read it as `agents()` `pinned`).
+  `terminal.mute {terminal, muted}` mutes one terminal's attention alerts: when it
+  finishes or needs you there is no sound, no toast, no system notification and no
+  phone push, while its status, done dot, place in the lists and a settled tab
+  coming back stay. Kept on the terminal as the core label `herdr.mute=1` (only `1`
+  mutes; unmute writes it empty), so every Herdr client and the phone honor it; the terminal menu
+  has Mute alerts / Unmute alerts. Mute agents from the start with the label, e.g.
+  workers of an agent team that only the lead and the agent you talk to should ring for:
+  `hc run --label herdr.mute=1 -- claude`, and `hc label t7 herdr.mute=` to let it ring again.
+  Read it from `terminals()` `labels["herdr.mute"]`. Copy, paste, paste-image and implicit
   right-click targeting follow keyboard focus, including peek and floating terminals;
   with no terminal holding keyboard focus, they use the focused pane or block.
   Dragging a text selection past the terminal's top or bottom scrolls while held;
@@ -882,6 +907,26 @@ The main ones:
   Terminals display Kitty graphics, including Unicode placeholder images used by
   programs such as yazi; partial images and scrolling follow the placeholder cells.
 - Agents: `agent.next`, `agent.prev`, `agent.select {index}`, `agent.focus {terminal}`.
+- Notifications: `notification.show {title, body?, level?, icon?, timeout?, action?, system?, sound?}`
+  posts one the way Herdr's own agent alerts do, from a script, an agent or a key:
+  a toast drawn by the layout's notification mod (the same props as `notify()`),
+  the attention sound (`sound`: `"done"` or `"blocked"`; by default `"blocked"` for
+  level `error`/`warning`, else `"done"`; `false` for none; silent when settings
+  turn sounds off, in quiet hours and on a Mac not used last, see `sounds`) and, while Herdr is behind other apps and
+  someone is at this computer, a system notification (`system: false`: the toast
+  only). `level`: `info` (default), `success`, `warning`, `error`; `timeout` in ms;
+  `action: {name, args}` runs when the toast or system notification is clicked
+  (checked like any command), e.g. `{"name": "agent.focus", "args": {"terminal": "t7"}}`
+  to go to an agent. It replies `{overlay}`, the toast's id for `overlay.close`.
+  `herdr-app do notification.show --title "Review ready" --body "PR 12" --level success`.
+  When nobody is at any Mac, it is also pushed to Herdr mobile phones (`system: false`
+  doesn't), unless `action.args.terminal` names a muted terminal (or one whose labels
+  can't be read). On the desktop it shows either way: muting silences only automatic alerts.
+- Links: `herdr://terminal/<address>` (`open 'herdr://terminal/m2air/t2g'` on macOS;
+  a bare `t2g` is this computer's, and `/` may be written `%2F`) brings Herdr forward
+  and shows that terminal as `agent.focus` does, starting Herdr if needed;
+  `herdr://space/<id>` shows a space. No other command runs from a link. The
+  installed app registers `herdr://`; a build run from source doesn't.
 - Layout: `layout.switch {name?}`, `layout.toggle {id}`, `layout.show {id}`, `layout.hide {id}`,
   `layout.resize {id, px | weight}`, `layout.select {stack, child}`, `layout.set {layout}`
   (personal tree edits; on shipped layouts only click/look fields change),
@@ -889,7 +934,7 @@ The main ones:
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
   (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
-  `app.check_updates` (only a successful check reports Up to date; a failed check clears the checked time and can be retried), `app.update_core` (a newer herdr-core of this generation, terminals kept;
+  `app.check_updates` (check on demand, including when automatic checks are off), `app.download_update` (stage a release reported by `updates().app.available`), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
   `app.update` (restart into a downloaded update),
@@ -911,6 +956,16 @@ The main ones:
   explicitly forget the old identity and pair again with the same name and target.
   Other unreachable machines don't offer this.
 - Window: `window.minimize`, `window.maximize` (or back), `window.close`.
+- More windows: `window.new` (Cmd-Shift-N on macOS) opens another window showing
+  one space: `{space}` for an existing one, else a new space (`name`,
+  `folder`, as space.new). A space is shown in one window at a time: selecting
+  one another window shows brings that window forward, and `space.next` skips
+  it. Keys pressed in a window act on its space. `window.close {window}`
+  closes one (its space goes back to the main window; terminals keep
+  running). `herdr-app status` lists `windows`, `ls` gives each space's
+  `window`, mods read `spaces()[i].window` (absent: the main window). Extra
+  windows reopen on the next start (`windows.json`). They draw a plain tab
+  row, not the layout's mods, and dialogs open in the main window.
 - macOS: `app.quit`, `app.hide`, `app.hide_others`, `app.show_all`.
 
 When the user runs a command without a required name (a key, a click), Herdr
@@ -951,6 +1006,18 @@ What's about the user, never a look:
   goes there when clicked. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
   including the Play buttons in Settings > Alerts.
+  With several Macs connected, these two sounds play on the one whose keyboard
+  or mouse was used last, among those with sounds on and outside quiet hours
+  (for up to a minute after you move to another Mac, both can ring). With a
+  phone registered, none rings once every Mac has sat idle 10 minutes: the
+  phone gets the push then. Toasts still show everywhere, and mods'
+  `playSound` isn't affected. Linux and Windows can't tell input time, so they
+  always ring and never quiet another computer.
+  `quiet`: `{ "enabled": true, "from": "22:00", "to": "09:00" }` (local
+  time, wrapping past midnight; off by default) silences every sound in that
+  window, Herdr's and mods' `playSound`, while toasts still show. Settings >
+  Alerts has the switch. `playSound(sound, { always: true })` plays anyway
+  (a sound the person asked to hear). macOS and Linux; not yet on Windows.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
@@ -986,11 +1053,16 @@ What's about the user, never a look:
   precedence as fonts.
 - `appearance`: `"light"` or `"dark"` always; absent, the system's. A layout
   with a light and a dark theme shows the matching one.
-- Updates: an installed app downloads them by itself and offers Restart and
-  What changed. If the app crashes or is killed with a verified newer update
-  waiting, the next launch installs it before opening a window. The first
-  start after an app update also updates herdr-core
-  to the latest release of the same generation, keeping terminals running.
+- `updates`: `"auto"` (default) checks hourly, downloads and stages app updates,
+  and installs them on quit, on Restart to update, or on the next launch after
+  a crash. The first launch after the swap updates herdr-core within the same
+  generation and keeps its terminals running. `"notify"` checks hourly and
+  offers Download when an app update is available. `"off"` checks only on
+  Check now or `app.check_updates`. In both modes, choose Download and then Restart
+  to update. Core updates are manual. A nonempty `HERDR_APP_NO_UPDATE` value
+  other than `0` or `false` overrides the setting and disables in-app updates.
+  On macOS, Finder and Dock launches don’t inherit shell environment variables.
+  Set `"updates": "off"` in `settings.json` for GUI installs, including Homebrew casks.
   Package-managed cores stay with their package manager; Settings shows available releases.
   A core update error can be dismissed with its × or `overlay.close {id:"core-update-error"}`
   until the error changes or the update recovers.
@@ -1044,6 +1116,13 @@ What's about the user, never a look:
   `p` writes Linux primary selection. `s` is ignored; cut buffers `0`–`7`
   are treated as the system clipboard.
   Clipboard reads (`?`) are never allowed.
+- `local_echo`: in another machine's terminal on a slow link (an echo takes
+  over 40 ms), letters you type show at once, underlined, until that machine's
+  echo replaces them (default `true`). A run of typing shows only after the
+  first letter's real echo, so prompts that hide what you type (passwords)
+  never show it; Enter, arrows, control keys and pastes start a new run. A
+  guess the screen doesn't confirm within about three echo times goes away.
+  Set `false` to see only what the other machine sends.
 - `copy_on_select`: copy a mouse selection to the clipboard on release (default
   `true`). Set `false` to leave the clipboard untouched while keeping the selection
   visible; `terminal.copy` (Cmd+C/Ctrl+Shift+C) still copies it. Where Linux
@@ -1446,7 +1525,7 @@ All of it is in `herdr.d.ts`. In short:
   `timeout` is milliseconds, defaults to 30,000 and is capped at 600,000 (10 minutes),
   locally and remotely. It rejects on timeout, if the program cannot start or the machine cannot be reached.
   `hc(args)` (`hc read <t>` gives a terminal's text),
-  `home()`, `appHome()`, `playSound("done" | "blocked" | file)`.
+  `home()`, `appHome()`, `playSound("done" | "blocked" | file, { always? })` (silent in quiet hours unless `always`).
   `knownAgents({ on })`: the agents people can start (programs.json's
   `run`), most picked first, each `installed` or not there (asked of the
   shell agents start in; a remote Unix machine's login/interactive shell when supported);
@@ -1479,7 +1558,15 @@ All of it is in `herdr.d.ts`. In short:
   title changes, not on every render.
 - App icon badge: `setBadge(text)` puts `text` on the app's Dock icon (macOS; other platforms
   ignore it), e.g. `setBadge(blocked ? String(blocked) : null)`. The last call wins; `null` or `""`
-  clears it.
+  clears it. Until a mod shows text there, Herdr itself shows how many agents need you; the first
+  non-empty call hands the badge to mods until the app quits.
+- Menu bar status (macOS): while Herdr runs, its menu bar item is the ram from the app icon
+  followed by each count that isn't 0, in the phone's Live Activity colours: agents that need you
+  in orange (blocked, or asking with a `fleet.ask` label on their current turn; muted ones
+  never), working in blue, finished turns nobody has looked at in green. All quiet, the ram shows
+  alone, dimmed. Its menu lists the agents that need you, then the finished ones; choosing one
+  brings Herdr forward on that agent (`agent.focus`). It counts what this window's event feed
+  sees. While the core is away the ram is dimmed with a dash and the menu says "Reconnecting".
 - `notify({ ..., action: { name, args } })`: the toast runs the command when clicked.
 - This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod
   sees it; setting re-renders all), `nextCommand()` (key commands for this

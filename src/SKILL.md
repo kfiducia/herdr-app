@@ -20,8 +20,9 @@ prints the built-in command list even without an open window. Do not launch bare
 signal or restart the person's app or core. A window closing does not kill
 its terminals.
 
-`app.check_updates` checks for newer releases. Settings reports "Up to date"
-only after a successful check; on failure, check the connection and retry.
+`app.check_updates` checks for newer releases on demand, even when automatic
+checks are off. When Settings → Updates finds a version available, use
+`app.download_update` to stage it and `app.update` to restart into it.
 Package-managed cores are checked but updated through their package manager.
 Dismiss a core update error with its × or `overlay.close {id:"core-update-error"}`;
 it stays dismissed until the error changes or the update recovers.
@@ -50,6 +51,12 @@ herdr-app do agent.focus --terminal t7
 herdr-app do agent.select --index 3
 ```
 
+To give a space a window of its own (one per monitor, say), with the same
+terminals: `herdr-app do window.new --space <id>`; without `--space` it
+opens a new space there. `herdr-app status` lists the windows and
+`window.close --window w2` closes one. Commands from a script still act on
+the main window.
+
 `agent.select` uses the same navigation order as `agent.next` (1 = first).
 In `keys.json`, `agent.select:3` selects the third agent in that order.
 
@@ -60,6 +67,10 @@ herdr-app do space.new --name "remote api" --machine vps --folder /srv/api
 ```
 
 The folder is on that machine; tabs and splits in the space stay there.
+A split can put one pane on another machine (a mixed tab):
+`herdr-app do pane.split --direction right --machine vps` (`--machine ''`: this
+computer). The layout stays with the space's machine; the new terminal starts in
+that machine's home unless `--folder`, and splitting it again stays there.
 New-space keys and clicks follow the focused space's machine. Script commands
 without `--machine` still use this computer; `--machine ''` explicitly chooses it.
 The agent menu checks and starts agents in the remote Unix user's
@@ -89,6 +100,15 @@ the same tab. Give `direction` or `target`, not both. Focus stays with the same 
 
 ```sh
 herdr-app do pane.swap '{"pane":"p12","target":"p14"}'
+```
+
+`tab.move {id?, space, index?}` moves a tab into another space on the same machine
+(index 1 = first, default last). It is the same tab: its name, splits and running
+terminals (keep included) come along. A space on another machine is refused. The
+shown tab is followed into its new space; a space left without tabs closes.
+
+```sh
+herdr-app do tab.move '{"id":"tb3","space":"sp2","index":1}'
 ```
 
 `terminal.send_key {keys, terminal?}` sends one key such as `ctrl-b` in keys.json
@@ -121,6 +141,24 @@ with cell text, wide-character flags, and soft-wrap boundaries.
 terminal's screen and scrollback; Enter and Shift-Enter move between matches,
 Escape closes the bar while its find field has focus, and each terminal keeps its own query (reopening selects it, so typing replaces it).
 Clicking the terminal while the bar is open puts typing, including Escape, back in the program; the bar and its matches stay.
+
+To tell the person something that isn't an agent's turn ending (a review is
+ready, a job failed), post a notification. It shows as Herdr's own alerts do:
+a toast, the attention sound per their settings, a system notification while
+Herdr is behind other apps, and a push to their phone when nobody is at any Mac.
+`action` runs when it's clicked; `sound: false` keeps it quiet:
+
+```sh
+herdr-app do notification.show '{"title":"Review ready","body":"PR 12","level":"success","action":{"name":"agent.focus","args":{"terminal":"t7"}}}'
+```
+
+Agents you start for the person but report on yourself (workers of a team)
+can stay quiet: `hc run --label herdr.mute=1 ...` or `terminal.mute
+{terminal, muted: true}` fully silences their automatic done/needs-you
+alerts (no sound, toast, system notification or phone push), while their
+status still shows. A `notification.show` you post about a muted terminal is
+still shown on the desktop, but never pushed. Only mute when asked or when you report
+their results yourself.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or
