@@ -62,8 +62,10 @@ jobs:
           # checks below) and windows-x86_64 (windows-2022); put them back before
           # proposing changes upstream (yak HEB6).
           - { platform: macos-aarch64, runner: macos-15 }
-    # Fork: trusted code (main pushes, PRs from this repo's own branches) runs on the self-hosted Mac
-    # named by the repo variable MAC_RUNNER when it is set; fork PRs never do, and stay on GitHub's.
+    # Fork: main pushes and PRs from this repo's own branches run on the self-hosted Mac named by the
+    # repo variable MAC_RUNNER when it is set; other PRs stay on GitHub's. This is routing, not a
+    # guard (a PR's run uses its own copy of this file): the repo settings (collaborator-only PRs,
+    # approval for outside contributors) keep strangers' code off that Mac.
     # (GitHub's arm64 macOS pool stopped taking this repo's jobs, 2026-12-14.)
     runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MAC_RUNNER || matrix.runner }}
     timeout-minutes: 45
