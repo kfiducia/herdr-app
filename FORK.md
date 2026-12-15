@@ -39,8 +39,9 @@ the phone pairing and to running many Macs.
   the Secure Enclave.
 - **Pushing needs no Apple keys on the Mac.** A phone registered with the `herdr-push` relay gets
   its pushes through the relay, from every Mac. A Mac's own APNs key (`push.json`, see
-  `src/push.rs`) is used only for phones without a relay entry. So a new Mac (say, a work
-  machine) needs nothing but this app.
+  `src/push.rs`) is used for phones without a usable relay entry. So a new Mac (say, a work
+  machine) needs nothing but this app, once the phone has registered with that Mac's herdr-core
+  (phones register with each core separately).
 - **Presence** decides who gets told: each Mac records when it was last used and what it shows,
   and each phone what it has open ([docs/presence.md](docs/presence.md)). A phone reading a
   terminal gets no push about it; a Mac nobody's at doesn't ring.
@@ -55,7 +56,8 @@ the phone pairing and to running many Macs.
 - macOS system notifications for agents needing you, with `herdr://` links back to the terminal.
 - Menu bar status (Herdr's ram icon, then each nonzero count in the Live Activity's colours) and
   a Dock count of agents that need you.
-- Sounds only on the Mac used last, quiet hours (22:00 to 09:00 by default), and per-terminal mute
+- Sounds only on the Mac used last, optional quiet hours (off by default; 22:00 to 09:00 once turned
+  on), and per-terminal mute
   (`terminal.mute`, the `herdr.mute` label).
 - `notification.show`, so scripts and agents can post notifications like Herdr's own.
 
@@ -81,9 +83,10 @@ Things to know:
 - **Apple Silicon Macs only.** There are no fork builds for Intel Macs, Linux or Windows.
 - **It replaces the official app.** It uses the same app ID (`dev.herdr.app`) and settings folder,
   so install one or the other.
-- **herdr-core updates separately.** The setup screen can still install herdr-core, but this
-  build's updater only updates the app: update the core with herdr-core's own installer (see
-  [herdr-core](https://github.com/herdrdev/herdr-core)).
+- **herdr-core updates separately.** The setup screen can install herdr-core, and update one
+  that's too old (`hc update`), but this build's updater only updates the app. Don't move the core
+  past what the fork supports: if the core is newer, the setup screen suggests upstream's
+  installer, which would replace this build with the official app. Wait for a fork release instead.
 - The install commands in the README below are upstream's and install the official app.
 
 ## Credits
