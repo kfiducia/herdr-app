@@ -12,7 +12,7 @@ best way I've found to watch them, but three things were missing for that way of
 
 1. **Agents waiting on me while I'm away from every Mac.** Herdr's official mobile app is closed
    source and has no push notifications, so an agent that needs an answer just waits until I sit
-   down again. This fork pushes "needs you" alerts to my phone, end-to-end encrypted, but only when
+   down again. This fork pushes "needs you" alerts to my phone, their text end-to-end encrypted, but only when
    nobody has used any Mac for 10 minutes; otherwise the Mac I'm at notifies me as usual.
 2. **The Mac and the phone acting as one system.** Answering on the phone, opening the terminal
    there, a Live Activity with the counts, and every Mac knowing which one I'm at (so only that one
@@ -28,16 +28,19 @@ the phone pairing and to running many Macs.
 
 ## How it fits together
 
-![Each Mac running this fork seals an alert to the phone's key and sends it through Apple's push service, directly or via the herdr-push relay; the phone decrypts it and answers over post-quantum SSH](docs/fork/how-it-fits.svg)
+![Each Mac running this fork seals an alert's text to the phone's key and sends it through Apple's push service, via the herdr-push relay or directly; the phone decrypts it and answers over post-quantum SSH](docs/fork/how-it-fits.svg)
 
 - **Herdr mobile** (iPhone and iPad; TestFlight, source not yet public) registers itself in each
-  Mac's herdr-core: its push address, and an ML-KEM-1024 public key. Alerts are sealed to that
-  key on the Mac, so Apple and the relay only ever carry ciphertext. The phone answers agents and
+  Mac's herdr-core: its push address, and an ML-KEM-1024 public key. An alert's text is sealed to
+  that key on the Mac, so Apple and the relay can't read it. They do see what's needed to deliver
+  it: the alert's kind (a question or a permission request), which Mac and terminal it's about,
+  and the Live Activity's counts. The phone answers agents and
   opens terminals over SSH with a post-quantum (ML-KEM hybrid) key exchange and a login key kept in
   the Secure Enclave.
-- **Pushing needs no Apple keys on the Mac.** A Mac with an APNs key (`push.json`, see
-  `src/push.rs`) sends straight to Apple; any other Mac sends through the `herdr-push` relay the
-  phone registered with. So a new Mac (say, a work machine) needs nothing but this app.
+- **Pushing needs no Apple keys on the Mac.** A phone registered with the `herdr-push` relay gets
+  its pushes through the relay, from every Mac. A Mac's own APNs key (`push.json`, see
+  `src/push.rs`) is used only for phones without a relay entry. So a new Mac (say, a work
+  machine) needs nothing but this app.
 - **Presence** decides who gets told: each Mac records when it was last used and what it shows,
   and each phone what it has open ([docs/presence.md](docs/presence.md)). A phone reading a
   terminal gets no push about it; a Mac nobody's at doesn't ring.
@@ -46,10 +49,12 @@ the phone pairing and to running many Macs.
 
 **Phone and notifications**
 - Encrypted push to Herdr mobile when nobody is at any Mac, with the agent's question, OK / Deny /
-  Open, and its final answer; muted and snoozed agents stay quiet.
+  Open, and its final answer. Muted agents stay quiet; snoozed ones hold back their done and error
+  pushes but still push when they need you.
 - A Live Activity on the phone with how many agents need you, are working, or are done.
 - macOS system notifications for agents needing you, with `herdr://` links back to the terminal.
-- Menu bar status (memory, and each nonzero count in the Live Activity's colours) and a Dock count.
+- Menu bar status (Herdr's ram icon, then each nonzero count in the Live Activity's colours) and
+  a Dock count of agents that need you.
 - Sounds only on the Mac used last, quiet hours (22:00 to 09:00 by default), and per-terminal mute
   (`terminal.mute`, the `herdr.mute` label).
 - `notification.show`, so scripts and agents can post notifications like Herdr's own.
@@ -76,8 +81,8 @@ Things to know:
 - **Apple Silicon Macs only.** There are no fork builds for Intel Macs, Linux or Windows.
 - **It replaces the official app.** It uses the same app ID (`dev.herdr.app`) and settings folder,
   so install one or the other.
-- **herdr-core comes separately.** The official app installs herdr-core for you; this build
-  doesn't, so install `hc` first (see the official [install steps](README.md#install), or
+- **herdr-core updates separately.** The setup screen can still install herdr-core, but this
+  build's updater only updates the app: update the core with herdr-core's own installer (see
   [herdr-core](https://github.com/herdrdev/herdr-core)).
 - The install commands in the README below are upstream's and install the official app.
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="380" viewBox="0 0 900 380" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
   <title id="t">How this fork, the push relay and Herdr mobile fit together</title>
-  <desc id="d">Each Mac runs this fork of herdr-app. When an agent needs you and nobody is at any Mac, the Mac seals the alert to the phone's own key and sends it either straight to Apple's push service, using the Mac's APNs key, or through the herdr-push relay, which holds that key. Apple delivers only ciphertext. The phone decrypts it, shows a notification and a Live Activity, and answers the agent over post-quantum SSH to herdr-core on the Mac.</desc>
+  <desc id="d">Each Mac runs this fork of herdr-app. When an agent needs you and nobody is at any Mac, the Mac seals the alert's text to the phone's own key and sends it through the herdr-push relay, which holds the APNs key, or, for a phone without a relay entry, straight to Apple's push service with the Mac's own key. Apple and the relay can't read the alert's text; they see its kind, which Mac and terminal it is about, and the Live Activity counts. The phone decrypts it, shows a notification and a Live Activity, and answers the agent over post-quantum SSH to herdr-core on the Mac.</desc>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
@@ -12,12 +12,12 @@
     <text x="36" y="56" font-size="15" font-weight="600" fill="#1e1b4b">Each Mac: herdr-app (this fork)</text>
     <text x="36" y="82">sees an agent waiting on you</text>
     <text x="36" y="102">and nobody at any Mac for 10 min</text>
-    <text x="36" y="122">seals the alert to the phone's</text>
+    <text x="36" y="122">seals the alert text to the phone's</text>
     <text x="36" y="142">ML-KEM-1024 key</text>
 
     <rect x="360" y="30" width="220" height="64" rx="10" fill="#f8fafc" stroke="#94a3b8"/>
     <text x="376" y="56" font-size="15" font-weight="600" fill="#0f172a">Apple Push (APNs)</text>
-    <text x="376" y="78">carries ciphertext only</text>
+    <text x="376" y="78">can't read the alert's text</text>
 
     <rect x="360" y="140" width="220" height="64" rx="10" fill="#f0fdf4" stroke="#22c55e"/>
     <text x="376" y="166" font-size="15" font-weight="600" fill="#14532d">herdr-push relay</text>
@@ -45,8 +45,8 @@
     <path d="M145,268 L145,172"/>
   </g>
   <g font-size="12" fill="#475569">
-    <text x="284" y="56">direct</text>
-    <text x="278" y="182">via relay</text>
+    <text x="284" y="56">no relay</text>
+    <text x="278" y="182">relay phones</text>
     <text x="478" y="124">forwards</text>
     <text x="584" y="52">delivers</text>
     <text x="330" y="342">answers and opens terminals over post-quantum SSH</text>
