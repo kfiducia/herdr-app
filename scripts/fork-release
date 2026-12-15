@@ -50,22 +50,36 @@ if [[ -z $dry ]]; then
 fi
 
 # Signing secrets before the long build, so a missing one fails in seconds.
-secret() { # VAR op-ref: keep VAR if set, else read it with claude-sa
-  [[ -n ${!1:-} ]] && return
-  command -v claude-sa >/dev/null || die "$1 is not set and claude-sa is not installed"
-  local value
-  value=$(claude-sa read "$2") && [[ -n $value ]] || die "$1: cannot read $2"
-  export "$1=$value"
+# They leave the environment here and live only in `signing`, which `signed`
+# hands to mac-sign and mac-dmg alone: cargo's build scripts and nix never see them.
+signing=()
+secret() { # VAR op-ref: VAR from the environment if set, else read with claude-sa
+  local value=${!1:-}
+  if [[ -z $value ]]; then
+    command -v claude-sa >/dev/null || die "$1 is not set and claude-sa is not installed"
+    value=$(claude-sa read "$2") && [[ -n $value ]] || die "$1: cannot read $2"
+  fi
+  unset "$1"
+  signing+=("$1=$value")
 }
+signed() { # command…: run it with the signing secrets (export is a builtin: not in any argv)
+  ( for kv in "${signing[@]}"; do export "${kv%%=*}=${kv#*=}"; done; exec "$@" )
+}
+team=98HL9432XR
 secret APPLE_CERTIFICATE_P12 op://claude-sa/apple-developer-id-application/p12-base64
 secret APPLE_CERTIFICATE_PASSWORD op://claude-sa/apple-developer-id-application/password
 secret APPLE_API_KEY op://claude-sa/app-store-connect-api-key/private-key
 secret APPLE_API_KEY_ID op://claude-sa/app-store-connect-api-key/key-id
 secret APPLE_API_ISSUER op://claude-sa/app-store-connect-api-key/issuer-id
-create_dmg=()
+# mac-dmg's own tool check exits silently, after the long build.
+for tool in jq tiffutil xcrun hdiutil; do
+  command -v "$tool" >/dev/null || die "$tool missing (mac-dmg needs it)"
+done
 if ! command -v create-dmg >/dev/null; then
   command -v nix >/dev/null || die "create-dmg missing: brew install create-dmg"
-  create_dmg=(nix shell nixpkgs#create-dmg --command)
+  # Resolved now, so mac-dmg runs it from PATH and nix itself never holds a secret.
+  dmg_tool=$(nix build --no-link --print-out-paths nixpkgs#create-dmg) || die "cannot get create-dmg from nixpkgs"
+  PATH="$dmg_tool/bin:$PATH"
 fi
 
 env -u HERDR_APP_RELEASE HERDR_FORK_FEED="$feed" HERDR_FORK_VERSION="$version" cargo build --release --locked
@@ -104,12 +118,13 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 # Developer ID with the hardened runtime: the updater installs it unchanged
 # (src/update.rs), and Gatekeeper opens it on Macs that aren't ours.
-scripts/mac-sign "$app"
+signed scripts/mac-sign "$app"
 signature=$(codesign -dvv "$app" 2>&1)
 [[ $signature == *$'\nAuthority=Developer ID Application:'* ]] || die "not signed with a Developer ID"
+[[ $signature == *$'\nTeamIdentifier='"$team"$'\n'* ]] || die "signed, but not by team $team"
 # The DMG wraps this same signed app, so notarizing it also covers the update archive.
 rm -f dist/Herdr.dmg
-${create_dmg[@]+"${create_dmg[@]}"} scripts/mac-dmg "$app" dist/Herdr.dmg
+signed scripts/mac-dmg "$app" dist/Herdr.dmg
 tar -czf "dist/$name" -C "$work" Herdr.app
 sha=$(shasum -a 256 "dist/$name" | cut -d' ' -f1)
 url="https://github.com/$repo/releases/download/v$version/$name"
