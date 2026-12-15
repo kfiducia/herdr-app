@@ -105,7 +105,8 @@ PLIST
 # Developer ID with the hardened runtime: the updater installs it unchanged
 # (src/update.rs), and Gatekeeper opens it on Macs that aren't ours.
 scripts/mac-sign "$app"
-codesign -dvv "$app" 2>&1 | grep -q '^Authority=Developer ID Application:' || die "not signed with a Developer ID"
+signature=$(codesign -dvv "$app" 2>&1)
+[[ $signature == *$'\nAuthority=Developer ID Application:'* ]] || die "not signed with a Developer ID"
 # The DMG wraps this same signed app, so notarizing it also covers the update archive.
 rm -f dist/Herdr.dmg
 ${create_dmg[@]+"${create_dmg[@]}"} scripts/mac-dmg "$app" dist/Herdr.dmg
