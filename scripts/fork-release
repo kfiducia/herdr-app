@@ -1,17 +1,29 @@
 #!/usr/bin/env bash
 # A release of our fork (kfiducia/herdr-app): builds Herdr for this Mac with the
-# fork's update feed and version compiled in, packs Herdr.app, tags the commit
-# (signed) and publishes a GitHub release with the archive and `latest.json`.
+# fork's update feed and version compiled in, packs Herdr.app, signs it with our
+# Developer ID, builds a notarized DMG, tags the commit (signed) and
+# publishes a GitHub release with the archive, `latest.json` and the DMG.
 # Every installed fork build checks that manifest hourly, downloads a newer
 # version and offers "Restart" (the frame's update pill, Fleet's footer).
+# New Macs install from the DMG for their chip (only the releasing Mac's is built):
+# https://github.com/kfiducia/herdr-app/releases/latest/download/Herdr-macos-aarch64.dmg
 #
-#   scripts/fork-release 0.1.18-reuse.4            build, tag, publish
-#   scripts/fork-release 0.1.18-reuse.4 --dry-run  build and pack only (dist/)
+#   scripts/fork-release 0.1.18-reuse.4            build, sign, notarize, tag, publish
+#   scripts/fork-release 0.1.18-reuse.4 --dry-run  the same up to dist/, no tag or release
 #
 # Needs: a clean tree whose HEAD is pushed to the fork, zig on PATH (e.g.
 # `RUSTUP_TOOLCHAIN=1.95.0 nix shell nixpkgs#zig_0_16 --command scripts/fork-release …`),
+# nix (create-dmg comes from a pinned nixpkgs; without nix, brew's create-dmg),
 # and gh with access to the fork (GH_TOKEN, else `gh auth token --user kfiducia`).
+# Signing: APPLE_CERTIFICATE_P12 (base64 Developer ID Application .p12),
+# APPLE_CERTIFICATE_PASSWORD and the notary key APPLE_API_KEY / _KEY_ID / _ISSUER;
+# set them, or list where 1Password keeps each in ~/.config/herdr-fork-release/secrets
+# (outside the repo), one `VAR op://vault/item/field` per line; those are read with
+# `claude-sa read` when it is installed, else `op read`.
 # Never set HERDR_APP_RELEASE here: that build would follow the official feed.
+# Upstream's .github/workflows/release.yml can't publish from the fork (its
+# secrets and bucket are Can's), so it is disabled in the fork's Actions
+# settings rather than edited, keeping upstream merges clean.
 set -euo pipefail
 
 repo=kfiducia/herdr-app
@@ -30,6 +42,7 @@ git diff --quiet HEAD -- || die "uncommitted changes: a release is a commit"
 commit=$(git rev-parse HEAD)
 arch=$(uname -m); [[ $arch == arm64 ]] && arch=aarch64
 name="herdr-app-macos-$arch.tar.gz"
+dmg="Herdr-macos-$arch.dmg"
 
 if [[ -z $dry ]]; then
   git fetch -q "$remote"
@@ -38,6 +51,46 @@ if [[ -z $dry ]]; then
   ! git rev-parse -q --verify "refs/tags/v$version" >/dev/null || die "v$version exists here"
   [[ -z $(git ls-remote --tags "$remote" "refs/tags/v$version") ]] || die "v$version exists on $remote"
 fi
+
+# Signing secrets before the long build, so a missing one fails in seconds.
+# They leave the environment here and live only in `signing`, which `signed`
+# hands to mac-sign and mac-dmg alone: cargo's build scripts never see them.
+# mac-dmg runs create-dmg (a shell script) with them, hence the pinned copy below.
+signing=()
+refs=${XDG_CONFIG_HOME:-$HOME/.config}/herdr-fork-release/secrets
+reader=(op read); command -v claude-sa >/dev/null && reader=(claude-sa read)
+secret() { # VAR: from the environment if set, else its 1Password ref in $refs
+  local value=${!1:-} ref=""
+  if [[ -z $value ]]; then
+    # Parsed, never sourced: the file names secrets, it doesn't run.
+    [[ -f $refs ]] && ref=$(awk -v v="$1" '$1 == v { print $2; exit }' "$refs")
+    [[ $ref == op://* ]] || die "$1 is not set and $refs has no op:// ref for it"
+    value=$("${reader[@]}" "$ref") && [[ -n $value ]] || die "$1: cannot read $ref"
+  fi
+  unset "$1"
+  signing+=("$1=$value")
+}
+# Our export is a builtin (no argv), but upstream's mac-sign hands the .p12 password
+# to `security import -P`, so `ps` by your own user can see it while signing runs.
+signed() { # command…: run it with the signing secrets
+  ( for kv in "${signing[@]}"; do export "${kv%%=*}=${kv#*=}"; done; exec "$@" )
+}
+team=98HL9432XR
+for var in APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+  secret "$var"
+done
+# mac-dmg's own tool check exits silently, after the long build.
+for tool in jq tiffutil xcrun hdiutil; do
+  command -v "$tool" >/dev/null || die "$tool missing (mac-dmg needs it)"
+done
+# create-dmg sees the secrets, so it comes from one reviewed nixpkgs revision
+# (create-dmg 1.2.2), resolved now so nix itself never holds a secret.
+nixpkgs=github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c
+if command -v nix >/dev/null; then
+  dmg_tool=$(nix build --no-link --print-out-paths "$nixpkgs#create-dmg") || die "cannot get create-dmg from $nixpkgs"
+  PATH="$dmg_tool/bin:$PATH"
+fi
+command -v create-dmg >/dev/null || die "create-dmg missing: install nix, or brew install create-dmg"
 
 env -u HERDR_APP_RELEASE HERDR_FORK_FEED="$feed" HERDR_FORK_VERSION="$version" cargo build --release --locked
 bin="${CARGO_TARGET_DIR:-target}/release/herdr-app"
@@ -73,14 +126,22 @@ cat > "$app/Contents/Info.plist" <<PLIST
     </dict></array>
     <key>LSEnvironment</key><dict/></dict></plist>
 PLIST
-# Ad hoc: the updater accepts it, and re-signs after adding PATH to the copy it installs.
-codesign --force --sign - "$app"
-codesign --verify --deep --strict "$app"
+# Developer ID with the hardened runtime: the updater installs it unchanged
+# (src/update.rs), and Gatekeeper opens it on Macs that aren't ours.
+signed scripts/mac-sign "$app"
+signature=$(codesign -dvv "$app" 2>&1)
+[[ $signature == *$'\nAuthority=Developer ID Application:'* ]] || die "not signed with a Developer ID"
+[[ $signature == *$'\nTeamIdentifier='"$team"$'\n'* ]] || die "signed, but not by team $team"
+# The hardened runtime can stop an app that ran fine unsigned: never publish one that won't start.
+[[ $("$app/Contents/MacOS/Herdr" --version) == "herdr-app $version" ]] || die "the signed app doesn't run"
+# The DMG wraps this same signed app, so notarizing it also covers the update archive.
+rm -f "dist/$dmg"
+signed scripts/mac-dmg "$app" "dist/$dmg"
 tar -czf "dist/$name" -C "$work" Herdr.app
 sha=$(shasum -a 256 "dist/$name" | cut -d' ' -f1)
 url="https://github.com/$repo/releases/download/v$version/$name"
 printf '{"version":"%s","targets":{"macos-%s":{"url":"%s","sha256":"%s"}}}\n' "$version" "$arch" "$url" "$sha" > dist/latest.json
-echo "fork-release: dist/$name ($sha)"
+echo "fork-release: dist/$name ($sha), dist/$dmg"
 cat dist/latest.json
 [[ -n $dry ]] && exit 0
 
@@ -89,9 +150,9 @@ git push "$remote" "refs/tags/v$version"
 token=${GH_TOKEN:-$(gh auth token --user kfiducia)}
 # Since the last release: releases are cut from main itself, so a merge-base with it says nothing.
 notes=$(git log --format='- %s' "$(git describe --tags --abbrev=0 --match 'v*-reuse.*' "$commit^" 2>/dev/null || echo "$commit~1")..$commit")
-# A draft until both files are up: installed builds only ever see a whole release.
+# A draft until all files are up: installed builds only ever see a whole release.
 GH_TOKEN=$token gh release create "v$version" --repo "$repo" --verify-tag --draft \
   --title "Herdr $version" --notes "Fork build of Herdr: what it adds over upstream.
-$notes" "dist/$name" dist/latest.json
+$notes" "dist/$name" dist/latest.json "dist/$dmg"
 GH_TOKEN=$token gh release edit "v$version" --repo "$repo" --draft=false --latest
 echo "fork-release: published v$version; installed fork builds offer it within the hour (or Check for updates)"
