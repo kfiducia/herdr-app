@@ -17,7 +17,9 @@
 # and gh with access to the fork (GH_TOKEN, else `gh auth token --user kfiducia`).
 # Signing: APPLE_CERTIFICATE_P12 (base64 Developer ID Application .p12),
 # APPLE_CERTIFICATE_PASSWORD and the notary key APPLE_API_KEY / _KEY_ID / _ISSUER;
-# any not set are read from 1Password with `claude-sa` (see `secret` below).
+# set them, or list where 1Password keeps each in ~/.config/herdr-fork-release/secrets
+# (outside the repo), one `VAR op://vault/item/field` per line; those are read with
+# `claude-sa read` when it is installed, else `op read`.
 # Never set HERDR_APP_RELEASE here: that build would follow the official feed.
 # Upstream's .github/workflows/release.yml can't publish from the fork (its
 # secrets and bucket are Can's), so it is disabled in the fork's Actions
@@ -55,11 +57,15 @@ fi
 # hands to mac-sign and mac-dmg alone: cargo's build scripts never see them.
 # mac-dmg runs create-dmg (a shell script) with them, hence the pinned copy below.
 signing=()
-secret() { # VAR op-ref: VAR from the environment if set, else read with claude-sa
-  local value=${!1:-}
+refs=${XDG_CONFIG_HOME:-$HOME/.config}/herdr-fork-release/secrets
+reader=(op read); command -v claude-sa >/dev/null && reader=(claude-sa read)
+secret() { # VAR: from the environment if set, else its 1Password ref in $refs
+  local value=${!1:-} ref=""
   if [[ -z $value ]]; then
-    command -v claude-sa >/dev/null || die "$1 is not set and claude-sa is not installed"
-    value=$(claude-sa read "$2") && [[ -n $value ]] || die "$1: cannot read $2"
+    # Parsed, never sourced: the file names secrets, it doesn't run.
+    [[ -f $refs ]] && ref=$(awk -v v="$1" '$1 == v { print $2; exit }' "$refs")
+    [[ $ref == op://* ]] || die "$1 is not set and $refs has no op:// ref for it"
+    value=$("${reader[@]}" "$ref") && [[ -n $value ]] || die "$1: cannot read $ref"
   fi
   unset "$1"
   signing+=("$1=$value")
@@ -70,11 +76,9 @@ signed() { # command…: run it with the signing secrets
   ( for kv in "${signing[@]}"; do export "${kv%%=*}=${kv#*=}"; done; exec "$@" )
 }
 team=98HL9432XR
-secret APPLE_CERTIFICATE_P12 op://claude-sa/apple-developer-id-application/p12-base64
-secret APPLE_CERTIFICATE_PASSWORD op://claude-sa/apple-developer-id-application/password
-secret APPLE_API_KEY op://claude-sa/app-store-connect-api-key/private-key
-secret APPLE_API_KEY_ID op://claude-sa/app-store-connect-api-key/key-id
-secret APPLE_API_ISSUER op://claude-sa/app-store-connect-api-key/issuer-id
+for var in APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+  secret "$var"
+done
 # mac-dmg's own tool check exits silently, after the long build.
 for tool in jq tiffutil xcrun hdiutil; do
   command -v "$tool" >/dev/null || die "$tool missing (mac-dmg needs it)"
