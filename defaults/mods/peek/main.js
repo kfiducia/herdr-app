@@ -92,7 +92,7 @@ export default class Peek extends View {
         el.child(
           this.button(t, "keep", home ? "↗ go to" : "↗ keep", () => {
             if (space && !space.active) run("space.select", { id: space.id });
-            run(home ? "pane.focus" : "terminal.keep", home ? { terminal } : { terminal, space: space?.id });
+            run(home ? "pane.focus" : "terminal.keep", { terminal });
             closeOverlay(overlay);
           }),
         ),
