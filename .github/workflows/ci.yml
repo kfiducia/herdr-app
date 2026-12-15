@@ -62,7 +62,10 @@ jobs:
           # checks below) and windows-x86_64 (windows-2022); put them back before
           # proposing changes upstream (yak HEB6).
           - { platform: macos-aarch64, runner: macos-15 }
-    runs-on: ${{ matrix.runner }}
+    # Fork: trusted code (main pushes, PRs from this repo's own branches) runs on the self-hosted Mac
+    # named by the repo variable MAC_RUNNER when it is set; fork PRs never do, and stay on GitHub's.
+    # (GitHub's arm64 macOS pool stopped taking this repo's jobs, 2026-12-14.)
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MAC_RUNNER || matrix.runner }}
     timeout-minutes: 45
     defaults:
       run:
@@ -155,8 +158,9 @@ jobs:
             "${only[@]}" "${threads[@]}"
       # Windows runners lack an interactive desktop. Linux uses headless Vulkan
       # in the suite above; macOS exercises the native window renderer here.
+      # Needs a desktop session: the self-hosted runner is a background service without one.
       - name: Screenshot pixels
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         timeout-minutes: 5
         env:
           HERDR_SHOT_NATIVE_TEST: "1"
