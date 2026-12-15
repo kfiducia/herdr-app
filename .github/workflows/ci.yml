@@ -62,7 +62,12 @@ jobs:
           # checks below) and windows-x86_64 (windows-2022); put them back before
           # proposing changes upstream (yak HEB6).
           - { platform: macos-aarch64, runner: macos-15 }
-    runs-on: ${{ matrix.runner }}
+    # Fork: main pushes and PRs from this repo's own branches run on the self-hosted Mac named by the
+    # repo variable MAC_RUNNER when it is set; other PRs stay on GitHub's. This is routing, not a
+    # guard (a PR's run uses its own copy of this file): the repo settings (collaborator-only PRs,
+    # approval for outside contributors) keep strangers' code off that Mac.
+    # (GitHub's arm64 macOS pool stopped taking this repo's jobs, 2026-12-14.)
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MAC_RUNNER || matrix.runner }}
     timeout-minutes: 45
     defaults:
       run:
@@ -90,8 +95,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ci-v2-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**', 'scripts/gpui-base.Cargo.lock', '.github/workflows/ci.yml') }}
-          restore-keys: ci-v2-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+          key: ci-v2-${{ matrix.platform }}-${{ runner.environment }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**', 'scripts/gpui-base.Cargo.lock', '.github/workflows/ci.yml') }}
+          restore-keys: ci-v2-${{ matrix.platform }}-${{ runner.environment }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         # A stuck package mirror fails here in minutes, not at the job's limit.
@@ -155,8 +160,15 @@ jobs:
             "${only[@]}" "${threads[@]}"
       # Windows runners lack an interactive desktop. Linux uses headless Vulkan
       # in the suite above; macOS exercises the native window renderer here.
+      # Needs a desktop session: the self-hosted runner is a background service without one.
+      - name: Screenshot pixels not run
+        if: runner.os == 'macOS' && runner.environment != 'github-hosted'
+        run: |
+          msg="Screenshot pixels (native macOS renderer) did not run: this self-hosted runner has no desktop session. Check renderer changes by hand."
+          echo "::warning::$msg"
+          echo "$msg" >>"$GITHUB_STEP_SUMMARY"
       - name: Screenshot pixels
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         timeout-minutes: 5
         env:
           HERDR_SHOT_NATIVE_TEST: "1"
