@@ -161,6 +161,12 @@ jobs:
       # Windows runners lack an interactive desktop. Linux uses headless Vulkan
       # in the suite above; macOS exercises the native window renderer here.
       # Needs a desktop session: the self-hosted runner is a background service without one.
+      - name: Screenshot pixels not run
+        if: runner.os == 'macOS' && runner.environment != 'github-hosted'
+        run: |
+          msg="Screenshot pixels (native macOS renderer) did not run: this self-hosted runner has no desktop session. Check renderer changes by hand."
+          echo "::warning::$msg"
+          echo "$msg" >>"$GITHUB_STEP_SUMMARY"
       - name: Screenshot pixels
         if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         timeout-minutes: 5
