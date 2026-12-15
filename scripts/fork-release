@@ -64,7 +64,9 @@ secret() { # VAR op-ref: VAR from the environment if set, else read with claude-
   unset "$1"
   signing+=("$1=$value")
 }
-signed() { # command…: run it with the signing secrets (export is a builtin: not in any argv)
+# Our export is a builtin (no argv), but upstream's mac-sign hands the .p12 password
+# to `security import -P`, so `ps` by your own user can see it while signing runs.
+signed() { # command…: run it with the signing secrets
   ( for kv in "${signing[@]}"; do export "${kv%%=*}=${kv#*=}"; done; exec "$@" )
 }
 team=98HL9432XR
@@ -126,6 +128,8 @@ signed scripts/mac-sign "$app"
 signature=$(codesign -dvv "$app" 2>&1)
 [[ $signature == *$'\nAuthority=Developer ID Application:'* ]] || die "not signed with a Developer ID"
 [[ $signature == *$'\nTeamIdentifier='"$team"$'\n'* ]] || die "signed, but not by team $team"
+# The hardened runtime can stop an app that ran fine unsigned: never publish one that won't start.
+[[ $("$app/Contents/MacOS/Herdr" --version) == "herdr-app $version" ]] || die "the signed app doesn't run"
 # The DMG wraps this same signed app, so notarizing it also covers the update archive.
 rm -f "dist/$dmg"
 signed scripts/mac-dmg "$app" "dist/$dmg"
