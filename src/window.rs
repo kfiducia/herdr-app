@@ -3270,11 +3270,10 @@ impl AppWindow {
         if addr.split_once('/').map(|(m, _)| m) != machine.as_deref() {
             return Err("A terminal's pane must stay on its own machine.".into());
         }
-        if matches!(place, "right" | "down") && self.model.active_space().map(|p| p.id.as_str()) != Some(space.as_str()) {
-            return Err("terminal.keep place \"right\"/\"down\" needs its space shown; omit space, or use place \"tab\".".into());
-        }
         self.require_document(machine.as_deref())?;
-        let target = matches!(place, "right" | "down").then(|| self.model.focused_pane()).flatten();
+        let target = matches!(place, "right" | "down")
+            .then(|| self.model.space(&space).and_then(|p| p.active_tab()).and_then(|c| c.focused_pane()))
+            .flatten();
         let ctx = target.as_deref().and_then(|p| self.model.tab_of(p)).map(|t| t.id.clone())
             .unwrap_or_else(|| self.model.fresh_id_on("tb", machine.as_deref()));
         let pane = self.model.fresh_id_on("p", machine.as_deref());
@@ -9950,6 +9949,69 @@ export default class Probe extends View {
             assert_eq!(tabs(this, "one"), None);
             assert_eq!(tabs(this, "two").unwrap(), ["t3", "t1", "t2"], "t1 came back last");
             assert_eq!(this.model.active.as_deref(), Some("two"));
+        });
+    }
+
+    /// `terminal.keep {space}`: an unparented terminal (e.g. `hc run --bg`) gets a pane in that space.
+    #[test]
+    fn terminal_keep_into_another_space() {
+        in_own_process("terminal_keep_space");
+    }
+
+    #[gpui::test]
+    fn terminal_keep_space(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("terminal_keep_space") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "context", "type": "block", "content": { "tab": "active" }
+        }));
+        view.update_in(cx, |this, window, cx| {
+            // The shown space is on this computer, not "vps" — the wrong machine for vps/t5, vps/t6.
+            this.model.add_space("one", "one", "/", super::Tab::new("t1", "", "a", "term-a"));
+            this.model.add_space_unshown("vps/three", "three", "/", super::Tab::new("vps/t4", "", "vps/e", "vps/term-e"));
+            this.model.space_mut("vps/three").unwrap().machine = Some("vps".into());
+            // Unparented live terminals: no pane yet, as `hc run --bg` leaves them.
+            this.live.insert("vps/t5".into(), json!({ "address": "vps/t5" }));
+            this.live.insert("vps/t6".into(), json!({ "address": "vps/t6" }));
+            this.documents.entry(String::new()).or_default().available = true;
+            this.documents.entry("vps".into()).or_default().available = true;
+            this.sync(window, cx);
+        });
+        let (core, _sent) = crate::hc::recording();
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
+
+            // No space arg, shown space on the wrong machine: unchanged legacy behavior.
+            let out = this.run_as("terminal.keep", json!({ "terminal": "vps/t5" }), false, window, cx);
+            assert_eq!(out["error"], "A terminal's pane must stay on its own machine.", "{out}");
+
+            // An unknown space: the same wording as tab.move's.
+            let out = this.run_as("terminal.keep", json!({ "terminal": "vps/t5", "space": "nope" }), false, window, cx);
+            assert_eq!(out["error"], "no space \"nope\"", "{out}");
+
+            // A valid space on the terminal's own machine: placed there, the shown space untouched.
+            let out = this.run_as("terminal.keep", json!({ "terminal": "vps/t5", "space": "vps/three" }), false, window, cx);
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["pending"], true);
+            assert_eq!(this.model.active.as_deref(), Some("one"), "placing into vps/three doesn't show it");
+
+            // Splitting right/down on an explicit space resolves against *that* space's own active
+            // tab, not the shown space's — called before parking, so vps/three's active tab is still
+            // its original "vps/t4" (placing vps/t5 only takes effect once its background job lands).
+            let out = this.run_as("terminal.keep", json!({ "terminal": "vps/t6", "space": "vps/three", "place": "right" }), false, window, cx);
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(this.model.active.as_deref(), Some("one"), "still not shown");
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |this, _window, _cx| {
+            let pane5 = this.model.pane_of("vps/t5").expect("vps/t5 got a pane");
+            let tab5 = this.model.tab_of(&pane5).expect("the pane is in a tab");
+            assert_ne!(tab5.id, "vps/t4", "vps/t5 (place: tab) got its own new tab");
+            assert!(this.model.space("vps/three").unwrap().tabs.iter().any(|c| c.id == tab5.id), "vps/t5's tab is in vps/three");
+
+            let pane6 = this.model.pane_of("vps/t6").expect("vps/t6 got a pane");
+            let tab6 = this.model.tab_of(&pane6).expect("the pane is in a tab");
+            assert_eq!(tab6.id, "vps/t4", "vps/t6 (place: right) split inside vps/three's own tab, not the shown space's");
         });
     }
 
