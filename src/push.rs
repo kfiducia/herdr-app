@@ -56,12 +56,12 @@ use phones::{Choices, Fail, Gate, Health, Via};
 
 pub const DEVICES_DOC: &str = "herdr-mobile-devices";
 pub const PRESENCE_DOC: &str = "herdr-app-presence";
-/// `{"core": <its core's name>, "alive_ms": …, "phones": [<device id>…]}`: this Mac's Herdr takes
+/// `{"core": <its core's name>, "alive_ms": …, "phones": [<hash of each phone's activity token>…]}`: this Mac's Herdr takes
 /// part in the unsummed Live Activity election for those phones (`sends_activity`). Older builds
 /// write no `phones` (they elect for every phone) and read only `core` and `alive_ms`, so a Mac
 /// that stops electing for every phone writes `alive_ms: 0`.
 pub const SENDER_DOC: &str = "herdr-app-push-sender";
-/// `{"core": <its core's name>, "alive_ms": …, "phones": [<device id>…]}`: this Mac reports its own
+/// `{"core": <its core's name>, "alive_ms": …, "phones": [<hash of each phone's activity token>…]}`: this Mac reports its own
 /// counts to the relay for those phones' summed Live Activity, so linked Macs leave its terminals
 /// to it for them (`summed_duty`). Rewritten at once when the phones change. Older builds don't
 /// read it, so it doesn't sway their election.
@@ -826,6 +826,12 @@ struct Duty {
     others: bool,
 }
 
+/// How the markers name a phone: a hash of its activity token, which every core that knows the
+/// phone holds alike (its device id can differ from core to core).
+fn phone_key(activity_token: &str) -> String {
+    phones::key_hash(activity_token)
+}
+
 /// Whether a marker (`SENDER_DOC`, `SUMMED_DOC`) covers `phone`: one that lists its phones
 /// covers those; one without the list (an older build) covers every phone.
 fn marker_covers(doc: &Value, phone: &str) -> bool {
@@ -1290,6 +1296,9 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
             records.insert(id.clone(), device.clone());
             let Ok(route) = route(device, config.as_ref()) else { continue };
             let base = activity_key(token, &route);
+            // What the Macs' markers name the phone by: the same on every core, whatever device id
+            // each knows it by.
+            let phone = phone_key(token);
             // Alerts off or removed on this Mac: no Live Activity updates from it either. What it
             // sent last is taken back once (zero counts as this Mac's share of the relay's sum, or an
             // end), then forgotten. It takes no part in the election (other phones' sends do).
@@ -1305,7 +1314,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
             if summed {
                 // A dead token reports nothing, so it doesn't keep linked Macs off this Mac's agents.
                 if !dead.contains(&base) {
-                    summing.insert(id.clone());
+                    summing.insert(phone.clone());
                 }
             } else {
                 // The relay sums this phone from other Macs: nothing unsummed from this one for now
@@ -1313,11 +1322,11 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                 if held.contains_key(&base) {
                     continue;
                 }
-                electing.insert(id.clone());
+                electing.insert(phone.clone());
                 if sender_docs.as_ref().is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
                     sender_docs = Some((sender_markers(&core), Instant::now()));
                 }
-                let me = sender_docs.as_ref().is_none_or(|(docs, _)| sends_activity(&own, id, docs, now_ms()));
+                let me = sender_docs.as_ref().is_none_or(|(docs, _)| sends_activity(&own, &phone, docs, now_ms()));
                 match (elected.insert(id.clone(), me), me) {
                     (Some(false), true) => tracing::info!("push: this Mac takes over unsummed Live Activity updates to {id} (no earlier-named Mac sends any more)"),
                     (Some(true), false) => tracing::info!("push: another Mac takes over unsummed Live Activity updates to {id}"),
@@ -1333,7 +1342,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                 if summed_docs.as_ref().is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
                     summed_docs = Some((summed_markers(&core), Instant::now()));
                 }
-                summed_docs.as_ref().map_or(tally.own, |(docs, _)| report_counts(tally, &summed_duty(&own, id, docs, now_ms())))
+                summed_docs.as_ref().map_or(tally.own, |(docs, _)| report_counts(tally, &summed_duty(&own, &phone, docs, now_ms())))
             } else {
                 tally.seen
             };
@@ -1448,7 +1457,7 @@ fn activity_key(token: &str, route: &Route) -> String {
 /// each id, its record as last seen, and why. A phone that unregistered itself isn't gated, so
 /// another Mac's activity on it is left alone.
 fn vanished<'a>(last: &'a HashMap<String, Value>, devices: &serde_json::Map<String, Value>, choices: &Choices) -> Vec<(&'a str, &'a Value, &'static str)> {
-    let mut gone: Vec<_> = last.iter().filter(|(id, _)| !devices.contains_key(*id)).filter_map(|(id, d)| Some((id.as_str(), d, gated(choices, id, d)?))).collect();
+    let mut gone: Vec<_> = last.iter().filter(|(id, _)| !devices.contains_key(*id)).filter(|(id, d)| choices.gate(id, d) != Gate::Unreadable).filter_map(|(id, d)| Some((id.as_str(), d, gated(choices, id, d)?))).collect();
     gone.sort_by_key(|(id, _, _)| *id);
     gone
 }
@@ -2673,6 +2682,7 @@ mod tests {
         assert_eq!(gone.len(), 1);
         assert_eq!((gone[0].0, gone[0].1, gone[0].2), ("p1", &d("K1"), "it was removed from this Mac's alerts"));
         assert!(vanished(&last, devices.as_object().unwrap(), &Choices::default()).is_empty(), "a phone that left by itself: another Mac's activity is left alone");
+        assert!(vanished(&last, devices.as_object().unwrap(), &Choices::closed()).is_empty(), "phones.json unreadable: nothing is taken back");
     }
 
     #[test]
@@ -2841,6 +2851,22 @@ mod tests {
         assert!(sends_activity("sixteen", "p1", &[json!({ "core": "m2air", "alive_ms": now - ALIVE_FOR_MS })], now), "m2air's Herdr stopped");
         assert!(sends_activity("sixteen", "p1", &[json!({ "last_input_ms": now })], now), "an older Herdr that sends no activity");
         assert!(sends_activity("m2air", "p1", &[alive("m2air")], now), "itself, seen through another core");
+    }
+
+    #[test]
+    fn one_phone_under_two_device_ids_has_one_sender() {
+        let now = 10_000_000u64;
+        // Two cores know the phone as p1 and p9; both name it by its activity token.
+        let phone = phone_key("abcd");
+        assert_eq!(phone, phone_key("abcd"));
+        let electing = |core: &str| json!({ "core": core, "alive_ms": now - 60_000, "phones": [phone.clone()] });
+        let docs = [electing("m2air"), electing("sixteen")];
+        let elected = ["m2air", "sixteen"].iter().filter(|own| sends_activity(own, &phone, &docs, now)).count();
+        assert_eq!(elected, 1);
+        assert!(sends_activity("m2air", &phone, &docs, now));
+        let summed: Vec<(String, Value)> = vec![("m2air".into(), electing("m2air"))];
+        assert!(!summed_duty("sixteen", &phone, &summed, now).others);
+        assert!(summed_duty("sixteen", &phone_key("ffff"), &summed, now).others);
     }
 
     #[test]

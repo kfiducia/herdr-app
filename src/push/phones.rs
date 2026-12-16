@@ -187,7 +187,11 @@ impl Choices {
     /// record is gone), so allowing it again later sends to it.
     pub fn remove(&mut self, id: &str, device: Option<&Value>, now: u64) {
         let name = short_name(device.map(name_of).filter(|n| !n.is_empty()).unwrap_or(id));
-        let key = device.map(|d| key_hash(notify_key(d))).unwrap_or_default();
+        let mut key = device.map(|d| key_hash(notify_key(d))).unwrap_or_default();
+        if key.is_empty() {
+            // No record: the key it was switched off by (if any) still identifies the phone.
+            key = self.off_keys.iter().find(|(_, from)| *from == id).map(|(k, _)| k.clone()).unwrap_or_default();
+        }
         self.off.remove(id);
         self.off_keys.remove(&key);
         self.off_keys.retain(|_, from| from != id);
@@ -451,6 +455,17 @@ mod tests {
         assert!(c.allow("p1"));
         assert!(!c.allow("p1"));
         assert_eq!(c.gate("p2", &device("Renamed", "KEY")), Gate::Send);
+    }
+
+    #[test]
+    fn a_phone_switched_off_then_removed_without_a_record_stays_removed_under_a_new_id() {
+        let mut c = Choices::default();
+        let d = device("iPhone", "KEY");
+        c.set_alerts("p1", Some(&d), false);
+        c.remove("p1", None, 7);
+        assert_eq!(c.removed["p1"].key, key_hash("KEY"));
+        assert_ne!(c.gate("p2", &d), Gate::Send);
+        assert_eq!(c.gate("p2", &d), Gate::Removed);
     }
 
     #[test]
