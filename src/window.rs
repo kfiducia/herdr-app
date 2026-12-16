@@ -358,6 +358,11 @@ struct PendingTerminalChange {
 /// How long a person can take back closing a pane, tab or space (`close.undo`).
 const UNDO_CLOSE: Duration = Duration::from_secs(10);
 
+/// The longest Herdr counts as in front after it starts while none of its windows has had the
+/// keyboard (`AppWindow::starting`): long enough for the first listings of this computer and its
+/// machines, short enough that a Herdr started behind other apps (a login item) soon posts.
+const STARTING: Duration = Duration::from_secs(15);
+
 /// A close a person can still take back: the space as it was, and the
 /// terminals that end when the time is up.
 struct HeldClose {
@@ -633,6 +638,10 @@ pub struct AppWindow {
     tab_shown: bool,
     pane_history: Vec<String>,
     window_active: bool,
+    /// When this window opened, and whether a Herdr window has had the keyboard since:
+    /// see `starting`.
+    opened: Instant,
+    been_in_front: bool,
     /// The system's appearance; a layout with a light and a dark theme follows it.
     system_dark: bool,
     /// The OS tells us when files change (`files.rs`); else the disk is polled.
@@ -759,6 +768,8 @@ impl AppWindow {
             tab_shown: true,
             pane_history: Vec::new(),
             window_active: true,
+            opened: Instant::now(),
+            been_in_front: false,
             system_dark: is_dark(window.appearance()),
             file_events,
             polls: 0,
@@ -3093,10 +3104,27 @@ impl AppWindow {
             Some(slot) if slot.available => Ok(()),
             Some(slot) => Err(slot.error.clone().unwrap_or_else(|| "This machine's layout is unavailable. Try again when it reconnects.".into())),
             None => Err(match machine {
-                Some(m) => format!("Herdr has no machine called {m}. See hc machine ls; machines added with --temp stay out of Herdr."),
+                Some(m) => no_machine(m),
                 None => "This machine's layout is unavailable. Try again when it reconnects.".into(),
             }),
         }
+    }
+
+    /// A machine Herdr tracks (its layout available or not): a mixed tab's terminal can run there.
+    /// `--temp` machines and ones gone from `hc machine ls` are refused, though Peers knows them.
+    fn require_tracked(&self, machine: Option<&str>) -> Result<(), String> {
+        match machine {
+            Some(m) if !self.documents.contains_key(m) => Err(no_machine(m)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Just started: Herdr counts as in front until one of its windows first has the keyboard,
+    /// at most `STARTING`, so needs-you states the first listings bring back stay in the corner
+    /// rather than bursting into the system's notifications (as the old cached flag, starting
+    /// true, did).
+    fn starting(&self) -> bool {
+        !self.been_in_front && self.opened.elapsed() < STARTING
     }
 
     fn machine_of(&self, space: &str) -> Option<String> {
@@ -3890,10 +3918,13 @@ impl AppWindow {
         match self.prepare_launch(name, &args, person, window) {
             Ok(Some(launch)) => {
                 // A split's pane lands in its space's layout, checked by prepare_split: the
-                // terminal's own machine (a mixed tab) needn't hold a layout for it.
-                if !matches!(launch.target, LaunchTarget::Split { .. })
-                    && let Err(error) = self.require_document(launch.machine.as_deref())
-                {
+                // terminal's own machine (a mixed tab) needn't hold a layout for it, only be one
+                // Herdr tracks.
+                let checked = match launch.target {
+                    LaunchTarget::Split { .. } => self.require_tracked(launch.machine.as_deref()),
+                    _ => self.require_document(launch.machine.as_deref()),
+                };
+                if let Err(error) = checked {
                     return json!({"error": error});
                 }
                 self.start_launch(launch, name, reply.take(), window, cx);
@@ -4927,9 +4958,9 @@ impl AppWindow {
         if kind == OverlayKind::Toast {
             use crate::system_notify::Delivery;
             let note = &spec["notification"];
-            // Any Herdr window in front counts, an extra window too. Asked now: `window_active` is
-            // refreshed only every poll, and starts true.
-            let herdr_active = window.is_window_active() || self.extra_active(cx);
+            // Any Herdr window in front counts, the main one or an extra. Asked now: `window_active`
+            // is refreshed only every poll. Just after start Herdr counts as in front (`starting`).
+            let herdr_active = self.starting() || self.herdr_in_front(window, cx);
             match crate::system_notify::route(note, self.person.notifications, herdr_active) {
                 Delivery::System => return crate::system_notify::post(note, &id, true, cx),
                 Delivery::ToastAndSystem => crate::system_notify::post(note, &id, false, cx),
@@ -5281,6 +5312,7 @@ impl AppWindow {
             self.close_overlay(&id, window, cx);
         }
         let active = window.is_window_active() || self.extra_active(cx);
+        self.been_in_front |= active;
         self.note_presence(window, cx);
         if active != self.window_active {
             self.window_active = active;
@@ -6753,6 +6785,11 @@ fn undo_keeps(address: &str, live: &HashMap<String, Value>, documents: &BTreeMap
         return true;
     }
     address.split_once('/').is_some_and(|(machine, _)| documents.get(machine).is_some_and(|slot| !slot.connected))
+}
+
+/// The answer for a machine Herdr doesn't track.
+fn no_machine(m: &str) -> String {
+    format!("Herdr has no machine called {m}. See hc machine ls; machines added with --temp stay out of Herdr.")
 }
 
 /// Where a split's terminal runs: (the split pane's machine, the new one's). `machine`
@@ -9067,6 +9104,27 @@ export default class extends View {
         assert_eq!(posted, ["agent:t9", "agent:t9"]);
         assert_eq!(cx.delivered_system_notifications().iter().filter(|n| n.tag.as_ref() == "agent:t9").count(), 0, "taken down");
         assert!(cx.dismissed_system_notifications().iter().any(|t| t.as_ref() == "agent:t9"));
+
+        // In-app with Herdr behind other apps: a needs-you goes to the system too, except while
+        // Herdr is starting (until a window has had the keyboard, at most STARTING).
+        cx.deactivate_window();
+        let shown = cx.shown_system_notifications().len();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.person.notifications = crate::settings::NotificationDelivery::InApp;
+            assert!(!this.herdr_in_front(window, cx));
+            let note = |id: &str| json!({"kind": "toast", "notification": {"title": "Claude needs you", "tag": format!("agent:{id}"), "system": true}});
+            this.been_in_front = false;
+            this.opened = std::time::Instant::now();
+            this.open_overlay("s1".into(), note("s1"), window, cx);
+            this.opened = std::time::Instant::now() - super::STARTING;
+            this.open_overlay("s2".into(), note("s2"), window, cx);
+            this.opened = std::time::Instant::now();
+            this.been_in_front = true;
+            this.open_overlay("s3".into(), note("s3"), window, cx);
+            assert!(["s1", "s2", "s3"].iter().all(|id| this.overlays.iter().any(|o| o.id == *id)), "the corner shows each");
+        }));
+        let posted: Vec<String> = cx.shown_system_notifications()[shown..].iter().map(|n| n.tag.to_string()).collect();
+        assert_eq!(posted, ["agent:s2", "agent:s3"], "not while starting");
     }
 
     #[test]
@@ -9524,11 +9582,23 @@ export default class extends View {
         });
         let reply = view.update_in(cx, |this, window, cx| {
             this.core = core;
-            this.model.peers = crate::mirror::Peers { me: Some("ID-ME".into()), my_name: None, machines: vec![("vps".into(), "ID-VPS".into(), None)] };
-            // Only the space's machine has a layout: vps needn't, the pane is kept here.
+            // Peers keeps ids for a --temp machine and one gone from `hc machine ls` too.
+            let peer = |name: &str| (name.to_owned(), format!("ID-{name}"), None);
+            this.model.peers = crate::mirror::Peers { me: Some("ID-ME".into()), my_name: None, machines: vec![peer("vps"), peer("sandbox"), peer("gone")] };
+            // Only the space's machine has a layout: vps (tracked, its layout not loaded) needn't,
+            // the pane is kept here.
             this.documents.entry(String::new()).or_default().available = true;
+            this.documents.entry("vps".into()).or_default();
             assert!(this.require_document(Some("vps")).is_err());
             this.model.add_space("s1", "one", "/tmp", crate::model::Tab::new("a", "", "pa", "ta"));
+            // Machines Herdr doesn't track are refused before anything starts.
+            for m in ["sandbox", "gone"] {
+                let (reply, result) = std::sync::mpsc::channel();
+                this.handle(super::Request::Control { cmd: json!({"do":"pane.split","args":{"pane":"pa","direction":"right","machine":m}}), reply }, window, cx);
+                let answer = result.try_recv().expect("refused at once");
+                assert!(answer["error"].as_str().is_some_and(|e| e.starts_with(&format!("Herdr has no machine called {m}."))), "{answer}");
+            }
+            assert!(this.pending_launches.is_empty());
             let (reply, result) = std::sync::mpsc::channel();
             this.handle(super::Request::Control { cmd: json!({"do":"pane.split","args":{"pane":"pa","direction":"right","machine":"vps"}}), reply }, window, cx);
             assert!(matches!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "the window doesn't wait for the core");

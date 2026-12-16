@@ -42,6 +42,21 @@ fn extra_windows(app_cx: &mut gpui::TestAppContext) {
 
     // Keys there act on its space: the next tab is b's, the main window keeps c.
     let mut extra_cx = gpui::VisualTestContext::from_window(extra.into(), app_cx);
+
+    // Herdr is in front when any of its windows is, asked from either one: an extra window's
+    // commands run in the main window with the extra's Window.
+    let main = view.read_with(&extra_cx, |this, _| this.extras.main.unwrap());
+    let in_front_from_extra = |cx: &mut gpui::VisualTestContext| extra.update(cx, |_, window, cx| view.update(cx, |this, cx| this.herdr_in_front(window, cx))).unwrap();
+    let in_front_from_main = |cx: &mut gpui::VisualTestContext| main.update(cx, |this, window, cx| this.herdr_in_front(window, cx)).unwrap();
+    extra.update(&mut extra_cx, |_, window, _| window.activate_window()).unwrap();
+    extra_cx.run_until_parked();
+    assert!(in_front_from_main(&mut extra_cx) && in_front_from_extra(&mut extra_cx));
+    extra_cx.deactivate_window();
+    assert!(!in_front_from_main(&mut extra_cx) && !in_front_from_extra(&mut extra_cx));
+    main.update(&mut extra_cx, |_, window, _| window.activate_window()).unwrap();
+    extra_cx.run_until_parked();
+    assert!(in_front_from_extra(&mut extra_cx), "the main window in front counts from an extra window");
+    assert!(in_front_from_main(&mut extra_cx));
     extra.update(&mut extra_cx, |this, window, cx| this.forward("tab.next", json!({}), window, cx)).unwrap();
     view.read_with(&extra_cx, |this, _| {
         assert_eq!(this.model.space("b").unwrap().active.as_deref(), Some("b2"));

@@ -482,6 +482,13 @@ impl AppWindow {
         }
     }
 
+    /// Whether any Herdr window has the keyboard: `window` (the main one, or an extra running a
+    /// command through `act_for`), the main window, or an extra. A window being updated can't be
+    /// asked through its handle, so `window` is asked directly.
+    pub(super) fn herdr_in_front(&self, window: &Window, cx: &mut App) -> bool {
+        window.is_window_active() || self.extras.main.is_some_and(|h| h.is_active(cx).unwrap_or(false)) || self.extra_active(cx)
+    }
+
     /// Whether an extra window has the keyboard (the person is looking at it).
     pub(super) fn extra_active(&self, cx: &mut App) -> bool {
         self.extras.list.iter().filter_map(|e| e.handle).any(|h| h.is_active(cx).unwrap_or(false))
