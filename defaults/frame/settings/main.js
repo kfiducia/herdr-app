@@ -59,10 +59,12 @@ export default class Settings extends View {
     if (previous !== section) {
       if (previous === "machines") this.leaveHerd();
       if (previous === "updates") this.stopUpdateCheck();
+      if (previous === "alerts") this.leaveAlerts();
       this.section = section;
       this.rootScroll?.release();
       this.rootScroll = ScrollHandle.new();
       if (section === "machines") this.enterHerd(cx);
+      if (section === "alerts") this.enterAlerts(cx);
     }
     this.focus(cx);
     cx.notify();

@@ -97,6 +97,10 @@ the phone pairing and to running many Macs.
 - Sounds only on the Mac used last, optional quiet hours (off by default; 22:00 to 09:00 once turned
   on), and per-terminal mute
   (`terminal.mute`, the `herdr.mute` label).
+- A Phones list in Settings > Alerts: each phone this Mac alerts, how it's reached, and whether it's
+  getting alerts, with a per-phone Send alerts switch, Send test, and Remove (stops alerts only; the
+  phone can't re-add itself until allowed again). Each Mac tells each phone how its alerts are doing
+  (`herdr-app-push-status`, `src/push/phones.rs`), and Kelpie shows only the problems.
 
 **Working across machines**
 - Local echo: keys typed into a slow remote terminal show at once.

@@ -37,7 +37,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce, aead::Aead};
@@ -50,6 +50,9 @@ use serde_json::{Value, json};
 use sha2_11::Sha256;
 
 use crate::hc::Core;
+
+mod phones;
+use phones::{Choices, Fail, Gate, Health, Via};
 
 pub const DEVICES_DOC: &str = "herdr-mobile-devices";
 pub const PRESENCE_DOC: &str = "herdr-app-presence";
@@ -193,6 +196,11 @@ pub fn init(core: Arc<Core>) {
         .spawn(move || {
             let mut written = 0u64;
             loop {
+                // The Phones list and each phone's status stay current (a phone registered or
+                // went away), whether or not pushes are on.
+                if let Some(core) = current_core() {
+                    publish_phones(&core);
+                }
                 if !pushes_on(&core) {
                     std::thread::sleep(Duration::from_secs(30));
                     continue;
@@ -287,42 +295,27 @@ pub fn on_note(note: &Value) {
         let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
         // A phone with this terminal open shows it already; the others still get the note.
         let reading = if terminal.is_empty() { HashSet::new() } else { crate::presence::phones_reading(&core, &terminal) };
+        let choices = send_choices().0;
         for (id, device) in devices.get("value").and_then(Value::as_object).into_iter().flatten() {
             if reading.contains(id) {
                 tracing::info!("push note to {id}: skipped, that phone has {terminal} open");
                 continue;
             }
-            let sent = (|| -> Result<(), String> {
-                let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
-                let environment = text("environment");
-                let route = route(device, config.as_ref())?;
-                if let Route::Direct(config) = route {
-                    config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
-                }
-                let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
-                let payload = note_payload(&message, &ct, &sealed);
-                let size = payload.to_string().len();
-                if size > APNS_MAX {
-                    return Err(format!("payload is {size} bytes, over APNs' {APNS_MAX}"));
-                }
-                let config = match route {
-                    Route::Relay { url, send_token } => return relay_post(&url, &send_token, &relay_alert_body(&payload, "")),
-                    Route::Direct(config) => config,
-                };
-                let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
-                let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
-                let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
-                let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
-                apns_post(host, text("token"), &auth_token(config, key)?, &headers, &payload.to_string())
-            })();
-            if let Err(e) = sent {
-                if e == NO_ROUTE {
+            if let Some(why) = gated(&choices, id, device) {
+                tracing::debug!("push note to {id}: skipped, {why}");
+                continue;
+            }
+            let sent = send_note(config.as_ref(), device, &message, &plain);
+            if let Err(e) = &sent {
+                if e.msg == NO_ROUTE {
                     tracing::debug!("push note to {id}: {e}");
                 } else {
                     tracing::warn!("push note to {id}: {e}");
                 }
             }
+            record_health(&core, id, sent.map_err(|e| e.kind));
         }
+        publish_phones(&core);
         Ok(())
     };
     std::thread::Builder::new()
@@ -333,6 +326,31 @@ pub fn on_note(note: &Value) {
             }
         })
         .ok();
+}
+
+/// Sends one note (`note_message`, as `plain` JSON) to one phone.
+fn send_note(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) -> Result<(), SendFail> {
+    let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
+    let environment = text("environment");
+    let route = route(device, config).map_err(SendFail::no_route)?;
+    if let Route::Direct(config) = route {
+        config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+    }
+    let (ct, sealed) = seal(plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
+    let payload = note_payload(message, &ct, &sealed);
+    let size = payload.to_string().len();
+    if size > APNS_MAX {
+        return Err(format!("payload is {size} bytes, over APNs' {APNS_MAX}").into());
+    }
+    let config = match route {
+        Route::Relay { url, send_token } => return relay_post(&url, &send_token, &relay_alert_body(&payload, "")),
+        Route::Direct(config) => config,
+    };
+    let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+    let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
+    let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
+    let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
+    apns_post(host, text("token"), &auth_token(config, key)?, &headers, &payload.to_string())
 }
 
 /// A note's message for the phone. Another machine's terminal (`m2air/t7`) is `t7` on core
@@ -462,7 +480,7 @@ mod note_tests {
     }
 }
 
-fn push(core: &Core, config: Option<&Config>, terminal: &str, title: &str, body: &str) -> Result<(), String> {
+fn push(core: &Arc<Core>, config: Option<&Config>, terminal: &str, title: &str, body: &str) -> Result<(), String> {
     if let Some(who) = someone_present(core) {
         tracing::info!("push {terminal}: skipped, {who} is in use");
         return Ok(());
@@ -496,19 +514,27 @@ fn push(core: &Core, config: Option<&Config>, terminal: &str, title: &str, body:
     let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     // A phone with this terminal open shows it already; the others still get the push.
     let reading = crate::presence::phones_reading(core, terminal);
+    let choices = send_choices().0;
     for (id, device) in devices {
         if reading.contains(id) {
             tracing::info!("push {terminal} to {id}: skipped, that phone has it open");
             continue;
         }
-        if let Err(e) = send(config, device, &message, &plain) {
-            if e == NO_ROUTE {
+        if let Some(why) = gated(&choices, id, device) {
+            tracing::info!("push {terminal} to {id}: skipped, {why}");
+            continue;
+        }
+        let sent = send(config, device, &message, &plain);
+        if let Err(e) = &sent {
+            if e.msg == NO_ROUTE {
                 tracing::debug!("push {terminal} to {id}: {e}");
             } else {
                 tracing::warn!("push {terminal} to {id}: {e}");
             }
         }
+        record_health(core, id, sent.map_err(|e| e.kind));
     }
+    publish_phones(core);
     Ok(())
 }
 
@@ -1179,6 +1205,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
         let mut running = HashSet::new();
         (electing, summing) = (false, false);
         unsummed.retain(|_, until| *until > now_ms());
+        let choices = send_choices().0;
         for (id, device) in devices {
             let token = device.get("activity_token").and_then(Value::as_str).unwrap_or_default();
             if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1190,6 +1217,27 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                 Route::Relay { send_token, .. } => format!("{token} {send_token}"),
                 Route::Direct(_) => token.to_owned(),
             };
+            // Alerts off or removed on this Mac: no Live Activity updates from it either. What it
+            // sent last is taken back once (zero counts as this Mac's share of the relay's sum, or an
+            // end), then forgotten. It takes no part in the election (other phones' sends do).
+            if let Some(why) = gated(&choices, id, device) {
+                for key in [base.clone(), format!("{base} unsummed")] {
+                    failed.remove(&key);
+                    dead.remove(&key);
+                    let Some(last) = sent.remove(&key) else { continue };
+                    if last.ended {
+                        continue;
+                    }
+                    let now = now_ms();
+                    let (end, summed) = take_back(&key, matches!(route, Route::Relay { .. }));
+                    let answer = match &route {
+                        Route::Relay { url, send_token } => relay_activity(url, send_token, Counts::default(), now, 5, end, summed).1,
+                        Route::Direct(config) => format!("{:?}", send_activity(config, device, token, Counts::default(), now, 5, end)),
+                    };
+                    tracing::info!("live activity to {id}: taken back, {why} ({answer})");
+                }
+                continue;
+            }
             // Through the relay every Mac reports its own counts and the relay adds them up. Straight
             // to APNs, or through a relay that won't add them up, only the elected Mac sends, with
             // what its core sees.
@@ -1298,6 +1346,14 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
             due = Some(due.map_or(now, |d| d.min(now)));
         }
     }
+}
+
+/// How a switched-off or removed phone's last Live Activity send (`key`, as the loop keeps it) is
+/// taken back: `(end, summed)`. Through the relay's sum, zero counts as this Mac's share (the relay
+/// ends the activity itself when the total is zero); unsummed or straight to APNs, an end.
+fn take_back(key: &str, relay: bool) -> (bool, bool) {
+    let summed = relay && !key.ends_with(" unsummed");
+    (!summed, summed)
 }
 
 /// APNs's status and body for one Live Activity push, or why there's none.
@@ -1486,11 +1542,11 @@ struct RelayAnswer {
 }
 
 /// Sends one alert through the relay.
-fn relay_post(url: &str, send_token: &str, body: &Value) -> Result<(), String> {
+fn relay_post(url: &str, send_token: &str, body: &Value) -> Result<(), SendFail> {
     let answer = relay_answer(url, send_token, &body.to_string())?;
     match answer.status {
         200 => Ok(()),
-        status => Err(format!("the relay answered {status}: {}", answer.body.trim())),
+        status => Err(SendFail { kind: phones::relay_fail(status, &answer.body), msg: format!("the relay answered {status}: {}", answer.body.trim()) }),
     }
 }
 
@@ -1585,13 +1641,38 @@ fn relay_curl_config(url: &str, send_token: &str, body: &str) -> Result<String, 
 
 // ---- APNs.
 
-fn send(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) -> Result<(), String> {
+/// Why one alert to a phone didn't go: the text to log, and its kind for the Phones list.
+#[derive(Clone, Debug, PartialEq)]
+struct SendFail {
+    kind: Fail,
+    msg: String,
+}
+
+impl SendFail {
+    fn no_route(msg: String) -> Self {
+        Self { kind: Fail::NoRoute, msg }
+    }
+}
+
+impl From<String> for SendFail {
+    fn from(msg: String) -> Self {
+        Self { kind: Fail::Failed, msg }
+    }
+}
+
+impl std::fmt::Display for SendFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+fn send(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) -> Result<(), SendFail> {
     let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
     let (token, environment, notify_key) = (text("token"), text("environment"), text("notify_key"));
-    let route = route(device, config)?;
+    let route = route(device, config).map_err(SendFail::no_route)?;
     if let Route::Direct(config) = route {
         if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err("no valid device token".into());
+            return Err("no valid device token".to_owned().into());
         }
         config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
     }
@@ -1636,10 +1717,10 @@ fn send(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) 
 /// token, headers and body all reach curl as a config on stdin (`-K -`), never as
 /// arguments: anything in argv can be read by every local process (`ps`), and the
 /// token stays valid for 40 minutes.
-fn apns_post(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<(), String> {
+fn apns_post(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<(), SendFail> {
     match apns_answer(host, device_token, auth, headers, body)? {
         (200, _) => Ok(()),
-        (status, reason) => Err(format!("APNs answered {status}: {}", reason.trim())),
+        (status, reason) => Err(SendFail { kind: phones::apns_fail(status, &reason), msg: format!("APNs answered {status}: {}", reason.trim()) }),
     }
 }
 
@@ -1783,6 +1864,326 @@ pub(crate) fn set_doc(core: &Core, name: &str, on: Option<&str>, change: impl Fn
     Err(format!("{name}: kept changing"))
 }
 
+// ---- The Phones list (Settings > Alerts) and what each phone hears back (phones.rs).
+
+/// When each phone's alerts last went through or failed, by device id; `None` until read back
+/// from `phones::STATUS_DOC` (so it outlives a restart). Kept for one core connection: a
+/// different one starts afresh.
+static HEALTH: Mutex<ForCore<Core, HashMap<String, Health>>> = Mutex::new(ForCore::new());
+/// The last `phones.json` that read, for when it later can't be (fail closed to the last good).
+static GOOD_CHOICES: Mutex<Option<Choices>> = Mutex::new(None);
+/// The last error reading `phones.json` warned about, so it's logged once.
+static CHOICES_WARNED: Mutex<Option<String>> = Mutex::new(None);
+/// The last "Send test": `{id, ok, at_ms, error}`, shown under that phone in Settings.
+static LAST_TEST: Mutex<Option<Value>> = Mutex::new(None);
+/// When each phone was last sent a test, so a held-down button can't flood it.
+static TESTED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+/// A Settings command that failed: `{command, error, at_ms}`, shown in the Phones group.
+static COMMAND_ERROR: Mutex<Option<Value>> = Mutex::new(None);
+/// One change to `phones.json` at a time.
+static CHOICES_LOCK: Mutex<()> = Mutex::new(());
+/// One publish at a time, so an older one never lands last.
+static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+/// At most one test alert per phone this often.
+const TEST_GAP: Duration = Duration::from_secs(5);
+/// The most of an error's text shown in Settings, in characters.
+const SHOWN_ERROR_MAX: usize = 200;
+
+fn choices_path() -> PathBuf {
+    crate::mods::app_dir().join("phones.json")
+}
+
+fn view_path() -> PathBuf {
+    crate::mods::app_dir().join("phones-status.json")
+}
+
+/// Writes a file only this user can read: created 0600, and `write_atomic` keeps that.
+fn write_private(path: &Path, text: String) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if !path.exists() {
+            let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+        }
+    }
+    crate::persist::write_atomic(path, text)
+}
+
+/// `phones.json`; missing is no choices. One that can't be read is an error, so it's never
+/// written over. A good read is kept (`GOOD_CHOICES`).
+fn load_choices() -> Result<Choices, String> {
+    let read = match std::fs::read_to_string(choices_path()) {
+        Ok(text) if text.trim().is_empty() => Ok(Choices::default()),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("phones.json can't be read: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Choices::default()),
+        Err(e) => Err(format!("phones.json can't be read: {e}")),
+    };
+    if let Ok(good) = &read {
+        *GOOD_CHOICES.lock().unwrap_or_else(|e| e.into_inner()) = Some(good.clone());
+        *CHOICES_WARNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    read
+}
+
+/// The choices to send by, failing closed: a `phones.json` that can't be read sends by the last
+/// good one, or, with none since start, sends nothing (`Choices::closed`). Also says why, if it
+/// can't be read.
+fn send_choices() -> (Choices, Option<String>) {
+    match load_choices() {
+        Ok(choices) => (choices, None),
+        Err(e) => {
+            let last = GOOD_CHOICES.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let mut warned = CHOICES_WARNED.lock().unwrap_or_else(|p| p.into_inner());
+            if warned.as_deref() != Some(e.as_str()) {
+                let instead = if last.is_some() { "sending by the last copy that read" } else { "sending no phone alerts" };
+                tracing::warn!("{e}; {instead} until it's fixed");
+                *warned = Some(e.clone());
+            }
+            (last.unwrap_or_else(Choices::closed), Some(e))
+        }
+    }
+}
+
+/// Why a phone gets nothing from this Mac, if it doesn't.
+fn gated(choices: &Choices, id: &str, device: &Value) -> Option<&'static str> {
+    match choices.gate(id, device) {
+        Gate::Send => None,
+        Gate::Off => Some("alerts are off for it on this Mac"),
+        Gate::Removed => Some("it was removed from this Mac's alerts"),
+        Gate::Unreadable => Some("phones.json can't be read"),
+    }
+}
+
+/// Changes `phones.json` under its lock: read, `edit`, written back atomically (0600).
+fn change_choices(edit: impl FnOnce(&mut Choices)) -> Result<(), String> {
+    let _held = CHOICES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut choices = load_choices()?;
+    edit(&mut choices);
+    let text = serde_json::to_string_pretty(&choices).map_err(|e| e.to_string())? + "\n";
+    write_private(&choices_path(), text).map_err(|e| format!("phones.json not saved: {e}"))?;
+    *GOOD_CHOICES.lock().unwrap_or_else(|e| e.into_inner()) = Some(choices);
+    Ok(())
+}
+
+/// A value kept for one connection (`Arc<C>`): every clone of that `Arc` gets the same value,
+/// and another connection starts from `None`. It holds the connection by `Weak`, which keeps its
+/// allocation (not the connection) alive, so a later connection can't land at the same address
+/// and be taken for it.
+struct ForCore<C, T> {
+    core: Weak<C>,
+    value: Option<T>,
+}
+
+impl<C, T> ForCore<C, T> {
+    const fn new() -> Self {
+        Self { core: Weak::new(), value: None }
+    }
+
+    /// The value for `core`, cleared first if it was kept for another connection.
+    fn on(&mut self, core: &Arc<C>) -> &mut Option<T> {
+        if !std::ptr::eq(self.core.as_ptr(), Arc::as_ptr(core)) {
+            self.core = Arc::downgrade(core);
+            self.value = None;
+        }
+        &mut self.value
+    }
+}
+
+/// The phones' send health for this core connection, read back from the status document the
+/// first time (only from a read that worked: a failed one is tried again next time).
+fn with_health<R>(core: &Arc<Core>, f: impl FnOnce(&mut HashMap<String, Health>) -> R) -> R {
+    let mut kept = HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    let health = kept.on(core);
+    if health.is_none()
+        && let Ok(doc) = core.call("doc.get", json!({ "name": phones::STATUS_DOC }))
+    {
+        let value = doc.get("value").cloned().unwrap_or(Value::Null);
+        *health = Some(
+            value.get("phones").and_then(Value::as_object).into_iter().flatten().filter_map(|(id, h)| Some((id.clone(), serde_json::from_value::<Health>(h.clone()).ok()?))).collect(),
+        );
+    }
+    match health.as_mut() {
+        Some(map) => f(map),
+        // The document couldn't be read: work on an empty map this once, keep nothing.
+        None => f(&mut HashMap::new()),
+    }
+}
+
+fn record_health(core: &Arc<Core>, id: &str, result: Result<(), Fail>) {
+    let now = now_ms();
+    with_health(core, |h| h.entry(id.to_owned()).or_default().record(result, now));
+}
+
+/// How this Mac would send to a phone now.
+fn via(device: &Value, config: Option<&Config>) -> Via {
+    match route(device, config) {
+        Ok(Route::Relay { .. }) => Via::Relay,
+        Ok(Route::Direct(_)) => Via::Direct,
+        Err(_) => Via::None,
+    }
+}
+
+/// Writes each phone's status to `phones::STATUS_DOC` on this core and the Phones list to
+/// `phones-status.json`, each only when it differs from what's there now (the document is read
+/// back each time, so one someone else changed or deleted is put right). Nothing is written on a
+/// Mac that has never had a phone.
+fn publish_phones(core: &Arc<Core>) {
+    let _held = PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(devices) = core.call("doc.get", json!({ "name": DEVICES_DOC })) else { return };
+    let devices = devices.get("value").cloned().unwrap_or(Value::Null);
+    let (choices, unreadable) = send_choices();
+    let health = with_health(core, |h| h.clone());
+    let name = core_name(core);
+    let doc = phones::status_doc(&name, &devices, &choices, &health);
+    if let Ok(current) = core.call("doc.get", json!({ "name": phones::STATUS_DOC })) {
+        let current = current.get("value").cloned().unwrap_or(Value::Null);
+        let none_yet = doc["phones"].as_object().is_none_or(|p| p.is_empty()) && current.is_null();
+        if !none_yet && current != doc
+            && let Err(e) = set_doc(core, phones::STATUS_DOC, None, |_| doc.clone())
+        {
+            tracing::debug!("push status doc: {e}");
+        }
+    }
+    let config = config();
+    let test = LAST_TEST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut view = phones::view(&name, &devices, &choices, &health, |d| via(d, config.as_ref()), test.as_ref());
+    if let Some(why) = unreadable {
+        view["notice"] = json!(cut(&why, SHOWN_ERROR_MAX));
+    }
+    if let Some(failed) = COMMAND_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        view["command_error"] = failed;
+    }
+    let text = serde_json::to_string_pretty(&view).unwrap_or_default() + "\n";
+    let path = view_path();
+    let old = std::fs::read_to_string(&path).ok();
+    let empty = view["phones"].as_array().is_none_or(Vec::is_empty) && view["removed"].as_array().is_none_or(Vec::is_empty) && view.get("notice").is_none();
+    if old.as_deref() != Some(text.as_str())
+        && !(empty && old.is_none())
+        && let Err(e) = write_private(&path, text)
+    {
+        tracing::warn!("phones-status.json: {e}");
+    }
+}
+
+/// A phone's record in this core's devices document, if it has one.
+fn device_record(core: &Core, phone: &str) -> Result<Option<Value>, String> {
+    let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
+    Ok(devices.get("value").and_then(|v| v.get(phone)).cloned())
+}
+
+/// The `push.phone*` commands (Settings > Alerts > Phones), checked here and run off the UI thread.
+/// A failure in the work is shown in the Phones group (`COMMAND_ERROR`) as well as logged.
+pub fn phone_command(name: &str, args: &Value) -> Result<(), String> {
+    let core = current_core().ok_or("not connected to herdr-core yet")?;
+    let phone = || -> Result<String, String> {
+        args.get("phone").and_then(Value::as_str).filter(|p| !p.is_empty() && p.len() <= 256).map(str::to_owned).ok_or_else(|| format!("{name} needs phone: a device id from phones-status.json"))
+    };
+    let job: Box<dyn FnOnce() -> Result<(), String> + Send> = match name {
+        "push.phones_refresh" => Box::new(|| Ok(())),
+        "push.phone_alerts" => {
+            let on = args.get("on").and_then(Value::as_bool).ok_or("push.phone_alerts on is true or false")?;
+            let phone = phone()?;
+            let core = core.clone();
+            Box::new(move || {
+                // Off needs the phone's record (its key keeps it off under a new id). On never
+                // does: a phone whose record is gone can always be switched back on.
+                let device = device_record(&core, &phone)?;
+                if !on && device.is_none() {
+                    return Err(format!("no phone {phone} has a push record on this Mac"));
+                }
+                change_choices(|c| {
+                    c.set_alerts(&phone, device.as_ref(), on);
+                })
+            })
+        }
+        "push.phone_allow" => {
+            let phone = phone()?;
+            Box::new(move || change_choices(|c| {
+                c.allow(&phone);
+            }))
+        }
+        "push.phone_remove" => {
+            let phone = phone()?;
+            let core = core.clone();
+            Box::new(move || remove_phone(&core, &phone))
+        }
+        "push.phone_test" => {
+            let phone = phone()?;
+            {
+                let mut tested = TESTED.lock().unwrap_or_else(|e| e.into_inner());
+                let tested = tested.get_or_insert_with(HashMap::new);
+                tested.retain(|_, at| at.elapsed() < TEST_GAP);
+                if tested.contains_key(&phone) {
+                    return Err("a test alert went to that phone a moment ago; try again in a few seconds".into());
+                }
+                tested.insert(phone.clone(), Instant::now());
+            }
+            let core = core.clone();
+            Box::new(move || {
+                test_phone(&core, &phone);
+                Ok(())
+            })
+        }
+        _ => return Err(format!("unknown command {name}")),
+    };
+    let name = name.to_owned();
+    std::thread::Builder::new()
+        .name("push-phones".into())
+        .spawn(move || {
+            let failed = job().err();
+            if let Some(e) = &failed {
+                tracing::warn!("{name}: {e}");
+            }
+            *COMMAND_ERROR.lock().unwrap_or_else(|p| p.into_inner()) =
+                failed.map(|e| json!({ "command": name, "error": cut(&e, SHOWN_ERROR_MAX), "at_ms": now_ms() }));
+            publish_phones(&core);
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Removes a phone from this Mac's alerts: remembered in `phones.json` (so its record coming back
+/// is ignored), and its record taken out of the devices document, with any other record carrying
+/// its notify key.
+fn remove_phone(core: &Core, phone: &str) -> Result<(), String> {
+    let device = device_record(core, phone)?;
+    change_choices(|c| c.remove(phone, device.as_ref(), now_ms()))?;
+    let key = device.as_ref().and_then(|d| d.get("notify_key")).and_then(Value::as_str).map(phones::key_hash).unwrap_or_default();
+    let same = |id: &str, d: &Value| id == phone || (!key.is_empty() && d.get("notify_key").and_then(Value::as_str).map(phones::key_hash).as_deref() == Some(key.as_str()));
+    set_doc(core, DEVICES_DOC, None, |old| {
+        let mut kept = old.as_object().cloned().unwrap_or_default();
+        kept.retain(|id, d| !same(id, d));
+        Value::Object(kept)
+    })?;
+    tracing::info!("push: removed phone {phone} from this Mac's alerts");
+    Ok(())
+}
+
+/// "Send test": a harmless note to one phone, now, whoever is at a Mac. The result shows under
+/// that phone in Settings (`LAST_TEST`, its error cut to `SHOWN_ERROR_MAX`) and counts toward its
+/// status.
+fn test_phone(core: &Arc<Core>, phone: &str) {
+    let now = now_ms();
+    let result = (|| -> Result<(), SendFail> {
+        let device = device_record(core, phone)?.ok_or_else(|| "that phone has no push record on this Mac any more".to_owned())?;
+        if let Some(why) = gated(&send_choices().0, phone, &device) {
+            return Err(format!("not sent: {why}").into());
+        }
+        let name = core_name(core);
+        let message = note_message(&name, "", "Test alert", &format!("From {name}'s Herdr Settings. Alerts from this Mac reach this phone."));
+        let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+        let sent = send_note(config().as_ref(), &device, &message, &plain);
+        record_health(core, phone, sent.clone().map_err(|e| e.kind));
+        sent
+    })();
+    match &result {
+        Ok(()) => tracing::info!("push: test alert to {phone} sent"),
+        Err(e) => tracing::warn!("push: test alert to {phone}: {e}"),
+    }
+    let error = result.err().map(|e| cut(&e.msg, SHOWN_ERROR_MAX));
+    *LAST_TEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({ "id": phone, "ok": error.is_none(), "at_ms": now, "error": error }));
+}
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -1809,6 +2210,24 @@ mod tests {
     use ml_kem::{Decapsulate, DecapsulationKey, KeyExport, MlKem1024};
     use p256::ecdsa::{VerifyingKey, signature::Verifier};
     use p256::pkcs8::EncodePrivateKey;
+
+    #[test]
+    fn health_is_kept_across_clones_of_one_core_and_not_for_another() {
+        let mut kept: ForCore<u8, Vec<&str>> = ForCore::new();
+        let core = Arc::new(1u8);
+        kept.on(&core).get_or_insert_with(Vec::new).push("p1 ok");
+        // Each call site holds its own clone of the core (`current_core`, `phone_command`).
+        let (a, b) = (core.clone(), core.clone());
+        kept.on(&a).get_or_insert_with(Vec::new).push("p2 failed");
+        assert_eq!(kept.on(&b).as_deref(), Some(&["p1 ok", "p2 failed"][..]));
+        // A reconnect is another core: it starts afresh, and the old one isn't taken back for
+        // it even once dropped (its allocation is held, so the new one can't reuse its address).
+        drop((core, a, b));
+        let next = Arc::new(1u8);
+        assert_eq!(kept.on(&next), &None);
+        kept.on(&next).get_or_insert_with(Vec::new).push("p1 ok");
+        assert_eq!(kept.on(&next.clone()).as_deref(), Some(&["p1 ok"][..]));
+    }
 
     #[test]
     fn a_sealed_payload_opens_with_the_notify_key() {
