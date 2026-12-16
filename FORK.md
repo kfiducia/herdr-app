@@ -3,7 +3,8 @@
 This is [Kyle Fiducia](https://github.com/kfiducia)'s fork of [herdrdev/herdr-app](https://github.com/herdrdev/herdr-app),
 the Herdr desktop app. It follows upstream closely: each upstream release is merged in, and its
 own releases are named after it (`0.1.21-reuse.7` is upstream 0.1.21 plus this fork, build 7;
-the `reuse` comes from the fork's first fix, layout blocks reusing a pane's view).
+the `reuse` comes from the fork's first fix, layout blocks reusing a pane's view). It's currently
+based on upstream 0.1.21; what upstream has changed since arrives with the next merge.
 
 ## Why it exists
 
@@ -54,21 +55,34 @@ the phone pairing and to running many Macs.
   pushes but still push when they need you.
 - A Live Activity on the phone with how many agents need you, are working, or are done.
 - macOS system notifications for agents needing you, with `herdr://` links back to the terminal.
+  (Upstream added its own system notifications after 0.1.21; the next merge reconciles the two.)
 - Menu bar status (Herdr's ram icon, then each nonzero count in the Live Activity's colours) and
   a Dock count of agents that need you.
 - Sounds only on the Mac used last, optional quiet hours (off by default; 22:00 to 09:00 once turned
   on), and per-terminal mute
   (`terminal.mute`, the `herdr.mute` label).
-- `notification.show`, so scripts and agents can post notifications like Herdr's own.
 
 **Working across machines**
 - Local echo: keys typed into a slow remote terminal show at once.
+- Remote panes go easy on the link: one that's off screen stops pulling output (its Mac holds it
+  back) and catches up with short history when shown, at most four attach at once in the
+  background, and a failing attach backs off, from half a second up to 30 seconds.
 - Mixed spaces: a pane can run on another machine than its space
   ([docs/mixed-spaces-design.md](docs/mixed-spaces-design.md)).
-- Several windows in one app, each with its own space
+- Several windows in one app, each with its own space; Cmd-Shift-N opens one
   ([docs/multi-window-design.md](docs/multi-window-design.md)).
 - Moving a tab to another space, and undoing a close for 10 seconds.
-- Layout blocks reuse a pane's view, and `panes()` gives mods each pane's rectangle.
+- Layout blocks reuse a pane's view instead of attaching to it a second time.
+
+**For mod authors** (`api/herdr.d.ts`, and the commands in `src/commands.rs`)
+- `pane.split {machine}` opens a pane on another machine; `tab.move {space, index?}` moves a tab
+  into another space with its splits and terminals.
+- `panes()` gives each pane's place in its tab (`rect`, as fractions) and, for a pane shown in
+  another window, which window (`window`).
+- `terminal.mute` and the `herdr.mute` label mute one terminal's alerts.
+- `notification.show` posts a notification like Herdr's own; `playSound` is silent in quiet hours
+  unless `always` is set.
+- The Dock badge shows how many agents need you until a mod sets it.
 
 **Releases**
 - Builds are signed with my Developer ID and notarized by Apple, and update themselves from this
@@ -80,7 +94,8 @@ Download [Herdr-macos-aarch64.dmg](https://github.com/kfiducia/herdr-app/release
 and drag Herdr to Applications. It updates itself from this fork's releases.
 
 Things to know:
-- **Apple Silicon Macs only.** There are no fork builds for Intel Macs, Linux or Windows.
+- **Apple Silicon Macs only.** There are no fork builds for Intel Macs, Linux or Windows (upstream
+  has started building for Intel Macs; `scripts/fork-release` hasn't).
 - **It replaces the official app.** It uses the same app ID (`dev.herdr.app`) and settings folder,
   so install one or the other.
 - **herdr-core updates separately.** The setup screen can install herdr-core, and update one
