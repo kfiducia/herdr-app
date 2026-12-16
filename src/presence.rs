@@ -1,4 +1,4 @@
-//! Who is looking at what, shared with Herdr mobile (kfiducia/herdr-mobile) through two
+//! Who is looking at what, shared with Kelpie (kfiducia/kelpie) through two
 //! herdr-core documents. Both are per core and written read-change-write: each writer keeps
 //! the fields it doesn't own.
 //!

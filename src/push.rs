@@ -1,4 +1,4 @@
-//! Pushes to phones running Herdr mobile (kfiducia/herdr-mobile), when nobody is at any Mac.
+//! Pushes to phones running Kelpie (kfiducia/kelpie), when nobody is at any Mac.
 //!
 //! Off unless `push.json` exists in the app's config folder. Then:
 //! - Each Mac pushes only for agents on its own core (a local `tN` address), so an agent is
@@ -10,7 +10,7 @@
 //!   it; other phones still do.
 //! - Phones register in the document `herdr-mobile-devices` on each core: an APNs token, its
 //!   environment, and an ML-KEM-1024 notify key. The payload is sealed to that key (wire format
-//!   v1, herdr-mobile Sources/HerdrKit/Push.swift), so Apple only carries ciphertext.
+//!   v1, kelpie Sources/HerdrKit/Push.swift), so Apple only carries ciphertext.
 //!
 //! `push.json`:
 //! ```json
@@ -21,7 +21,7 @@
 //! `p8` paths are relative to the config folder; the APNs auth token (ES256, Apple's only
 //! choice) authenticates this Mac to Apple and protects nothing in the payload.
 //!
-//! The push relay (herdr-mobile `relay/`): a phone registered with it writes
+//! The push relay (kelpie `relay/`): a phone registered with it writes
 //! `relay: {"url": "https://…workers.dev", "send_token": "…"}` into its device record. Pushes to
 //! that phone go to `POST {url}/v1/push` with the token instead of to APNs, so a Mac with no
 //! `push.json` (no APNs keys) still pushes; pushes are on when `push.json` exists or any phone
@@ -1067,7 +1067,7 @@ fn send_activity(config: &Config, device: &Value, token: &str, counts: Counts, n
     apns_answer(host, token, &auth_token(config, key)?, &headers, &body.to_string())
 }
 
-// ---- The push relay (herdr-mobile `relay/`): `POST {url}/v1/push` with a phone's send token.
+// ---- The push relay (kelpie `relay/`): `POST {url}/v1/push` with a phone's send token.
 
 /// Whether pushes are on, looked up at most once a minute: `push.json` exists, or a phone in
 /// this core's devices doc has a relay entry.
