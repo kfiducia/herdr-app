@@ -25,17 +25,19 @@
 //! `relay: {"url": "https://…workers.dev", "send_token": "…"}` into its device record. Pushes to
 //! that phone go to `POST {url}/v1/push` with the token instead of to APNs, so a Mac with no
 //! `push.json` (no APNs keys) still pushes; pushes are on when `push.json` exists or any phone
-//! has a relay entry. Only `https://kelpie-push.<account>.workers.dev` (or the older
-//! `herdr-push.<account>.workers.dev`) gets the token, since anyone who can write the devices
-//! doc could otherwise point it elsewhere; `push.json` may list more hosts in
-//! `"relay_hosts": ["…"]` (for testing a relay elsewhere).
+//! has a relay entry. Only the fork's own relay, `https://kelpie-push.kfiducia.workers.dev` (or
+//! the older `herdr-push.kfiducia.workers.dev`), gets the token, since anyone who can write the
+//! devices doc could otherwise point it elsewhere, and anyone can deploy a worker with the same
+//! name on their own workers.dev subdomain. A relay on any other account or host must be listed
+//! in `push.json`'s `"relay_hosts": ["…"]`; a `push.json` holding only that (no APNs keys) is
+//! fine.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce, aead::Aead};
@@ -49,10 +51,21 @@ use sha2_11::Sha256;
 
 use crate::hc::Core;
 
+mod phones;
+use phones::{Choices, Fail, Gate, Health, Via};
+
 pub const DEVICES_DOC: &str = "herdr-mobile-devices";
 pub const PRESENCE_DOC: &str = "herdr-app-presence";
-/// `{"core": <its core's name>, "alive_ms": …}`: this Mac's Herdr sends pushes (`sends_activity`).
+/// `{"core": <its core's name>, "alive_ms": …, "phones": [<hash of each phone's activity token>…]}`: this Mac's Herdr takes
+/// part in the unsummed Live Activity election for those phones (`sends_activity`). Older builds
+/// write no `phones` (they elect for every phone) and read only `core` and `alive_ms`, so a Mac
+/// that stops electing for every phone writes `alive_ms: 0`.
 pub const SENDER_DOC: &str = "herdr-app-push-sender";
+/// `{"core": <its core's name>, "alive_ms": …, "phones": [<hash of each phone's activity token>…]}`: this Mac reports its own
+/// counts to the relay for those phones' summed Live Activity, so linked Macs leave its terminals
+/// to it for them (`summed_duty`). Rewritten at once when the phones change. Older builds don't
+/// read it, so it doesn't sway their election.
+pub const SUMMED_DOC: &str = "herdr-app-activity-sum";
 /// `"1"`: never push this terminal to a phone.
 pub const MUTE_LABEL: &str = "herdr.mute";
 /// Epoch ms: parked until then (Fleet's snooze). Done and error pushes wait; blocked ones don't.
@@ -80,11 +93,20 @@ const ACTIVITY_END_MS: u64 = 2 * 60 * 1000;
 const ACTIVITY_DISMISS_S: u64 = 60;
 /// Unchanged non-zero counts are sent again this often, so the activity never goes stale.
 const ACTIVITY_REFRESH_MS: u64 = 10 * 60 * 1000;
+/// Through the relay, this Mac's unchanged non-zero counts are reported again this often: the
+/// relay drops a Mac from the phone's sum after 10 minutes without a report (kelpie
+/// `relay/CONTRACT.md`, "Summed Live Activity"), so this is well inside that.
+const ACTIVITY_HEARTBEAT_MS: u64 = 3 * 60 * 1000;
+/// A 429 to this Mac's own counts waits at most this long, whatever its `Retry-After`: a Mac that
+/// waited longer than the relay's 10 minutes would silently drop out of the sum.
+const ACTIVITY_SUMMED_RETRY_MAX_MS: u64 = 5 * 60 * 1000;
+/// The most of each count one Mac reports (the relay caps each Mac's the same way).
+const SUMMED_COUNT_MAX: u32 = 1000;
 /// Each Mac sending pushes says so in `SENDER_DOC` this often...
 const ALIVE_EVERY_MS: u64 = 5 * 60 * 1000;
 /// ...and counts as one for this long after.
 const ALIVE_FOR_MS: u64 = 8 * 60 * 1000;
-/// Which Mac sends Live Activity updates is worked out again after this long.
+/// Which Mac sends Live Activity updates straight to APNs is worked out again after this long.
 const ELECTED_FOR: Duration = Duration::from_secs(60);
 
 /// The core in use (replaced when the window reconnects to a restarted core).
@@ -93,14 +115,21 @@ static CORE: Mutex<Option<Arc<Core>>> = Mutex::new(None);
 static SENT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static TOKENS: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
 /// The Live Activity sender's inbox: the counts, each time they change.
-static ACTIVITY: OnceLock<Mutex<(mpsc::Sender<Counts>, Option<Counts>)>> = OnceLock::new();
+static ACTIVITY: OnceLock<Mutex<(mpsc::Sender<Tally>, Option<Tally>)>> = OnceLock::new();
 
+/// `push.json`. The APNs fields are optional so a Mac that only pushes through a relay can still
+/// list `relay_hosts` alone; it sends straight to APNs only when `team`, `topic` and at least one
+/// key are set (`has_apns`).
 #[derive(serde::Deserialize, Clone, Debug, PartialEq)]
 struct Config {
+    #[serde(default)]
     team: String,
+    #[serde(default)]
     topic: String,
+    #[serde(default)]
     keys: HashMap<String, KeyConfig>,
-    /// Relay hosts allowed besides `*.workers.dev` (exact names).
+    /// Relay hosts allowed besides `RELAY_HOSTS` (exact names), e.g. a relay on another
+    /// Cloudflare account.
     #[serde(default)]
     relay_hosts: Vec<String>,
 }
@@ -111,14 +140,42 @@ struct KeyConfig {
     p8: String,
 }
 
+impl Config {
+    /// Whether this `push.json` sets up APNs (not only `relay_hosts`).
+    fn has_apns(&self) -> bool {
+        !self.team.is_empty() && !self.topic.is_empty() && !self.keys.is_empty()
+    }
+
+    /// Why a `push.json` that starts on APNs (keys, team or topic) still can't send to it, naming
+    /// the missing fields; `None` when APNs is set up or not attempted (relay only).
+    fn apns_gap(&self) -> Option<String> {
+        if self.has_apns() || (self.team.is_empty() && self.topic.is_empty() && self.keys.is_empty()) {
+            return None;
+        }
+        let missing: Vec<&str> = [("team", self.team.is_empty()), ("topic", self.topic.is_empty()), ("keys", self.keys.is_empty())].into_iter().filter_map(|(f, m)| m.then_some(f)).collect();
+        Some(format!("push.json has no {}, so pushes don't go straight to APNs (relay only)", missing.join(" or ")))
+    }
+}
+
+/// The last `apns_gap` warned about, so it's logged once (again only if it changes).
+static APNS_GAP: Mutex<Option<String>> = Mutex::new(None);
+
 fn config_path() -> PathBuf {
     crate::mods::app_dir().join("push.json")
 }
 
 fn config() -> Option<Config> {
     let text = std::fs::read_to_string(config_path()).ok()?;
-    match serde_json::from_str(&text) {
-        Ok(c) => Some(c),
+    match serde_json::from_str::<Config>(&text) {
+        Ok(c) => {
+            let gap = c.apns_gap();
+            let mut last = APNS_GAP.lock().unwrap_or_else(|p| p.into_inner());
+            if gap.is_some() && *last != gap {
+                tracing::warn!("{}", gap.as_deref().unwrap_or_default());
+            }
+            *last = gap;
+            Some(c)
+        }
         Err(e) => {
             tracing::warn!("push.json: {e}");
             None
@@ -143,6 +200,11 @@ pub fn init(core: Arc<Core>) {
         .spawn(move || {
             let mut written = 0u64;
             loop {
+                // The Phones list and each phone's status stay current (a phone registered or
+                // went away), whether or not pushes are on.
+                if let Some(core) = current_core() {
+                    publish_phones(&core);
+                }
                 if !pushes_on(&core) {
                     std::thread::sleep(Duration::from_secs(30));
                     continue;
@@ -237,42 +299,27 @@ pub fn on_note(note: &Value) {
         let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
         // A phone with this terminal open shows it already; the others still get the note.
         let reading = if terminal.is_empty() { HashSet::new() } else { crate::presence::phones_reading(&core, &terminal) };
+        let choices = send_choices().0;
         for (id, device) in devices.get("value").and_then(Value::as_object).into_iter().flatten() {
             if reading.contains(id) {
                 tracing::info!("push note to {id}: skipped, that phone has {terminal} open");
                 continue;
             }
-            let sent = (|| -> Result<(), String> {
-                let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
-                let environment = text("environment");
-                let route = route(device, config.as_ref())?;
-                if let Route::Direct(config) = route {
-                    config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
-                }
-                let (ct, sealed) = seal(&plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
-                let payload = note_payload(&message, &ct, &sealed);
-                let size = payload.to_string().len();
-                if size > APNS_MAX {
-                    return Err(format!("payload is {size} bytes, over APNs' {APNS_MAX}"));
-                }
-                let config = match route {
-                    Route::Relay { url, send_token } => return relay_post(&url, &send_token, &relay_alert_body(&payload, "")),
-                    Route::Direct(config) => config,
-                };
-                let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
-                let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
-                let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
-                let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
-                apns_post(host, text("token"), &auth_token(config, key)?, &headers, &payload.to_string())
-            })();
-            if let Err(e) = sent {
-                if e == NO_ROUTE {
+            if let Some(why) = gated(&choices, id, device) {
+                tracing::debug!("push note to {id}: skipped, {why}");
+                continue;
+            }
+            let sent = send_note(config.as_ref(), device, &message, &plain);
+            if let Err(e) = &sent {
+                if e.msg == NO_ROUTE {
                     tracing::debug!("push note to {id}: {e}");
                 } else {
                     tracing::warn!("push note to {id}: {e}");
                 }
             }
+            record_health(&core, id, sent.map_err(|e| e.kind));
         }
+        publish_phones(&core);
         Ok(())
     };
     std::thread::Builder::new()
@@ -283,6 +330,31 @@ pub fn on_note(note: &Value) {
             }
         })
         .ok();
+}
+
+/// Sends one note (`note_message`, as `plain` JSON) to one phone.
+fn send_note(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) -> Result<(), SendFail> {
+    let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
+    let environment = text("environment");
+    let route = route(device, config).map_err(SendFail::no_route)?;
+    if let Route::Direct(config) = route {
+        config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+    }
+    let (ct, sealed) = seal(plain, &B64.decode(text("notify_key")).map_err(|e| e.to_string())?)?;
+    let payload = note_payload(message, &ct, &sealed);
+    let size = payload.to_string().len();
+    if size > APNS_MAX {
+        return Err(format!("payload is {size} bytes, over APNs' {APNS_MAX}").into());
+    }
+    let config = match route {
+        Route::Relay { url, send_token } => return relay_post(&url, &send_token, &relay_alert_body(&payload, "")),
+        Route::Direct(config) => config,
+    };
+    let key = config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
+    let host = if environment == "production" { "api.push.apple.com" } else { "api.sandbox.push.apple.com" };
+    let topic = device.get("topic").and_then(Value::as_str).unwrap_or(&config.topic);
+    let headers = [("apns-topic", topic), ("apns-push-type", "alert"), ("apns-priority", "10")];
+    apns_post(host, text("token"), &auth_token(config, key)?, &headers, &payload.to_string())
 }
 
 /// A note's message for the phone. Another machine's terminal (`m2air/t7`) is `t7` on core
@@ -412,7 +484,7 @@ mod note_tests {
     }
 }
 
-fn push(core: &Core, config: Option<&Config>, terminal: &str, title: &str, body: &str) -> Result<(), String> {
+fn push(core: &Arc<Core>, config: Option<&Config>, terminal: &str, title: &str, body: &str) -> Result<(), String> {
     if let Some(who) = someone_present(core) {
         tracing::info!("push {terminal}: skipped, {who} is in use");
         return Ok(());
@@ -446,19 +518,27 @@ fn push(core: &Core, config: Option<&Config>, terminal: &str, title: &str, body:
     let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     // A phone with this terminal open shows it already; the others still get the push.
     let reading = crate::presence::phones_reading(core, terminal);
+    let choices = send_choices().0;
     for (id, device) in devices {
         if reading.contains(id) {
             tracing::info!("push {terminal} to {id}: skipped, that phone has it open");
             continue;
         }
-        if let Err(e) = send(config, device, &message, &plain) {
-            if e == NO_ROUTE {
+        if let Some(why) = gated(&choices, id, device) {
+            tracing::info!("push {terminal} to {id}: skipped, {why}");
+            continue;
+        }
+        let sent = send(config, device, &message, &plain);
+        if let Err(e) = &sent {
+            if e.msg == NO_ROUTE {
                 tracing::debug!("push {terminal} to {id}: {e}");
             } else {
                 tracing::warn!("push {terminal} to {id}: {e}");
             }
         }
+        record_health(core, id, sent.map_err(|e| e.kind));
     }
+    publish_phones(core);
     Ok(())
 }
 
@@ -689,18 +769,123 @@ fn cut(text: &str, most: usize) -> String {
 
 // ---- Live Activity: counts of agents, pushed to each phone's running activity.
 //
-// The counts of agents that need you, work and are done, across every terminal this core
-// sees, go to each phone's running activity (its `activity_token`) as `liveactivity` pushes,
-// whether or not anyone is at a Mac. Only one Mac sends them: the one whose core name sorts
-// first among the Macs sending pushes that this core reaches (each says so every few minutes
-// in `SENDER_DOC` on its own core). Apple sees these counts in the clear, so they never carry
-// a title.
+// The counts of agents that need you, work and are done go to each phone's running activity
+// (its `activity_token`) as `liveactivity` pushes, whether or not anyone is at a Mac. Apple sees
+// these counts in the clear, so they never carry a title.
+//
+// Through the relay (a phone with a relay entry), every Mac sends only its own core's counts,
+// tagged `"scope": "mac"`, with its own send token; the relay keeps each Mac's latest, adds
+// them up and sends the phone one activity with the total, and ends it when the total stays
+// zero (kelpie `relay/CONTRACT.md`, "Summed Live Activity"). So Macs that don't link to each
+// other still add up on the phone. Each Mac reports on change and every
+// `ACTIVITY_HEARTBEAT_MS` while it has anything counted; one that stops drops out of the sum.
+// Each such Mac says so in `SUMMED_DOC`, naming the phones it reports for. For each phone, a
+// linked machine that doesn't report for it (a core with no Herdr app, like a Linux box, or a
+// Mac whose app is off, doesn't push, or has that phone switched off) is reported by the Mac
+// whose core name sorts first among the Macs reporting for that phone, so its agents count once
+// (`summed_duty`).
+//
+// Straight to APNs (no relay entry), or through a relay that won't sum (it answers 400 to
+// `scope`: a relay from before summing, or this Mac still holds the phone's original token),
+// one Mac sends what its core sees, unsummed: per phone, the one whose core name sorts first
+// among the Macs in that phone's election (each names its phones every few minutes, and at once
+// when they change, in `SENDER_DOC` on its own core). Older herdr-app builds use that election
+// for every phone, and the relay passes their totals on unsummed; a Mac that only sends summed
+// counts writes no live `SENDER_DOC`, so they don't step aside for it. While the phone is summed,
+// a relay that knows it refuses unsummed totals (409 `summed_elsewhere`): this Mac then leaves
+// that phone's unsummed updates alone for `ACTIVITY_SETUP_RETRY_MS`.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub needs_you: u32,
     pub working: u32,
     pub done: u32,
+}
+
+/// What the Live Activity sender counts: this core's own agents (to the relay, which sums every
+/// Mac's), every agent this core sees, remote ones too (unsummed, from the elected Mac), and the
+/// remote ones by machine (for linked machines that don't report their own, `report_counts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Tally {
+    own: Counts,
+    seen: Counts,
+    machines: Vec<(String, Counts)>,
+}
+
+fn plus(a: Counts, b: Counts) -> Counts {
+    Counts { needs_you: a.needs_you.saturating_add(b.needs_you), working: a.working.saturating_add(b.working), done: a.done.saturating_add(b.done) }
+}
+
+/// For one phone: which linked machines report their own counts to the relay, and whether this
+/// Mac reports the others'.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Duty {
+    /// Machine names (as in terminal addresses) with a live `SUMMED_DOC` naming the phone.
+    reporting: HashSet<String>,
+    /// This Mac's core name sorts first among them: it reports every other linked machine's agents.
+    others: bool,
+}
+
+/// How the markers name a phone: a hash of its activity token, which every core that knows the
+/// phone holds alike (its device id can differ from core to core).
+fn phone_key(activity_token: &str) -> String {
+    phones::key_hash(activity_token)
+}
+
+/// Whether a marker (`SENDER_DOC`, `SUMMED_DOC`) covers `phone`: one that lists its phones
+/// covers those; one without the list (an older build) covers every phone.
+fn marker_covers(doc: &Value, phone: &str) -> bool {
+    match doc.get("phones").and_then(Value::as_array) {
+        Some(list) => list.iter().any(|p| p.as_str() == Some(phone)),
+        None => true,
+    }
+}
+
+/// A marker written in the last `ALIVE_FOR_MS` that covers `phone`: the core's name it gives.
+fn live_marker<'a>(doc: &'a Value, phone: &str, now: u64) -> Option<&'a str> {
+    let live = doc.get("alive_ms").and_then(Value::as_u64).is_some_and(|at| now.saturating_sub(at) < ALIVE_FOR_MS);
+    doc.get("core").and_then(Value::as_str).filter(|c| live && !c.is_empty() && marker_covers(doc, phone))
+}
+
+/// `markers`: each linked machine's name and its `SUMMED_DOC` (machines without one left out).
+/// A marker older than `ALIVE_FOR_MS`, or one that doesn't name `phone` (that Mac doesn't report
+/// for it: switched off there, no record, or summing refused), is a Mac whose agents are reported
+/// for it. Groups of Macs that don't link to each other each report a machine linked to both, so
+/// such a machine counts twice; it's the price of not electing across groups.
+fn summed_duty(own: &str, phone: &str, markers: &[(String, Value)], now: u64) -> Duty {
+    let mut duty = Duty { reporting: HashSet::new(), others: true };
+    for (machine, doc) in markers {
+        let Some(core) = live_marker(doc, phone, now).filter(|c| *c != own) else { continue };
+        duty.reporting.insert(machine.clone());
+        if core < own {
+            duty.others = false;
+        }
+    }
+    duty
+}
+
+fn summed_markers(core: &Core) -> Vec<(String, Value)> {
+    let own = core_name(core);
+    core.call("machine.list", json!({}))
+        .ok()
+        .and_then(|m| m.get("machines").and_then(Value::as_array).cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let name = m.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != own)?.to_owned();
+            let doc = core.call("doc.get", json!({ "name": SUMMED_DOC, "on": name })).ok()?.get("value").cloned()?;
+            Some((name, doc))
+        })
+        .collect()
+}
+
+/// What this Mac reports to the relay: its own agents, plus those of linked machines that don't
+/// report their own when it's this Mac's duty.
+fn report_counts(tally: &Tally, duty: &Duty) -> Counts {
+    if !duty.others {
+        return tally.own;
+    }
+    tally.machines.iter().filter(|(m, _)| !duty.reporting.contains(m)).fold(tally.own, |sum, (_, c)| plus(sum, *c))
 }
 
 /// The terminals changed (the window's event feed, `EventLines::live_for`): count them and
@@ -713,10 +898,10 @@ pub fn on_terminals(core: &Arc<Core>, list: &Value) {
             *current = Some(core.clone());
         }
     }
-    let now = counts(list);
+    let now = Tally { own: own_counts(list), seen: counts(list), machines: machine_counts(list) };
     let mut activity = activity.lock().unwrap_or_else(|e| e.into_inner());
-    if activity.1 != Some(now) {
-        activity.1 = Some(now);
+    if activity.1.as_ref() != Some(&now) {
+        activity.1 = Some(now.clone());
         let _ = activity.0.send(now);
     }
 }
@@ -726,9 +911,42 @@ pub fn on_terminals(core: &Arc<Core>, list: &Value) {
 /// whether or not snoozed (a blocked agent is never hidden); the rest count by their status,
 /// and a finished one counts as done only until someone looks at it (`finished_unseen`).
 fn counts(list: &Value) -> Counts {
+    count_where(list, |_| true)
+}
+
+/// `counts`, of this core's own terminals only (a local `tN` address, not `machine/tN`): what
+/// this Mac reports to the relay, which adds every Mac's up. A terminal without an address is
+/// counted as local.
+fn own_counts(list: &Value) -> Counts {
+    count_where(list, |t| !t.get("address").and_then(Value::as_str).unwrap_or_default().contains('/'))
+}
+
+/// `counts` of each other machine's terminals (`machine/tN`), by machine name, sorted.
+fn machine_counts(list: &Value) -> Vec<(String, Counts)> {
+    let address = |t: &Value| t.get("address").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let mut names: Vec<String> = list
+        .get("terminals")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| address(t).split_once('/').map(|(m, _)| m.to_owned()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|m| {
+            let prefix = format!("{m}/");
+            let c = count_where(list, |t| address(t).starts_with(&prefix));
+            (m, c)
+        })
+        .collect()
+}
+
+fn count_where(list: &Value, keep: impl Fn(&Value) -> bool) -> Counts {
     let mut counts = Counts::default();
     for t in list.get("terminals").and_then(Value::as_array).into_iter().flatten() {
-        if t.get("state").and_then(Value::as_str) != Some("live") {
+        if t.get("state").and_then(Value::as_str) != Some("live") || !keep(t) {
             continue;
         }
         let word = crate::hc::status_word(t.get("status").unwrap_or(&Value::Null)).as_str();
@@ -789,6 +1007,18 @@ enum Next {
 /// background. Unchanged non-zero counts go again every 10 minutes (priority 5), with a fresh
 /// stale-date, so the phone doesn't show them as stale.
 fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
+    next_every(last, counts, now, zero_since, ACTIVITY_REFRESH_MS)
+}
+
+/// This Mac's own counts for the relay: as `next`, but never an end (the relay ends the activity
+/// when the phone's total stays zero) and unchanged non-zero counts go again every
+/// `ACTIVITY_HEARTBEAT_MS`, so the relay keeps this Mac in the sum. Zeros aren't repeated:
+/// dropping out of the sum changes nothing.
+fn next_summed(last: Option<&Sent>, counts: Counts, now: u64) -> Next {
+    next_every(last, counts, now, None, ACTIVITY_HEARTBEAT_MS)
+}
+
+fn next_every(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>, refresh_ms: u64) -> Next {
     if last.is_some_and(|s| s.ended) {
         return Next::Nothing;
     }
@@ -802,8 +1032,8 @@ fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) 
     let update = if let Some(s) = last.filter(|s| s.counts == counts) {
         match counts == Counts::default() {
             true => Next::Nothing,
-            false if now >= s.at_ms + ACTIVITY_REFRESH_MS => Next::Send { priority: 5 },
-            false => Next::At(s.at_ms + ACTIVITY_REFRESH_MS),
+            false if now >= s.at_ms + refresh_ms => Next::Send { priority: 5 },
+            false => Next::At(s.at_ms + refresh_ms),
         }
     } else if counts.needs_you > before {
         Next::Send { priority: 10 }
@@ -853,21 +1083,19 @@ fn activity_request(topic: &str, counts: Counts, now_ms: u64, priority: u8, end:
     (headers, body)
 }
 
-/// Whether this Mac sends Live Activity updates: its core's name sorts first among the Macs
-/// sending pushes that this core reaches (their `SENDER_DOC`s, written in the last
-/// `ALIVE_FOR_MS`). Each phone registers on every core, so any of them could; one is enough.
-fn sends_activity(own: &str, presences: &[Value], now: u64) -> bool {
-    presences
-        .iter()
-        .filter(|p| p.get("alive_ms").and_then(Value::as_u64).is_some_and(|at| now.saturating_sub(at) < ALIVE_FOR_MS))
-        .filter_map(|p| p.get("core").and_then(Value::as_str))
-        .filter(|name| !name.is_empty() && *name != own)
-        .all(|name| own < name)
+/// Whether this Mac sends `phone` unsummed Live Activity updates (straight to APNs, or through a
+/// relay that won't sum; otherwise every Mac sends its own): its core's name sorts first among
+/// the Macs in that phone's election that this core reaches (their `SENDER_DOC`s, written in the
+/// last `ALIVE_FOR_MS` and naming the phone, or an older build's, which names none and elects
+/// for every phone). Each phone registers on every core, so any of them could; one is enough.
+/// A phone known by different device ids on different Macs gets one sender per id.
+fn sends_activity(own: &str, phone: &str, presences: &[Value], now: u64) -> bool {
+    presences.iter().filter_map(|p| live_marker(p, phone, now)).filter(|name| *name != own).all(|name| own < name)
 }
 
-fn activity_sender(core: &Core) -> bool {
-    let presences: Vec<Value> = core
-        .call("machine.list", json!({}))
+/// Every reachable machine's `SENDER_DOC`, for `sends_activity`.
+fn sender_markers(core: &Core) -> Vec<Value> {
+    core.call("machine.list", json!({}))
         .ok()
         .and_then(|m| m.get("machines").and_then(Value::as_array).cloned())
         .into_iter()
@@ -876,8 +1104,41 @@ fn activity_sender(core: &Core) -> bool {
             let name = m.get("name").and_then(Value::as_str)?;
             core.call("doc.get", json!({ "name": SENDER_DOC, "on": name })).ok()?.get("value").cloned()
         })
-        .collect();
-    sends_activity(&core_name(core), &presences, now_ms())
+        .collect()
+}
+
+/// One of this Mac's markers (`SENDER_DOC` or `SUMMED_DOC`): the phones it last said it covers.
+#[derive(Debug, Default)]
+struct Marker {
+    said: BTreeSet<String>,
+    ok_at: u64,
+    tried_at: u64,
+}
+
+impl Marker {
+    /// Whether it's written now for `phones`: when they changed (so a Mac that stops for a phone
+    /// says so at once, not `ALIVE_FOR_MS` later), and every `ALIVE_EVERY_MS` while it covers any.
+    /// A failed write is tried again in a minute, not on every wake.
+    fn due(&self, phones: &BTreeSet<String>, now: u64) -> bool {
+        if self.tried_at > self.ok_at && now.saturating_sub(self.tried_at) < 60_000 {
+            return false;
+        }
+        *phones != self.said || (!phones.is_empty() && now.saturating_sub(self.ok_at) >= ALIVE_EVERY_MS)
+    }
+
+    /// The document for `phones`. Covering none, it isn't alive (`alive_ms: 0`), so older builds,
+    /// which read only `alive_ms`, don't count it either.
+    fn value(core: &str, phones: &BTreeSet<String>, now: u64) -> Value {
+        json!({ "core": core, "alive_ms": if phones.is_empty() { 0 } else { now }, "phones": phones })
+    }
+
+    fn wrote(&mut self, phones: &BTreeSet<String>, ok: bool, now: u64) {
+        self.tried_at = now;
+        if ok {
+            self.ok_at = now;
+            self.said = phones.clone();
+        }
+    }
 }
 
 /// What APNs's answer to a Live Activity push means for its token.
@@ -895,6 +1156,15 @@ enum Outcome {
     /// The relay has no activity token for the phone yet (409 `no_activity`): as if the device
     /// record had none, looked at again after `RELAY_NO_ACTIVITY_RETRY_MS`.
     NoActivity,
+    /// The relay won't add this Mac's own counts up (a 400 to `scope`): a relay from before
+    /// summing, or this Mac's send token is the phone's original one. The phone gets unsummed
+    /// totals from the election for `ACTIVITY_SETUP_RETRY_MS`, then summing is tried again.
+    Unsummed,
+    /// The relay refused unsummed totals because the phone is already summed from other Macs'
+    /// own counts (409 `summed_elsewhere`; a Mac still on the phone's original token): not a dead
+    /// token or a failure. This Mac sends that phone no unsummed updates for
+    /// `ACTIVITY_SETUP_RETRY_MS`.
+    SummedElsewhere,
 }
 
 /// How long a Live Activity push waits after APNs said this Mac's own setup (its topic) is wrong.
@@ -918,10 +1188,12 @@ fn outcome(answer: &Result<(u16, String), String>, phone_topic: bool) -> Outcome
     }
 }
 
-/// `next`, but a token whose last push failed waits until `retry_at` first.
-fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
+/// `next` (or `next_summed`, through the relay), but a token whose last push failed waits until
+/// `retry_at` first.
+fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>, summed: bool) -> Next {
     match retry_at {
         Some(at) if now < at => Next::At(at),
+        _ if summed => next_summed(last, counts, now),
         _ => next(last, counts, now, zero_since),
     }
 }
@@ -934,76 +1206,154 @@ fn start_activity() {
     }
 }
 
-fn activity_loop(rx: mpsc::Receiver<Counts>) {
-    let mut alive = 0u64;
-    let mut latest: Option<Counts> = None;
-    // Since when every count has been zero.
+fn activity_loop(rx: mpsc::Receiver<Tally>) {
+    // What this Mac last said in `SENDER_DOC` (the phones whose election it takes part in) and in
+    // `SUMMED_DOC` (the phones it reports its own counts to the relay for); and those phones last round.
+    let (mut sender_mark, mut summed_mark) = (Marker::default(), Marker::default());
+    let (mut electing, mut summing) = (BTreeSet::<String>::new(), BTreeSet::<String>::new());
+    let mut latest: Option<Tally> = None;
+    // Since when every count this core sees has been zero (an activity sent unsummed ends then;
+    // through the relay's sum, the relay ends it).
     let mut zero_since: Option<u64> = None;
     let mut sent: HashMap<String, Sent> = HashMap::new();
     // Tokens whose last push failed (when), and tokens APNs refused for good.
     let mut failed: HashMap<String, u64> = HashMap::new();
     let mut dead: HashSet<String> = HashSet::new();
-    let mut elected: Option<(bool, Instant)> = None;
+    // Phones whose relay won't add this Mac's counts up (it answered 400 to `scope`), and until
+    // when they get unsummed totals from the election instead.
+    let mut unsummed: HashMap<String, u64> = HashMap::new();
+    // Phones whose relay refused this Mac's unsummed totals because other Macs sum for them
+    // (409 `summed_elsewhere`), until when they're left alone; and those already logged.
+    let mut held: HashMap<String, u64> = HashMap::new();
+    let mut held_told: HashSet<String> = HashSet::new();
+    // The linked Macs' `SENDER_DOC`s (for each phone's election) and `SUMMED_DOC`s (for
+    // `summed_duty`), read again every `ELECTED_FOR`; and whether this Mac won each phone's
+    // election last time (to log a change).
+    let mut sender_docs: Option<(Vec<Value>, Instant)> = None;
+    let mut summed_docs: Option<(Vec<(String, Value)>, Instant)> = None;
+    let mut elected: HashMap<String, bool> = HashMap::new();
+    // Each phone's record as last seen with an activity token: a removed phone's record is
+    // deleted at once, and what was sent with it is still taken back (`vanished`).
+    let mut records: HashMap<String, Value> = HashMap::new();
     let mut due: Option<u64> = None;
     loop {
         // Woken by a change, by an update held back for the 30 s gap, or each minute (a phone
-        // that started an activity since gets the counts).
-        let wait = due.map_or(60_000, |at| at.saturating_sub(now_ms()).max(250));
+        // that started an activity since gets the counts, and the markers below stay fresh).
+        let wait = due.map_or(60_000, |at| at.saturating_sub(now_ms()).clamp(250, 60_000));
         match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(c) => {
                 let c = rx.try_iter().last().unwrap_or(c);
-                zero_since = (c == Counts::default()).then(|| zero_since.unwrap_or_else(now_ms));
+                zero_since = (c.seen == Counts::default()).then(|| zero_since.unwrap_or_else(now_ms));
                 latest = Some(c);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         due = None;
-        // Say this Mac sends pushes, for the other Macs' `activity_sender`.
-        if now_ms().saturating_sub(alive) >= ALIVE_EVERY_MS
-            && let Some(core) = current_core()
-            && pushes_on(&core)
-            && set_doc(&core, SENDER_DOC, None, |_| json!({ "core": core_name(&core), "alive_ms": now_ms() })).is_ok()
+        // Say what this Mac did last round, for the other Macs: in `SENDER_DOC`, the phones whose
+        // election it takes part in (none: not alive, so older builds, which elect for every
+        // phone, don't step aside for a Mac that sends them nothing unsummed); in `SUMMED_DOC`,
+        // the phones it reports its own counts for (so linked Macs leave its terminals to it for
+        // those). Each is rewritten at once when its phones change.
         {
-            alive = now_ms();
-        }
-        let (Some(counts), Some(core)) = (latest, current_core()) else { continue };
-        let config = config();
-        if elected.is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
-            let me = activity_sender(&core);
-            match (elected.map(|(was, _)| was), me) {
-                (Some(false), true) => tracing::info!("push: this Mac takes over Live Activity updates (no earlier-named Mac sends any more)"),
-                (Some(true), false) => tracing::info!("push: another Mac takes over Live Activity updates"),
-                (None, me) => tracing::info!("push: this Mac {} Live Activity updates", if me { "sends" } else { "leaves to another Mac" }),
-                _ => {}
+            let now = now_ms();
+            let core = current_core();
+            for (doc, mark, phones) in [(SENDER_DOC, &mut sender_mark, &electing), (SUMMED_DOC, &mut summed_mark, &summing)] {
+                if !mark.due(phones, now) {
+                    continue;
+                }
+                let ok = core
+                    .as_ref()
+                    .filter(|core| phones.is_empty() || pushes_on(core))
+                    .is_some_and(|core| set_doc(core, doc, None, |_| Marker::value(&core_name(core), phones, now)).is_ok());
+                mark.wrote(phones, ok, now);
             }
-            elected = Some((me, Instant::now()));
         }
-        if elected.is_some_and(|(me, _)| !me) {
-            sent.clear();
-            failed.clear();
-            continue;
-        }
+        let (Some(tally), Some(core)) = (latest.as_ref(), current_core()) else { continue };
+        let config = config();
         let Ok(devices) = core.call("doc.get", json!({ "name": DEVICES_DOC })) else { continue };
         let Some(devices) = devices.get("value").and_then(Value::as_object) else { continue };
+        let own = core_name(&core);
         let mut running = HashSet::new();
+        electing.clear();
+        summing.clear();
+        unsummed.retain(|_, until| *until > now_ms());
+        held.retain(|_, until| *until > now_ms());
+        let choices = send_choices().0;
+        // A phone removed since last round: its record is gone already, so what was sent with it
+        // is taken back from the record as last seen.
+        for (id, device, why) in vanished(&records, devices, &choices) {
+            if let Ok(route) = route(device, config.as_ref()) {
+                take_back_sent(id, device, &route, why, &mut sent, &mut failed, &mut dead);
+            }
+        }
+        records.clear();
         for (id, device) in devices {
             let token = device.get("activity_token").and_then(Value::as_str).unwrap_or_default();
             if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
                 continue;
             }
+            records.insert(id.clone(), device.clone());
             let Ok(route) = route(device, config.as_ref()) else { continue };
-            // Through the relay, a new send token (rotated, or the phone re-registered) starts afresh.
-            let token = &match &route {
-                Route::Relay { send_token, .. } => format!("{token} {send_token}"),
-                Route::Direct(_) => token.to_owned(),
+            let base = activity_key(token, &route);
+            // What the Macs' markers name the phone by: the same on every core, whatever device id
+            // each knows it by.
+            let phone = phone_key(token);
+            // Alerts off or removed on this Mac: no Live Activity updates from it either. What it
+            // sent last is taken back once (zero counts as this Mac's share of the relay's sum, or an
+            // end), then forgotten. It takes no part in the election (other phones' sends do).
+            if let Some(why) = gated(&choices, id, device) {
+                take_back_sent(id, device, &route, why, &mut sent, &mut failed, &mut dead);
+                continue;
+            }
+            // Through the relay every Mac reports its own counts and the relay adds them up. Straight
+            // to APNs, or through a relay that won't add them up, only the elected Mac sends, with
+            // what its core sees.
+            let relay = matches!(route, Route::Relay { .. });
+            let summed = relay && !unsummed.contains_key(&base);
+            if summed {
+                // A dead token reports nothing, so it doesn't keep linked Macs off this Mac's agents.
+                if !dead.contains(&base) {
+                    summing.insert(phone.clone());
+                }
+            } else {
+                // The relay sums this phone from other Macs: nothing unsummed from this one for now
+                // (and no part in its election). Not running: its sent state is dropped below.
+                if held.contains_key(&base) {
+                    continue;
+                }
+                electing.insert(phone.clone());
+                if sender_docs.as_ref().is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
+                    sender_docs = Some((sender_markers(&core), Instant::now()));
+                }
+                let me = sender_docs.as_ref().is_none_or(|(docs, _)| sends_activity(&own, &phone, docs, now_ms()));
+                match (elected.insert(id.clone(), me), me) {
+                    (Some(false), true) => tracing::info!("push: this Mac takes over unsummed Live Activity updates to {id} (no earlier-named Mac sends any more)"),
+                    (Some(true), false) => tracing::info!("push: another Mac takes over unsummed Live Activity updates to {id}"),
+                    (None, me) => tracing::info!("push: this Mac {} unsummed Live Activity updates to {id}", if me { "sends" } else { "leaves to another Mac" }),
+                    _ => {}
+                }
+                // Not running: its sent state is dropped below, so it starts afresh if elected later.
+                if !me {
+                    continue;
+                }
+            }
+            let counts = if summed {
+                if summed_docs.as_ref().is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
+                    summed_docs = Some((summed_markers(&core), Instant::now()));
+                }
+                summed_docs.as_ref().map_or(tally.own, |(docs, _)| report_counts(tally, &summed_duty(&own, &phone, docs, now_ms())))
+            } else {
+                tally.seen
             };
+            // Summed and unsummed sends to one activity keep apart: switching starts afresh.
+            let token = &if relay && !summed { format!("{base} unsummed") } else { base.clone() };
             running.insert(token.to_owned());
             if dead.contains(token) {
                 continue;
             }
             let now = now_ms();
-            let (priority, end) = match next_try(sent.get(token), failed.get(token).copied(), counts, now, zero_since) {
+            let (priority, end) = match next_try(sent.get(token), failed.get(token).copied(), counts, now, zero_since, summed) {
                 Next::Nothing => continue,
                 Next::At(at) => {
                     due = Some(due.map_or(at, |d| d.min(at)));
@@ -1013,7 +1363,7 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                 Next::End => (5, true),
             };
             let (outcome, answer) = match &route {
-                Route::Relay { url, send_token } => relay_activity(url, send_token, counts, now, priority, end),
+                Route::Relay { url, send_token } => relay_activity(url, send_token, counts, now, priority, end, summed),
                 Route::Direct(config) => {
                     let answer = send_activity(config, device, token, counts, now, priority, end);
                     let phone_topic = device.get("topic").and_then(Value::as_str).is_some();
@@ -1026,6 +1376,8 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                     sent.insert(token.to_owned(), Sent { counts, at_ms: now, ended: end });
                     if end {
                         tracing::info!("live activity to {id} ended: nothing to show");
+                    } else if summed {
+                        tracing::info!("live activity to {id}: this Mac's counts to the relay: {} need you, {} working, {} done", counts.needs_you, counts.working, counts.done);
                     } else {
                         tracing::info!("live activity to {id} updated: {} need you, {} working, {} done", counts.needs_you, counts.working, counts.done);
                     }
@@ -1048,12 +1400,96 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                     failed.insert(token.to_owned(), at);
                     due = Some(due.map_or(at, |d| d.min(at)));
                 }
+                Outcome::Unsummed => {
+                    tracing::warn!(
+                        "live activity to {id}: the relay won't add this Mac's counts up ({answer}); sending unsummed totals for {} min",
+                        ACTIVITY_SETUP_RETRY_MS / 60_000
+                    );
+                    failed.remove(token);
+                    sent.remove(token);
+                    unsummed.insert(base.clone(), now + ACTIVITY_SETUP_RETRY_MS);
+                    summing.remove(id);
+                    // Looked at again at once, unsummed.
+                    due = Some(now);
+                }
+                Outcome::SummedElsewhere => {
+                    let until = now + ACTIVITY_SETUP_RETRY_MS;
+                    if held_told.insert(base.clone()) {
+                        tracing::info!(
+                            "live activity to {id}: the relay already sums it from other Macs, so it takes no unsummed totals from this one ({answer}); leaving it to them, asking again every {} min",
+                            ACTIVITY_SETUP_RETRY_MS / 60_000
+                        );
+                    } else {
+                        tracing::debug!("live activity to {id}: still summed elsewhere ({answer})");
+                    }
+                    failed.remove(token);
+                    sent.remove(token);
+                    running.remove(token);
+                    electing.remove(id);
+                    held.insert(base.clone(), until);
+                }
             }
         }
         sent.retain(|token, _| running.contains(token));
         failed.retain(|token, _| running.contains(token));
         dead.retain(|token| running.contains(token));
+        elected.retain(|id, _| electing.contains(id));
+        // A marker that's now due (its phones changed, or it's time to say so again) goes out at
+        // once, not at the next wake.
+        let now = now_ms();
+        if sender_mark.due(&electing, now) || summed_mark.due(&summing, now) {
+            due = Some(due.map_or(now, |d| d.min(now)));
+        }
     }
+}
+
+/// A Live Activity's key in the loop's state: the activity token, and through the relay the send
+/// token too, so a new send token (rotated, or the phone re-registered) starts afresh.
+fn activity_key(token: &str, route: &Route) -> String {
+    match route {
+        Route::Relay { send_token, .. } => format!("{token} {send_token}"),
+        Route::Direct(_) => token.to_owned(),
+    }
+}
+
+/// Phones last seen with an activity (`last`, by device id) whose record has since gone from
+/// the devices document while this Mac gates them (removing a phone deletes its record at once):
+/// each id, its record as last seen, and why. A phone that unregistered itself isn't gated, so
+/// another Mac's activity on it is left alone.
+fn vanished<'a>(last: &'a HashMap<String, Value>, devices: &serde_json::Map<String, Value>, choices: &Choices) -> Vec<(&'a str, &'a Value, &'static str)> {
+    let mut gone: Vec<_> = last.iter().filter(|(id, _)| !devices.contains_key(*id)).filter(|(id, d)| choices.gate(id, d) != Gate::Unreadable).filter_map(|(id, d)| Some((id.as_str(), d, gated(choices, id, d)?))).collect();
+    gone.sort_by_key(|(id, _, _)| *id);
+    gone
+}
+
+/// Takes back what this Mac last sent one phone's activity (summed and unsummed), once: zero
+/// counts as its share of the relay's sum, or an end (`take_back`). Then forgets it.
+fn take_back_sent(id: &str, device: &Value, route: &Route, why: &str, sent: &mut HashMap<String, Sent>, failed: &mut HashMap<String, u64>, dead: &mut HashSet<String>) {
+    let token = device.get("activity_token").and_then(Value::as_str).unwrap_or_default();
+    let base = activity_key(token, route);
+    for key in [base.clone(), format!("{base} unsummed")] {
+        failed.remove(&key);
+        dead.remove(&key);
+        let Some(last) = sent.remove(&key) else { continue };
+        if last.ended {
+            continue;
+        }
+        let now = now_ms();
+        let (end, summed) = take_back(&key, matches!(route, Route::Relay { .. }));
+        let answer = match route {
+            Route::Relay { url, send_token } => relay_activity(url, send_token, Counts::default(), now, 5, end, summed).1,
+            Route::Direct(config) => format!("{:?}", send_activity(config, device, token, Counts::default(), now, 5, end)),
+        };
+        tracing::info!("live activity to {id}: taken back, {why} ({answer})");
+    }
+}
+
+/// How a switched-off or removed phone's last Live Activity send (`key`, as the loop keeps it) is
+/// taken back: `(end, summed)`. Through the relay's sum, zero counts as this Mac's share (the relay
+/// ends the activity itself when the total is zero); unsummed or straight to APNs, an end.
+fn take_back(key: &str, relay: bool) -> (bool, bool) {
+    let summed = relay && !key.ends_with(" unsummed");
+    (!summed, summed)
 }
 
 /// APNs's status and body for one Live Activity push, or why there's none.
@@ -1089,7 +1525,8 @@ const RELAY_RETRY_MAX_MS: u64 = 60 * 60 * 1000;
 const RELAY_THREAD_MAX: usize = 64;
 
 fn pushes_on(core: &Core) -> bool {
-    if config().is_some() {
+    let config = config();
+    if config.as_ref().is_some_and(Config::has_apns) {
         return true;
     }
     let mut on = ON.lock().unwrap_or_else(|e| e.into_inner());
@@ -1098,14 +1535,18 @@ fn pushes_on(core: &Core) -> bool {
     {
         return was;
     }
-    let now = core.call("doc.get", json!({ "name": DEVICES_DOC })).ok().is_some_and(|d| push_enabled(false, d.get("value").unwrap_or(&Value::Null)));
+    let now = core.call("doc.get", json!({ "name": DEVICES_DOC })).ok().is_some_and(|d| push_enabled(config.as_ref(), d.get("value").unwrap_or(&Value::Null)));
     *on = Some((now, Instant::now()));
     now
 }
 
 /// Pushes are on with `push.json`, or when any phone in the devices doc has a relay entry.
-fn push_enabled(has_config: bool, devices: &Value) -> bool {
-    has_config || devices.as_object().is_some_and(|d| d.values().any(|device| device.get("relay").is_some_and(|r| r.is_object())))
+/// A relay entry counts only when this Mac would actually send to it (`relay_route`): a Mac that
+/// can't deliver anywhere mustn't announce itself in `SENDER_DOC` and win the Live Activity
+/// election, then skip every phone.
+fn push_enabled(config: Option<&Config>, devices: &Value) -> bool {
+    let extra = config.map_or(&[][..], |c| c.relay_hosts.as_slice());
+    config.is_some_and(Config::has_apns) || devices.as_object().is_some_and(|d| d.values().any(|device| device.get("relay").is_some_and(|r| relay_route(r, extra).is_ok())))
 }
 
 /// How one phone is pushed.
@@ -1117,36 +1558,55 @@ enum Route<'a> {
     Direct(&'a Config),
 }
 
-/// The relay when the phone has a usable relay entry, else APNs when this Mac has `push.json`.
-/// A relay entry that fails the checks falls back to APNs (no token leaves this Mac).
+/// The relay when the phone has a usable relay entry, else APNs when this Mac's `push.json` sets
+/// it up. A relay entry that fails the checks falls back to APNs (no token leaves this Mac), or
+/// with no APNs the phone isn't pushed; either way it's logged once.
 fn route<'a>(device: &Value, config: Option<&'a Config>) -> Result<Route<'a>, String> {
     let extra = config.map_or(&[][..], |c| c.relay_hosts.as_slice());
-    let relay = device.get("relay").filter(|r| !r.is_null()).map(|relay| {
-        let url = relay_base(relay.get("url").and_then(Value::as_str).unwrap_or_default(), extra)?;
-        let send_token = relay.get("send_token").and_then(Value::as_str).unwrap_or_default();
-        if !send_token_ok(send_token) {
-            return Err("relay send token is missing or has unexpected characters".to_owned());
+    let apns = config.filter(|c| c.has_apns());
+    let relay = device.get("relay").filter(|r| !r.is_null()).map(|relay| relay_route(relay, extra));
+    // Keyed by the error, which names the host: once per host (and per kind of bad entry).
+    let warn_once = |e: &String, instead: &str| {
+        if BAD_RELAYS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).insert(e.clone()) {
+            tracing::warn!("push: ignoring a phone's relay entry ({e}); {instead}");
         }
-        Ok(Route::Relay { url, send_token: send_token.to_owned() })
-    });
-    match (relay, config) {
+    };
+    match (relay, apns) {
         (Some(Ok(relay)), _) => Ok(relay),
         (Some(Err(e)), Some(config)) => {
-            if BAD_RELAYS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).insert(e.clone()) {
-                tracing::warn!("push: ignoring a phone's relay entry ({e}); sending straight to APNs");
-            }
+            warn_once(&e, "sending straight to APNs");
             Ok(Route::Direct(config))
         }
-        (Some(Err(e)), None) => Err(e),
+        (Some(Err(e)), None) => {
+            warn_once(&e, "not pushing to that phone (no APNs in push.json)");
+            Err(e)
+        }
         (None, Some(config)) => Ok(Route::Direct(config)),
         (None, None) => Err(NO_ROUTE.into()),
     }
 }
 
+/// A phone's relay entry, if this Mac would send to it: a trusted host and a well-formed token.
+fn relay_route<'a>(relay: &Value, extra_hosts: &[String]) -> Result<Route<'a>, String> {
+    let url = relay_base(relay.get("url").and_then(Value::as_str).unwrap_or_default(), extra_hosts)?;
+    let send_token = relay.get("send_token").and_then(Value::as_str).unwrap_or_default();
+    if !send_token_ok(send_token) {
+        return Err("relay send token is missing or has unexpected characters".to_owned());
+    }
+    Ok(Route::Relay { url, send_token: send_token.to_owned() })
+}
+
+/// The relays trusted without `push.json`: the fork's own worker on Kyle's Cloudflare account
+/// (`kfiducia.workers.dev`), as `kelpie-push` or `herdr-push` from before the iPhone app's
+/// rename. Exact names, not a pattern: anyone can deploy a worker called `kelpie-push` on their
+/// own workers.dev subdomain, so a name-only match would let a devices-doc entry send the token
+/// to them.
+const RELAY_HOSTS: [&str; 2] = ["kelpie-push.kfiducia.workers.dev", "herdr-push.kfiducia.workers.dev"];
+
 /// A relay URL from the devices doc, which any herdr client can write: `https://<host>` (a
 /// trailing `/` allowed; no path, port, query or credentials), where the host is under
-/// `kelpie-push.<account>.workers.dev` (or the older `herdr-push.<account>.workers.dev`) or
-/// listed in `push.json`'s `relay_hosts`. So the send token only goes where the relay can be.
+/// one of `RELAY_HOSTS` or listed in `push.json`'s `relay_hosts`. So the send token only goes
+/// where the relay can be.
 fn relay_base(url: &str, extra_hosts: &[String]) -> Result<String, String> {
     let rest = url.strip_prefix("https://").ok_or("relay url is not https://")?;
     let host = rest.strip_suffix('/').unwrap_or(rest).to_ascii_lowercase();
@@ -1154,12 +1614,8 @@ fn relay_base(url: &str, extra_hosts: &[String]) -> Result<String, String> {
     if !labels_ok {
         return Err("relay url must be https://<host> alone".into());
     }
-    // The relay's own name (`kelpie-push`, or `herdr-push` from before the iPhone app's rename,
-    // on someone's workers.dev subdomain): any worker can be on workers.dev, so the name
-    // narrows it further.
-    let workers = ["kelpie-push.", "herdr-push."].iter().filter_map(|p| host.strip_prefix(p)).filter_map(|h| h.strip_suffix(".workers.dev")).any(|sub| !sub.is_empty() && !sub.contains('.'));
-    if !workers && !extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
-        return Err(format!("relay host {host} is not under .workers.dev nor in push.json's relay_hosts"));
+    if !RELAY_HOSTS.contains(&host.as_str()) && !extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+        return Err(format!("relay host {host} is not the fork's relay; to trust it, add it to push.json's relay_hosts"));
     }
     Ok(format!("https://{host}"))
 }
@@ -1183,9 +1639,14 @@ fn relay_thread(thread: &str) -> String {
 }
 
 /// The relay's body for a Live Activity update or end (`activity_request`'s, in the relay's words).
-fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool) -> Value {
+/// `summed`: this Mac's own counts (`"scope": "mac"`), which the relay adds to the phone's other
+/// Macs' and sends itself, so always an update (the relay ends the activity); their `stale_date`
+/// and `priority` are ignored by the relay, which sets its own for the total.
+fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool, summed: bool) -> Value {
+    let max = if summed { SUMMED_COUNT_MAX } else { 10_000 };
+    let count = |n: u32| n.min(max);
     let now = now_ms / 1000;
-    let count = |n: u32| n.min(10_000);
+    let end = end && !summed;
     let mut body = json!({
         "kind": "activity",
         "event": if end { "end" } else { "update" },
@@ -1202,6 +1663,9 @@ fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool) -> 
     if end {
         body["dismissal_date"] = json!(now + ACTIVITY_DISMISS_S);
     }
+    if summed {
+        body["scope"] = json!("mac");
+    }
     body
 }
 
@@ -1214,23 +1678,41 @@ struct RelayAnswer {
 }
 
 /// Sends one alert through the relay.
-fn relay_post(url: &str, send_token: &str, body: &Value) -> Result<(), String> {
+fn relay_post(url: &str, send_token: &str, body: &Value) -> Result<(), SendFail> {
     let answer = relay_answer(url, send_token, &body.to_string())?;
     match answer.status {
         200 => Ok(()),
-        status => Err(format!("the relay answered {status}: {}", answer.body.trim())),
+        status => Err(SendFail { kind: phones::relay_fail(status, &answer.body), msg: format!("the relay answered {status}: {}", answer.body.trim()) }),
     }
 }
 
-/// Sends one Live Activity push through the relay: what it means, and the answer to log.
-fn relay_activity(url: &str, send_token: &str, counts: Counts, now: u64, priority: u8, end: bool) -> (Outcome, String) {
-    let answer = relay_answer(url, send_token, &relay_activity_body(counts, now, priority, end).to_string());
-    (relay_outcome(&answer), format!("{answer:?}"))
+/// Sends one Live Activity push through the relay (this Mac's own counts when `summed`): what the
+/// answer means, and the answer to log.
+fn relay_activity(url: &str, send_token: &str, counts: Counts, now: u64, priority: u8, end: bool, summed: bool) -> (Outcome, String) {
+    let answer = relay_answer(url, send_token, &relay_activity_body(counts, now, priority, end, summed).to_string());
+    let outcome = if summed { summed_outcome(&answer) } else { relay_outcome(&answer) };
+    (outcome, format!("{answer:?}"))
+}
+
+/// `relay_outcome`, for this Mac's own counts: a 400 that isn't `gone` is `Unsummed` (the relay
+/// won't add them up), and a 429 waits at most `ACTIVITY_SUMMED_RETRY_MAX_MS`, inside the relay's
+/// 10 minutes, so the Mac doesn't drop out of the sum while it waits.
+fn summed_outcome(answer: &Result<RelayAnswer, String>) -> Outcome {
+    let status = answer.as_ref().map_or(0, |a| a.status);
+    match (status, relay_outcome(answer)) {
+        (_, Outcome::Dead) => Outcome::Dead,
+        (400, _) => Outcome::Unsummed,
+        (429, Outcome::Retry { ms }) => Outcome::Retry { ms: ms.min(ACTIVITY_SUMMED_RETRY_MAX_MS) },
+        // Only unsummed totals are refused so; to this Mac's own counts it's just an odd answer.
+        (_, Outcome::SummedElsewhere) => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+        (_, outcome) => outcome,
+    }
 }
 
 /// The relay's answer for a Live Activity push, as `Outcome`: 200 delivered; 410 or `gone`
 /// (APNs refused the token) and 401 (the send token was revoked or rotated) dead; 429 after its
-/// `Retry-After`; 409 `no_activity` as no token; an APNs refusal passed on (`{"apns": …}`) as
+/// `Retry-After`; 409 `no_activity` as no token; 409 `summed_elsewhere` (unsummed totals to a
+/// phone already summed) as `SummedElsewhere`; an APNs refusal passed on (`{"apns": …}`) as
 /// APNs's own would be (the relay's topic, not the phone's); anything else after the gap.
 fn relay_outcome(answer: &Result<RelayAnswer, String>) -> Outcome {
     let Ok(answer) = answer else { return Outcome::Retry { ms: ACTIVITY_GAP_MS } };
@@ -1241,6 +1723,7 @@ fn relay_outcome(answer: &Result<RelayAnswer, String>) -> Outcome {
         (410 | 401, _) | (_, Some("gone")) => Outcome::Dead,
         (429, _) => Outcome::Retry { ms: retry_after_ms(answer.retry_after.as_deref()) },
         (409, Some("no_activity")) => Outcome::NoActivity,
+        (409, Some("summed_elsewhere")) => Outcome::SummedElsewhere,
         _ => match body.get("apns").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok()).filter(|&s| s != 200) {
             Some(apns) => outcome(&Ok((apns, answer.body.clone())), false),
             None => Outcome::Retry { ms: ACTIVITY_GAP_MS },
@@ -1298,13 +1781,38 @@ fn relay_curl_config(url: &str, send_token: &str, body: &str) -> Result<String, 
 
 // ---- APNs.
 
-fn send(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) -> Result<(), String> {
+/// Why one alert to a phone didn't go: the text to log, and its kind for the Phones list.
+#[derive(Clone, Debug, PartialEq)]
+struct SendFail {
+    kind: Fail,
+    msg: String,
+}
+
+impl SendFail {
+    fn no_route(msg: String) -> Self {
+        Self { kind: Fail::NoRoute, msg }
+    }
+}
+
+impl From<String> for SendFail {
+    fn from(msg: String) -> Self {
+        Self { kind: Fail::Failed, msg }
+    }
+}
+
+impl std::fmt::Display for SendFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+fn send(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) -> Result<(), SendFail> {
     let text = |k: &str| device.get(k).and_then(Value::as_str).unwrap_or_default();
     let (token, environment, notify_key) = (text("token"), text("environment"), text("notify_key"));
-    let route = route(device, config)?;
+    let route = route(device, config).map_err(SendFail::no_route)?;
     if let Route::Direct(config) = route {
         if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err("no valid device token".into());
+            return Err("no valid device token".to_owned().into());
         }
         config.keys.get(environment).ok_or_else(|| format!("no APNs key for {environment}"))?;
     }
@@ -1349,10 +1857,10 @@ fn send(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) 
 /// token, headers and body all reach curl as a config on stdin (`-K -`), never as
 /// arguments: anything in argv can be read by every local process (`ps`), and the
 /// token stays valid for 40 minutes.
-fn apns_post(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<(), String> {
+fn apns_post(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<(), SendFail> {
     match apns_answer(host, device_token, auth, headers, body)? {
         (200, _) => Ok(()),
-        (status, reason) => Err(format!("APNs answered {status}: {}", reason.trim())),
+        (status, reason) => Err(SendFail { kind: phones::apns_fail(status, &reason), msg: format!("APNs answered {status}: {}", reason.trim()) }),
     }
 }
 
@@ -1496,6 +2004,327 @@ pub(crate) fn set_doc(core: &Core, name: &str, on: Option<&str>, change: impl Fn
     Err(format!("{name}: kept changing"))
 }
 
+// ---- The Phones list (Settings > Alerts) and what each phone hears back (phones.rs).
+
+/// When each phone's alerts last went through or failed, by device id; `None` until read back
+/// from `phones::STATUS_DOC` (so it outlives a restart). Kept for one core connection: a
+/// different one starts afresh.
+static HEALTH: Mutex<ForCore<Core, HashMap<String, Health>>> = Mutex::new(ForCore::new());
+/// The last `phones.json` that read, for when it later can't be (fail closed to the last good).
+static GOOD_CHOICES: Mutex<Option<Choices>> = Mutex::new(None);
+/// The last error reading `phones.json` warned about, so it's logged once.
+static CHOICES_WARNED: Mutex<Option<String>> = Mutex::new(None);
+/// The last "Send test": `{id, ok, at_ms, error}`, shown under that phone in Settings.
+static LAST_TEST: Mutex<Option<Value>> = Mutex::new(None);
+/// When each phone was last sent a test, so a held-down button can't flood it.
+static TESTED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+/// A Settings command that failed: `{command, error, at_ms}`, shown in the Phones group.
+static COMMAND_ERROR: Mutex<Option<Value>> = Mutex::new(None);
+/// One change to `phones.json` at a time.
+static CHOICES_LOCK: Mutex<()> = Mutex::new(());
+/// One publish at a time, so an older one never lands last.
+static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+/// At most one test alert per phone this often.
+const TEST_GAP: Duration = Duration::from_secs(5);
+/// The most of an error's text shown in Settings, in characters.
+const SHOWN_ERROR_MAX: usize = 200;
+
+fn choices_path() -> PathBuf {
+    crate::mods::app_dir().join("phones.json")
+}
+
+fn view_path() -> PathBuf {
+    crate::mods::app_dir().join("phones-status.json")
+}
+
+/// Writes a file only this user can read: created 0600, and `write_atomic` keeps that.
+fn write_private(path: &Path, text: String) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if !path.exists() {
+            let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+        }
+    }
+    crate::persist::write_atomic(path, text)
+}
+
+/// `phones.json`; missing is no choices. One that can't be read is an error, so it's never
+/// written over. A good read is kept (`GOOD_CHOICES`).
+fn load_choices() -> Result<Choices, String> {
+    let read = match std::fs::read_to_string(choices_path()) {
+        Ok(text) if text.trim().is_empty() => Ok(Choices::default()),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("phones.json can't be read: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Choices::default()),
+        Err(e) => Err(format!("phones.json can't be read: {e}")),
+    };
+    if let Ok(good) = &read {
+        *GOOD_CHOICES.lock().unwrap_or_else(|e| e.into_inner()) = Some(good.clone());
+        *CHOICES_WARNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    read
+}
+
+/// The choices to send by, failing closed: a `phones.json` that can't be read sends by the last
+/// good one, or, with none since start, sends nothing (`Choices::closed`). Also says why, if it
+/// can't be read.
+fn send_choices() -> (Choices, Option<String>) {
+    match load_choices() {
+        Ok(choices) => (choices, None),
+        Err(e) => {
+            let last = GOOD_CHOICES.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let mut warned = CHOICES_WARNED.lock().unwrap_or_else(|p| p.into_inner());
+            if warned.as_deref() != Some(e.as_str()) {
+                let instead = if last.is_some() { "sending by the last copy that read" } else { "sending no phone alerts" };
+                tracing::warn!("{e}; {instead} until it's fixed");
+                *warned = Some(e.clone());
+            }
+            (last.unwrap_or_else(Choices::closed), Some(e))
+        }
+    }
+}
+
+/// Why a phone gets nothing from this Mac, if it doesn't.
+fn gated(choices: &Choices, id: &str, device: &Value) -> Option<&'static str> {
+    match choices.gate(id, device) {
+        Gate::Send => None,
+        Gate::Off => Some("alerts are off for it on this Mac"),
+        Gate::Removed => Some("it was removed from this Mac's alerts"),
+        Gate::Unreadable => Some("phones.json can't be read"),
+    }
+}
+
+/// Changes `phones.json` under its lock: read, `edit`, written back atomically (0600).
+fn change_choices(edit: impl FnOnce(&mut Choices)) -> Result<(), String> {
+    let _held = CHOICES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut choices = load_choices()?;
+    edit(&mut choices);
+    let text = serde_json::to_string_pretty(&choices).map_err(|e| e.to_string())? + "\n";
+    write_private(&choices_path(), text).map_err(|e| format!("phones.json not saved: {e}"))?;
+    *GOOD_CHOICES.lock().unwrap_or_else(|e| e.into_inner()) = Some(choices);
+    Ok(())
+}
+
+/// A value kept for one connection (`Arc<C>`): every clone of that `Arc` gets the same value,
+/// and another connection starts from `None`. It holds the connection by `Weak`, which keeps its
+/// allocation (not the connection) alive, so a later connection can't land at the same address
+/// and be taken for it.
+struct ForCore<C, T> {
+    core: Weak<C>,
+    value: Option<T>,
+}
+
+impl<C, T> ForCore<C, T> {
+    const fn new() -> Self {
+        Self { core: Weak::new(), value: None }
+    }
+
+    /// The value for `core`, cleared first if it was kept for another connection.
+    fn on(&mut self, core: &Arc<C>) -> &mut Option<T> {
+        if !std::ptr::eq(self.core.as_ptr(), Arc::as_ptr(core)) {
+            self.core = Arc::downgrade(core);
+            self.value = None;
+        }
+        &mut self.value
+    }
+}
+
+/// The phones' send health for this core connection, read back from the status document the
+/// first time (only from a read that worked: a failed one is tried again next time).
+fn with_health<R>(core: &Arc<Core>, f: impl FnOnce(&mut HashMap<String, Health>) -> R) -> R {
+    let mut kept = HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    let health = kept.on(core);
+    if health.is_none()
+        && let Ok(doc) = core.call("doc.get", json!({ "name": phones::STATUS_DOC }))
+    {
+        let value = doc.get("value").cloned().unwrap_or(Value::Null);
+        *health = Some(
+            value.get("phones").and_then(Value::as_object).into_iter().flatten().filter_map(|(id, h)| Some((id.clone(), serde_json::from_value::<Health>(h.clone()).ok()?))).collect(),
+        );
+    }
+    match health.as_mut() {
+        Some(map) => f(map),
+        // The document couldn't be read: work on an empty map this once, keep nothing.
+        None => f(&mut HashMap::new()),
+    }
+}
+
+fn record_health(core: &Arc<Core>, id: &str, result: Result<(), Fail>) {
+    let now = now_ms();
+    with_health(core, |h| h.entry(id.to_owned()).or_default().record(result, now));
+}
+
+/// How this Mac would send to a phone now.
+fn via(device: &Value, config: Option<&Config>) -> Via {
+    match route(device, config) {
+        Ok(Route::Relay { .. }) => Via::Relay,
+        Ok(Route::Direct(_)) => Via::Direct,
+        Err(_) => Via::None,
+    }
+}
+
+/// Writes each phone's status to `phones::STATUS_DOC` on this core and the Phones list to
+/// `phones-status.json`, each only when it differs from what's there now (the document is read
+/// back each time, so one someone else changed or deleted is put right). Nothing is written on a
+/// Mac that has never had a phone.
+fn publish_phones(core: &Arc<Core>) {
+    let _held = PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(devices) = core.call("doc.get", json!({ "name": DEVICES_DOC })) else { return };
+    let devices = devices.get("value").cloned().unwrap_or(Value::Null);
+    let (choices, unreadable) = send_choices();
+    let health = with_health(core, |h| h.clone());
+    let name = core_name(core);
+    let doc = phones::status_doc(&name, &devices, &choices, &health);
+    if let Ok(current) = core.call("doc.get", json!({ "name": phones::STATUS_DOC })) {
+        let current = current.get("value").cloned().unwrap_or(Value::Null);
+        let none_yet = doc["phones"].as_object().is_none_or(|p| p.is_empty()) && current.is_null();
+        if !none_yet && current != doc
+            && let Err(e) = set_doc(core, phones::STATUS_DOC, None, |_| doc.clone())
+        {
+            tracing::debug!("push status doc: {e}");
+        }
+    }
+    let config = config();
+    let test = LAST_TEST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut view = phones::view(&name, &devices, &choices, &health, |d| via(d, config.as_ref()), test.as_ref());
+    if let Some(why) = unreadable {
+        view["notice"] = json!(cut(&why, SHOWN_ERROR_MAX));
+    }
+    if let Some(failed) = COMMAND_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        view["command_error"] = failed;
+    }
+    let text = serde_json::to_string_pretty(&view).unwrap_or_default() + "\n";
+    let path = view_path();
+    let old = std::fs::read_to_string(&path).ok();
+    let empty = view["phones"].as_array().is_none_or(Vec::is_empty) && view["removed"].as_array().is_none_or(Vec::is_empty) && view.get("notice").is_none();
+    if old.as_deref() != Some(text.as_str())
+        && !(empty && old.is_none())
+        && let Err(e) = write_private(&path, text)
+    {
+        tracing::warn!("phones-status.json: {e}");
+    }
+}
+
+/// A phone's record in this core's devices document, if it has one.
+fn device_record(core: &Core, phone: &str) -> Result<Option<Value>, String> {
+    let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
+    Ok(devices.get("value").and_then(|v| v.get(phone)).cloned())
+}
+
+/// The `push.phone*` commands (Settings > Alerts > Phones), checked here and run off the UI thread.
+/// A failure in the work is shown in the Phones group (`COMMAND_ERROR`) as well as logged.
+pub fn phone_command(name: &str, args: &Value) -> Result<(), String> {
+    let core = current_core().ok_or("not connected to herdr-core yet")?;
+    let phone = || -> Result<String, String> {
+        args.get("phone").and_then(Value::as_str).filter(|p| !p.is_empty() && p.len() <= 256).map(str::to_owned).ok_or_else(|| format!("{name} needs phone: a device id from phones-status.json"))
+    };
+    let job: Box<dyn FnOnce() -> Result<(), String> + Send> = match name {
+        "push.phones_refresh" => Box::new(|| Ok(())),
+        "push.phone_alerts" => {
+            let on = args.get("on").and_then(Value::as_bool).ok_or("push.phone_alerts on is true or false")?;
+            let phone = phone()?;
+            let core = core.clone();
+            Box::new(move || {
+                // Off needs the phone's record (its key keeps it off under a new id). On never
+                // does: a phone whose record is gone can always be switched back on.
+                let device = device_record(&core, &phone)?;
+                if !on && device.is_none() {
+                    return Err(format!("no phone {phone} has a push record on this Mac"));
+                }
+                change_choices(|c| {
+                    c.set_alerts(&phone, device.as_ref(), on);
+                })
+            })
+        }
+        "push.phone_allow" => {
+            let phone = phone()?;
+            Box::new(move || change_choices(|c| {
+                c.allow(&phone);
+            }))
+        }
+        "push.phone_remove" => {
+            let phone = phone()?;
+            let core = core.clone();
+            Box::new(move || remove_phone(&core, &phone))
+        }
+        "push.phone_test" => {
+            let phone = phone()?;
+            {
+                let mut tested = TESTED.lock().unwrap_or_else(|e| e.into_inner());
+                let tested = tested.get_or_insert_with(HashMap::new);
+                tested.retain(|_, at| at.elapsed() < TEST_GAP);
+                if tested.contains_key(&phone) {
+                    return Err("a test alert went to that phone a moment ago; try again in a few seconds".into());
+                }
+                tested.insert(phone.clone(), Instant::now());
+            }
+            let core = core.clone();
+            Box::new(move || {
+                test_phone(&core, &phone);
+                Ok(())
+            })
+        }
+        _ => return Err(format!("unknown command {name}")),
+    };
+    let name = name.to_owned();
+    std::thread::Builder::new()
+        .name("push-phones".into())
+        .spawn(move || {
+            let failed = job().err();
+            if let Some(e) = &failed {
+                tracing::warn!("{name}: {e}");
+            }
+            *COMMAND_ERROR.lock().unwrap_or_else(|p| p.into_inner()) =
+                failed.map(|e| json!({ "command": name, "error": cut(&e, SHOWN_ERROR_MAX), "at_ms": now_ms() }));
+            publish_phones(&core);
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Removes a phone from this Mac's alerts: remembered in `phones.json` (so its record coming back
+/// is ignored), and its record taken out of the devices document, with any other record carrying
+/// its notify key. What its Live Activity last got from this Mac is taken back within a minute by
+/// the activity sender, from the record as it last saw it (`vanished`).
+fn remove_phone(core: &Core, phone: &str) -> Result<(), String> {
+    let device = device_record(core, phone)?;
+    change_choices(|c| c.remove(phone, device.as_ref(), now_ms()))?;
+    let key = device.as_ref().and_then(|d| d.get("notify_key")).and_then(Value::as_str).map(phones::key_hash).unwrap_or_default();
+    let same = |id: &str, d: &Value| id == phone || (!key.is_empty() && d.get("notify_key").and_then(Value::as_str).map(phones::key_hash).as_deref() == Some(key.as_str()));
+    set_doc(core, DEVICES_DOC, None, |old| {
+        let mut kept = old.as_object().cloned().unwrap_or_default();
+        kept.retain(|id, d| !same(id, d));
+        Value::Object(kept)
+    })?;
+    tracing::info!("push: removed phone {phone} from this Mac's alerts");
+    Ok(())
+}
+
+/// "Send test": a harmless note to one phone, now, whoever is at a Mac. The result shows under
+/// that phone in Settings (`LAST_TEST`, its error cut to `SHOWN_ERROR_MAX`) and counts toward its
+/// status.
+fn test_phone(core: &Arc<Core>, phone: &str) {
+    let now = now_ms();
+    let result = (|| -> Result<(), SendFail> {
+        let device = device_record(core, phone)?.ok_or_else(|| "that phone has no push record on this Mac any more".to_owned())?;
+        if let Some(why) = gated(&send_choices().0, phone, &device) {
+            return Err(format!("not sent: {why}").into());
+        }
+        let name = core_name(core);
+        let message = note_message(&name, "", "Test alert", &format!("From {name}'s Herdr Settings. Alerts from this Mac reach this phone."));
+        let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+        let sent = send_note(config().as_ref(), &device, &message, &plain);
+        record_health(core, phone, sent.clone().map_err(|e| e.kind));
+        sent
+    })();
+    match &result {
+        Ok(()) => tracing::info!("push: test alert to {phone} sent"),
+        Err(e) => tracing::warn!("push: test alert to {phone}: {e}"),
+    }
+    let error = result.err().map(|e| cut(&e.msg, SHOWN_ERROR_MAX));
+    *LAST_TEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({ "id": phone, "ok": error.is_none(), "at_ms": now, "error": error }));
+}
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -1522,6 +2351,24 @@ mod tests {
     use ml_kem::{Decapsulate, DecapsulationKey, KeyExport, MlKem1024};
     use p256::ecdsa::{VerifyingKey, signature::Verifier};
     use p256::pkcs8::EncodePrivateKey;
+
+    #[test]
+    fn health_is_kept_across_clones_of_one_core_and_not_for_another() {
+        let mut kept: ForCore<u8, Vec<&str>> = ForCore::new();
+        let core = Arc::new(1u8);
+        kept.on(&core).get_or_insert_with(Vec::new).push("p1 ok");
+        // Each call site holds its own clone of the core (`current_core`, `phone_command`).
+        let (a, b) = (core.clone(), core.clone());
+        kept.on(&a).get_or_insert_with(Vec::new).push("p2 failed");
+        assert_eq!(kept.on(&b).as_deref(), Some(&["p1 ok", "p2 failed"][..]));
+        // A reconnect is another core: it starts afresh, and the old one isn't taken back for
+        // it even once dropped (its allocation is held, so the new one can't reuse its address).
+        drop((core, a, b));
+        let next = Arc::new(1u8);
+        assert_eq!(kept.on(&next), &None);
+        kept.on(&next).get_or_insert_with(Vec::new).push("p1 ok");
+        assert_eq!(kept.on(&next.clone()).as_deref(), Some(&["p1 ok"][..]));
+    }
 
     #[test]
     fn a_sealed_payload_opens_with_the_notify_key() {
@@ -1749,6 +2596,93 @@ mod tests {
         // t1, t3 (a blocked sub-agent) and t5 (snoozed but blocked) need you; muted t4 doesn't.
         assert_eq!(counts(&list), Counts { needs_you: 3, working: 1, done: 2 });
         assert_eq!(counts(&json!({})), Counts::default());
+        // What this Mac reports to the relay: only its own core's (m2air/t2 and studio/t6 are
+        // reported by their own Macs, and the relay adds them up).
+        assert_eq!(own_counts(&list), Counts { needs_you: 3, working: 0, done: 1 });
+        assert_eq!(own_counts(&json!({})), Counts::default());
+        let unaddressed = json!({ "terminals": [{ "state": "live", "status": { "state": "working" } }] });
+        assert_eq!(own_counts(&unaddressed).working, 1, "no address: local");
+        // By machine, for linked machines that don't report their own.
+        let c = |needs_you, working, done| Counts { needs_you, working, done };
+        assert_eq!(machine_counts(&list), vec![("m2air".to_owned(), c(0, 1, 0)), ("studio".to_owned(), c(0, 0, 1))]);
+        assert_eq!(machine_counts(&json!({})), vec![]);
+    }
+
+    #[test]
+    fn the_first_reporting_mac_also_reports_linked_machines_that_don_t_report_their_own() {
+        let now = 10_000_000u64;
+        let c = |needs_you, working, done| Counts { needs_you, working, done };
+        let marker = |core: &str, alive_ms: u64| json!({ "core": core, "alive_ms": alive_ms });
+        let tally = Tally {
+            own: c(1, 0, 0),
+            seen: c(4, 2, 1),
+            machines: vec![("m2air".into(), c(1, 1, 0)), ("vps".into(), c(2, 0, 1)), ("studio".into(), c(0, 1, 0))],
+        };
+        // m2air reports its own; vps (a core without the app) and studio (app off: marker stale) don't.
+        let markers = vec![("m2air".to_owned(), marker("m2air", now - 60_000)), ("studio".to_owned(), marker("studio", now - ALIVE_FOR_MS))];
+        let first = summed_duty("fourteen", "p1", &markers, now);
+        assert_eq!(first, Duty { reporting: HashSet::from(["m2air".to_owned()]), others: true });
+        assert_eq!(report_counts(&tally, &first), c(3, 1, 1), "its own, vps's and studio's, not m2air's");
+        let later = summed_duty("sixteen", "p1", &markers, now);
+        assert!(!later.others, "m2air sorts first: it reports the others");
+        assert_eq!(report_counts(&tally, &later), c(1, 0, 0), "only its own");
+        assert!(summed_duty("m2air", "p1", &[("studio".to_owned(), marker("m2air", now))], now).others, "itself, seen through another core");
+        assert!(summed_duty("x", "p1", &[("a".to_owned(), json!({ "last_input_ms": now }))], now).others, "not a marker");
+        assert_eq!(report_counts(&Tally { own: c(u32::MAX, 0, 0), seen: c(0, 0, 0), machines: vec![("vps".into(), c(1, 0, 0))] }, &first).needs_you, u32::MAX, "saturates");
+    }
+
+    #[test]
+    fn a_mac_reports_another_s_agents_for_the_phones_that_mac_doesn_t_report_for() {
+        let now = 10_000_000u64;
+        let marker = |core: &str, phones: &[&str]| json!({ "core": core, "alive_ms": now - 60_000, "phones": phones });
+        // m2air sums for p1 only (p2 is switched off there, or it has no record for it).
+        let markers = vec![("m2air".to_owned(), marker("m2air", &["p1"]))];
+        let for_p1 = summed_duty("sixteen", "p1", &markers, now);
+        assert!(!for_p1.others && for_p1.reporting.contains("m2air"), "m2air reports its own and the others' for p1");
+        let for_p2 = summed_duty("sixteen", "p2", &markers, now);
+        assert!(for_p2.others && for_p2.reporting.is_empty(), "nobody earlier reports for p2: sixteen reports m2air's agents too");
+        // A Mac that stopped summing for every phone says so at once: covering none, not alive.
+        let stopped = Marker::value("m2air", &BTreeSet::new(), now);
+        assert_eq!(stopped["alive_ms"], 0);
+        assert!(summed_duty("sixteen", "p1", &[("m2air".to_owned(), stopped)], now).others);
+        // An older build's marker names no phones: it covers them all.
+        assert!(!summed_duty("sixteen", "p2", &[("m2air".to_owned(), json!({ "core": "m2air", "alive_ms": now }))], now).others);
+    }
+
+    #[test]
+    fn a_marker_is_written_when_its_phones_change_and_every_5_minutes_while_it_covers_any() {
+        let set = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<String>>();
+        let mut m = Marker::default();
+        assert!(!m.due(&set(&[]), 1_000), "never covering any: nothing to say");
+        assert!(m.due(&set(&["p1"]), 1_000));
+        m.wrote(&set(&["p1"]), true, 1_000);
+        assert!(!m.due(&set(&["p1"]), 1_000 + ALIVE_EVERY_MS - 1));
+        assert!(m.due(&set(&["p1"]), 1_000 + ALIVE_EVERY_MS), "said again before it goes stale");
+        assert!(m.due(&set(&["p1", "p2"]), 2_000), "a phone more: at once");
+        assert!(m.due(&set(&[]), 2_000), "stopped: at once, not ALIVE_FOR_MS later");
+        m.wrote(&set(&[]), false, 2_000);
+        assert!(!m.due(&set(&[]), 2_000 + 59_999), "a failed write waits a minute");
+        assert!(m.due(&set(&[]), 2_000 + 60_000));
+        m.wrote(&set(&[]), true, 70_000);
+        assert!(!m.due(&set(&[]), 70_000 + ALIVE_EVERY_MS * 3), "said so: nothing more");
+        let doc = Marker::value("studio", &set(&["p2", "p1"]), 5);
+        assert_eq!(doc, json!({ "core": "studio", "alive_ms": 5, "phones": ["p1", "p2"] }));
+        assert!(ALIVE_EVERY_MS < ALIVE_FOR_MS);
+    }
+
+    #[test]
+    fn a_removed_phone_s_live_activity_is_taken_back_from_its_last_record() {
+        let d = |key: &str| json!({ "name": "iPhone", "notify_key": key, "activity_token": "ab" });
+        let last: HashMap<String, Value> = HashMap::from([("p1".to_owned(), d("K1")), ("p2".to_owned(), d("K2")), ("p3".to_owned(), d("K3"))]);
+        let mut choices = Choices::default();
+        choices.remove("p1", Some(&d("K1")), 1);
+        // p1 was removed (record deleted at once); p2 unregistered itself; p3 is still there.
+        let devices = json!({ "p3": d("K3") });
+        let gone = vanished(&last, devices.as_object().unwrap(), &choices);
+        assert_eq!(gone.len(), 1);
+        assert_eq!((gone[0].0, gone[0].1, gone[0].2), ("p1", &d("K1"), "it was removed from this Mac's alerts"));
+        assert!(vanished(&last, devices.as_object().unwrap(), &Choices::default()).is_empty(), "a phone that left by itself: another Mac's activity is left alone");
+        assert!(vanished(&last, devices.as_object().unwrap(), &Choices::closed()).is_empty(), "phones.json unreadable: nothing is taken back");
     }
 
     #[test]
@@ -1873,30 +2807,78 @@ mod tests {
         let since = Some(at);
         // The end push failed at +130 s: not ended, tried again 30 s later.
         let zeros = Sent { counts: zero, at_ms: at, ended: false };
-        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 140_000, since), Next::At(at + 160_000));
-        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 160_000, since), Next::End);
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 140_000, since, false), Next::At(at + 160_000));
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 160_000, since, false), Next::End);
         // An update that failed goes again after the gap, even when more agents need you.
         let one = Counts { needs_you: 1, working: 0, done: 0 };
-        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None), Next::At(at + 30_000));
-        assert_eq!(next_try(None, Some(at + 30_000), one, at + 30_000, None), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None, false), Next::At(at + 30_000));
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 30_000, None, false), Next::Send { priority: 10 });
         // A setup problem waits its longer time, not the 30 s gap.
         let later = at + ACTIVITY_SETUP_RETRY_MS;
-        assert_eq!(next_try(None, Some(later), one, at + 30_000, None), Next::At(later));
+        assert_eq!(next_try(None, Some(later), one, at + 30_000, None, false), Next::At(later));
         // Once it's past, it sends again (urgently, as someone needs you).
-        assert_eq!(next_try(None, Some(later), one, later + 1, None), Next::Send { priority: 10 });
-        assert_eq!(next_try(None, None, one, at, None), Next::Send { priority: 10 }, "no failure: as before");
+        assert_eq!(next_try(None, Some(later), one, later + 1, None, false), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, None, one, at, None, false), Next::Send { priority: 10 }, "no failure: as before");
+        // Through the relay the same wait applies.
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None, true), Next::At(at + 30_000));
+    }
+
+    #[test]
+    fn through_the_relay_a_mac_reports_its_own_counts_on_change_and_every_3_minutes_and_never_ends() {
+        let c = |needs_you, working, done| Counts { needs_you, working, done };
+        let at = 1_000_000u64;
+        let zero = Counts::default();
+        assert_eq!(next_try(None, None, zero, at, Some(at), true), Next::Send { priority: 5 }, "a first report, even of zeros (the relay may hold older counts)");
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        assert_eq!(next_summed(Some(&last), c(1, 2, 0), at + 5), Next::At(at + ACTIVITY_HEARTBEAT_MS), "unchanged: wake for the heartbeat");
+        assert_eq!(next_summed(Some(&last), c(1, 2, 0), at + ACTIVITY_HEARTBEAT_MS), Next::Send { priority: 5 }, "the heartbeat");
+        assert_eq!(next_summed(Some(&last), c(2, 2, 0), at + 5), Next::Send { priority: 10 }, "more need you: at once");
+        assert_eq!(next_summed(Some(&last), c(1, 3, 0), at + 5), Next::At(at + ACTIVITY_GAP_MS), "other changes wait the gap");
+        let zeros = Sent { counts: zero, at_ms: at, ended: false };
+        for later in [at + 5, at + ACTIVITY_END_MS, at + 3_600_000] {
+            assert_eq!(next_try(Some(&zeros), None, zero, later, Some(at), true), Next::Nothing, "zeros: no heartbeat and no end (the relay ends it)");
+        }
+        assert!(ACTIVITY_HEARTBEAT_MS * 3 < 10 * 60 * 1000, "three heartbeats fit in the relay's 10 minutes");
     }
 
     #[test]
     fn the_mac_with_the_first_core_name_sends_live_activity_updates() {
         let now = 10_000_000u64;
         let alive = |core: &str| json!({ "core": core, "alive_ms": now - 60_000, "last_input_ms": 1 });
-        assert!(sends_activity("m2air", &[], now), "alone");
-        assert!(sends_activity("m2air", &[alive("studio"), alive("sixteen")], now));
-        assert!(!sends_activity("sixteen", &[alive("m2air")], now));
-        assert!(sends_activity("sixteen", &[json!({ "core": "m2air", "alive_ms": now - ALIVE_FOR_MS })], now), "m2air's Herdr stopped");
-        assert!(sends_activity("sixteen", &[json!({ "last_input_ms": now })], now), "an older Herdr that sends no activity");
-        assert!(sends_activity("m2air", &[alive("m2air")], now), "itself, seen through another core");
+        assert!(sends_activity("m2air", "p1", &[], now), "alone");
+        assert!(sends_activity("m2air", "p1", &[alive("studio"), alive("sixteen")], now));
+        assert!(!sends_activity("sixteen", "p1", &[alive("m2air")], now), "an older build, electing for every phone");
+        assert!(sends_activity("sixteen", "p1", &[json!({ "core": "m2air", "alive_ms": now - ALIVE_FOR_MS })], now), "m2air's Herdr stopped");
+        assert!(sends_activity("sixteen", "p1", &[json!({ "last_input_ms": now })], now), "an older Herdr that sends no activity");
+        assert!(sends_activity("m2air", "p1", &[alive("m2air")], now), "itself, seen through another core");
+    }
+
+    #[test]
+    fn one_phone_under_two_device_ids_has_one_sender() {
+        let now = 10_000_000u64;
+        // Two cores know the phone as p1 and p9; both name it by its activity token.
+        let phone = phone_key("abcd");
+        assert_eq!(phone, phone_key("abcd"));
+        let electing = |core: &str| json!({ "core": core, "alive_ms": now - 60_000, "phones": [phone.clone()] });
+        let docs = [electing("m2air"), electing("sixteen")];
+        let elected = ["m2air", "sixteen"].iter().filter(|own| sends_activity(own, &phone, &docs, now)).count();
+        assert_eq!(elected, 1);
+        assert!(sends_activity("m2air", &phone, &docs, now));
+        let summed: Vec<(String, Value)> = vec![("m2air".into(), electing("m2air"))];
+        assert!(!summed_duty("sixteen", &phone, &summed, now).others);
+        assert!(summed_duty("sixteen", &phone_key("ffff"), &summed, now).others);
+    }
+
+    #[test]
+    fn each_phone_has_its_own_unsummed_election() {
+        let now = 10_000_000u64;
+        let electing = |core: &str, phones: &[&str]| json!({ "core": core, "alive_ms": now - 60_000, "phones": phones });
+        // m2air sends p1 unsummed; p2 is summed there, so it isn't in p2's election.
+        let docs = [electing("m2air", &["p1"])];
+        assert!(!sends_activity("sixteen", "p1", &docs, now), "m2air sends p1's");
+        assert!(sends_activity("sixteen", "p2", &docs, now), "nobody earlier sends p2's: sixteen does");
+        // m2air stopped electing for every phone: not alive.
+        assert!(sends_activity("sixteen", "p1", &[Marker::value("m2air", &BTreeSet::new(), now)], now));
     }
 
     #[test]
@@ -1922,7 +2904,8 @@ mod tests {
     }
 
     fn direct_config() -> Config {
-        Config { team: "T".into(), topic: "com.example.herdr".into(), keys: HashMap::new(), relay_hosts: vec!["relay.example.dev".into()] }
+        let keys = HashMap::from([("production".to_owned(), KeyConfig { key_id: "K".into(), p8: "AuthKey_K.p8".into() })]);
+        Config { team: "T".into(), topic: "com.example.herdr".into(), keys, relay_hosts: vec!["relay.example.dev".into()] }
     }
 
     const SEND_TOKEN: &str = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde";
@@ -1948,27 +2931,65 @@ mod tests {
 
     #[test]
     fn a_relay_activity_body_is_built_in_the_relay_s_words() {
-        let update = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false);
-        assert_eq!(update.to_string(), r#"{"kind":"activity","event":"update","content_state":{"needsYou":2,"working":5,"done":1,"top":null,"updatedMs":1797000000123},"stale_date":1797000900,"priority":10}"#);
-        let end = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true);
+        let update = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false, true);
+        assert_eq!(update.to_string(), r#"{"kind":"activity","event":"update","content_state":{"needsYou":2,"working":5,"done":1,"top":null,"updatedMs":1797000000123},"stale_date":1797000900,"priority":10,"scope":"mac"}"#);
+        let zeros = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true, true);
+        assert_eq!(zeros, json!({
+            "kind": "activity", "event": "update",
+            "content_state": { "needsYou": 0, "working": 0, "done": 0, "top": null, "updatedMs": 1_797_000_000_123u64 },
+            "stale_date": 1_797_000_900u64, "priority": 5, "scope": "mac",
+        }), "zeros are a report too, never an end: the relay ends the activity");
+        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false, true);
+        assert_eq!(many["content_state"]["needsYou"], json!(SUMMED_COUNT_MAX), "one Mac's counts, capped as the relay caps them");
+        // Unsummed (the election's totals), as before summing: no scope, and it can end.
+        let unsummed = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false, false);
+        assert_eq!(unsummed.to_string(), r#"{"kind":"activity","event":"update","content_state":{"needsYou":2,"working":5,"done":1,"top":null,"updatedMs":1797000000123},"stale_date":1797000900,"priority":10}"#);
+        let end = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true, false);
         assert_eq!(end, json!({
             "kind": "activity", "event": "end",
             "content_state": { "needsYou": 0, "working": 0, "done": 0, "top": null, "updatedMs": 1_797_000_000_123u64 },
             "stale_date": 1_797_000_900u64, "dismissal_date": 1_797_000_060u64, "priority": 5,
         }));
-        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false);
+        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false, false);
         assert_eq!(many["content_state"]["needsYou"], json!(10_000), "within the relay's range");
     }
 
     #[test]
-    fn the_send_token_only_goes_to_https_workers_dev_or_a_listed_host() {
-        assert_eq!(relay_base("https://herdr-push.kf.workers.dev", &[]), Ok("https://herdr-push.kf.workers.dev".into()));
-        assert_eq!(relay_base("https://Herdr-Push.KF.workers.dev/", &[]), Ok("https://herdr-push.kf.workers.dev".into()));
+    fn the_send_token_only_goes_to_the_fork_s_relay_or_a_listed_host() {
         assert_eq!(relay_base("https://kelpie-push.kfiducia.workers.dev", &[]), Ok("https://kelpie-push.kfiducia.workers.dev".into()));
-        assert_eq!(relay_base("https://Kelpie-Push.KF.workers.dev/", &[]), Ok("https://kelpie-push.kf.workers.dev".into()));
-        let listed = vec!["relay.example.dev".to_owned()];
+        assert_eq!(relay_base("https://herdr-push.kfiducia.workers.dev", &[]), Ok("https://herdr-push.kfiducia.workers.dev".into()));
+        assert_eq!(relay_base("https://Kelpie-Push.KFiducia.workers.dev/", &[]), Ok("https://kelpie-push.kfiducia.workers.dev".into()));
+        assert_eq!(relay_base("https://Herdr-Push.KFIDUCIA.workers.dev/", &[]), Ok("https://herdr-push.kfiducia.workers.dev".into()));
+        let listed = vec!["relay.example.dev".to_owned(), "kelpie-push.someone.workers.dev".to_owned()];
         assert_eq!(relay_base("https://relay.example.dev", &listed), Ok("https://relay.example.dev".into()));
+        assert_eq!(relay_base("https://Kelpie-Push.Someone.workers.dev/", &listed), Ok("https://kelpie-push.someone.workers.dev".into()), "another account's relay, listed in push.json");
+        // The same worker names on any other Cloudflare account: not without push.json.
+        for other in ["https://kelpie-push.kf.workers.dev", "https://herdr-push.kf.workers.dev", "https://kelpie-push.someone.workers.dev", "https://herdr-push.evil.workers.dev"] {
+            assert!(relay_base(other, &[]).is_err(), "{other:?}");
+        }
+        assert!(relay_base("https://herdr-push.evil.workers.dev", &listed).is_err(), "only the listed account");
         for bad in [
+            "http://kelpie-push.kfiducia.workers.dev",
+            "http://herdr-push.kfiducia.workers.dev",
+            "http://relay.example.dev",
+            "https://kelpie-push.kfiducia.workers.dev:8443",
+            "https://kelpie-push.kfiducia.workers.dev/v1",
+            "https://kelpie-push.kfiducia.workers.dev.evil.com",
+            "https://evil.kelpie-push.kfiducia.workers.dev",
+            "https://kelpie-push.kfiducia.workers.dev.",
+            "https://kfiducia.workers.dev",
+            "https://evil.kfiducia.workers.dev",
+            "https://kelpie-push.kfiducia.evil.workers.dev",
+            "https://user@kelpie-push.kfiducia.workers.dev",
+            "https://kelpie-push%2ekfiducia.workers.dev",
+            "https://kelpie%2Dpush.kfiducia.workers.dev",
+            "https://xn--klpie-push-g7a.kfiducia.workers.dev",
+            "https://kelpie-push.xn--kfiduca-v4a.workers.dev",
+            "https://[::1]",
+            "https://[2606:4700::1]/",
+            "https://kelpie-push.kfiducia.workers.dev\\@evil.com",
+            "https://evil.com\\kelpie-push.kfiducia.workers.dev",
+            "https://kelpie-push.kfiducia.workers.dev\\",
             "http://herdr-push.kf.workers.dev",
             "https://evil.example.com",
             "https://workers.dev",
@@ -2009,8 +3030,8 @@ mod tests {
     #[test]
     fn a_phone_with_a_relay_entry_goes_through_the_relay_else_apns_with_push_json() {
         let config = direct_config();
-        let relay = json!({ "token": "abcd", "relay": { "url": "https://herdr-push.kf.workers.dev", "send_token": SEND_TOKEN } });
-        let through = Route::Relay { url: "https://herdr-push.kf.workers.dev".into(), send_token: SEND_TOKEN.into() };
+        let relay = json!({ "token": "abcd", "relay": { "url": "https://kelpie-push.kfiducia.workers.dev", "send_token": SEND_TOKEN } });
+        let through = Route::Relay { url: "https://kelpie-push.kfiducia.workers.dev".into(), send_token: SEND_TOKEN.into() };
         assert_eq!(route(&relay, Some(&config)), Ok(through.clone()), "the relay first, even with keys");
         assert_eq!(route(&relay, None), Ok(through), "no push.json needed");
         let plain = json!({ "token": "abcd" });
@@ -2019,22 +3040,85 @@ mod tests {
         let elsewhere = json!({ "token": "abcd", "relay": { "url": "https://evil.example.com", "send_token": SEND_TOKEN } });
         assert_eq!(route(&elsewhere, Some(&config)), Ok(Route::Direct(&config)), "a bad relay entry: APNs, and the token stays here");
         assert!(route(&elsewhere, None).is_err());
+        let other_account = json!({ "token": "abcd", "relay": { "url": "https://kelpie-push.someone.workers.dev", "send_token": SEND_TOKEN } });
+        assert_eq!(route(&other_account, Some(&config)), Ok(Route::Direct(&config)), "the relay's name on another account: APNs");
+        assert!(route(&other_account, None).is_err());
         let listed = json!({ "relay": { "url": "https://relay.example.dev", "send_token": SEND_TOKEN } });
         assert!(matches!(route(&listed, Some(&config)), Ok(Route::Relay { .. })), "push.json's relay_hosts");
         assert!(route(&listed, None).is_err(), "no push.json, no extra hosts");
-        let tokenless = json!({ "relay": { "url": "https://herdr-push.kf.workers.dev" } });
+        let tokenless = json!({ "relay": { "url": "https://kelpie-push.kfiducia.workers.dev" } });
         assert!(route(&tokenless, None).is_err());
         assert_eq!(route(&json!({ "relay": null }), Some(&config)), Ok(Route::Direct(&config)));
     }
 
     #[test]
+    fn a_push_json_with_only_relay_hosts_trusts_them_but_never_routes_to_apns() {
+        let config: Config = serde_json::from_str(r#"{"relay_hosts": ["kelpie-push.me.workers.dev"]}"#).unwrap();
+        assert_eq!(config.relay_hosts, vec!["kelpie-push.me.workers.dev".to_owned()]);
+        assert!(!config.has_apns());
+        assert!(direct_config().has_apns());
+        let mine = json!({ "token": "abcd", "relay": { "url": "https://kelpie-push.me.workers.dev", "send_token": SEND_TOKEN } });
+        assert_eq!(route(&mine, Some(&config)), Ok(Route::Relay { url: "https://kelpie-push.me.workers.dev".into(), send_token: SEND_TOKEN.into() }));
+        let pinned = json!({ "relay": { "url": "https://kelpie-push.kfiducia.workers.dev", "send_token": SEND_TOKEN } });
+        assert!(matches!(route(&pinned, Some(&config)), Ok(Route::Relay { .. })), "the built-in hosts still count");
+        let other = json!({ "token": "abcd", "relay": { "url": "https://kelpie-push.someone.workers.dev", "send_token": SEND_TOKEN } });
+        let e = route(&other, Some(&config)).unwrap_err();
+        assert!(e.contains("kelpie-push.someone.workers.dev") && e.contains("relay_hosts"), "{e}");
+        assert_eq!(route(&json!({ "token": "abcd" }), Some(&config)), Err(NO_ROUTE.into()), "no APNs keys: no Direct route");
+        let full: Config = serde_json::from_str(r#"{"team": "T", "topic": "t", "keys": {"production": {"key_id": "K", "p8": "a.p8"}}}"#).unwrap();
+        assert!(full.has_apns() && full.relay_hosts.is_empty(), "an APNs-only push.json, as before");
+    }
+
+    #[test]
     fn pushes_are_on_with_push_json_or_a_phone_with_a_relay_entry() {
-        let relay = json!({ "d1": { "token": "ab" }, "d2": { "relay": { "url": "https://x.workers.dev", "send_token": SEND_TOKEN } } });
-        assert!(push_enabled(false, &relay), "no push.json: the relay is enough");
-        assert!(!push_enabled(false, &json!({ "d1": { "token": "ab" } })), "no keys, no relay: off");
-        assert!(!push_enabled(false, &Value::Null), "no devices doc");
-        assert!(!push_enabled(false, &json!({ "d1": { "relay": null } })));
-        assert!(push_enabled(true, &Value::Null), "push.json alone, as before");
+        let relay = json!({ "d1": { "token": "ab" }, "d2": { "relay": { "url": "https://kelpie-push.kfiducia.workers.dev", "send_token": SEND_TOKEN } } });
+        assert!(push_enabled(None, &relay), "no push.json: the relay is enough");
+        assert!(!push_enabled(None, &json!({ "d1": { "token": "ab" } })), "no keys, no relay: off");
+        assert!(!push_enabled(None, &Value::Null), "no devices doc");
+        assert!(!push_enabled(None, &json!({ "d1": { "relay": null } })));
+        let config = direct_config();
+        assert!(push_enabled(Some(&config), &Value::Null), "push.json alone, as before");
+    }
+
+    #[test]
+    fn a_mac_that_cant_reach_any_phone_s_relay_stays_out_of_the_live_activity_election() {
+        // pushes_on gates this Mac's SENDER_DOC, which is what makes it a candidate in
+        // sends_activity; a relay it won't send to mustn't put it there.
+        let untrusted = json!({ "d1": { "relay": { "url": "https://kelpie-push.someone.workers.dev", "send_token": SEND_TOKEN } } });
+        assert!(!push_enabled(None, &untrusted), "another account's relay: off");
+        let bad_token = json!({ "d1": { "relay": { "url": "https://kelpie-push.kfiducia.workers.dev", "send_token": "x" } } });
+        assert!(!push_enabled(None, &bad_token), "a token this Mac won't send: off");
+        assert!(!push_enabled(None, &json!({ "d1": { "relay": { "url": "https://kelpie-push.kfiducia.workers.dev" } } })));
+        let relay_only: Config = serde_json::from_str(r#"{"relay_hosts": ["kelpie-push.someone.workers.dev"]}"#).unwrap();
+        assert!(push_enabled(Some(&relay_only), &untrusted), "listed in push.json: on");
+        assert!(!push_enabled(Some(&relay_only), &json!({ "d1": { "token": "ab" } })), "relay_hosts alone is not APNs");
+        // Team and topic but no key: every Direct send would fail "no APNs key", so not a sender.
+        let plain = json!({ "d1": { "token": "ab" } });
+        for keyless in [r#"{"team": "T", "topic": "t"}"#, r#"{"team": "T", "topic": "t", "keys": {}}"#] {
+            let keyless: Config = serde_json::from_str(keyless).unwrap();
+            assert!(!keyless.has_apns());
+            assert!(!push_enabled(Some(&keyless), &plain), "{keyless:?}");
+            assert_eq!(route(&plain, Some(&keyless)), Err(NO_ROUTE.into()), "no Direct route without a key");
+        }
+        assert!(push_enabled(Some(&direct_config()), &plain), "with a key: a sender");
+        // Why it matters: an announced `a-mac` that can't deliver would keep `b-mac` from sending;
+        // unannounced, `b-mac` sends.
+        assert!(!sends_activity("b-mac", "d1", &[json!({ "core": "a-mac", "alive_ms": 1_000 })], 1_000));
+        assert!(sends_activity("b-mac", "d1", &[], 1_000));
+    }
+
+    #[test]
+    fn a_push_json_that_starts_on_apns_but_can_t_use_it_says_what_s_missing() {
+        let parse = |s: &str| serde_json::from_str::<Config>(s).unwrap();
+        assert_eq!(parse(r#"{"relay_hosts": ["r.example.dev"]}"#).apns_gap(), None, "relay only, on purpose");
+        assert_eq!(parse("{}").apns_gap(), None);
+        assert_eq!(parse(r#"{"team": "T", "topic": "t", "keys": {"production": {"key_id": "K", "p8": "a.p8"}}}"#).apns_gap(), None, "set up");
+        assert_eq!(parse(r#"{"team": "T", "topic": "t"}"#).apns_gap().as_deref(), Some("push.json has no keys, so pushes don't go straight to APNs (relay only)"));
+        assert_eq!(parse(r#"{"team": "T", "topic": "t", "keys": {}}"#).apns_gap().as_deref(), Some("push.json has no keys, so pushes don't go straight to APNs (relay only)"));
+        assert_eq!(parse(r#"{"team": "T"}"#).apns_gap().as_deref(), Some("push.json has no topic or keys, so pushes don't go straight to APNs (relay only)"));
+        assert_eq!(parse(r#"{"topic": "t"}"#).apns_gap().as_deref(), Some("push.json has no team or keys, so pushes don't go straight to APNs (relay only)"));
+        let keys_only = parse(r#"{"keys": {"production": {"key_id": "K", "p8": "a.p8"}}}"#);
+        assert_eq!(keys_only.apns_gap().as_deref(), Some("push.json has no team or topic, so pushes don't go straight to APNs (relay only)"));
     }
 
     #[test]
@@ -2050,6 +3134,7 @@ mod tests {
         assert_eq!(relay_outcome(&a(429, None, "")), Outcome::Retry { ms: RELAY_RETRY_DEFAULT_MS });
         assert_eq!(relay_outcome(&a(429, Some("Wed, 21 Oct 2026 07:28:00 GMT"), "")), Outcome::Retry { ms: RELAY_RETRY_DEFAULT_MS });
         assert_eq!(relay_outcome(&a(409, None, r#"{"error":"no_activity"}"#)), Outcome::NoActivity);
+        assert_eq!(relay_outcome(&a(409, None, r#"{"error":"summed_elsewhere"}"#)), Outcome::SummedElsewhere, "unsummed totals to a phone other Macs sum: not dead, not a failure");
         let gap = Outcome::Retry { ms: ACTIVITY_GAP_MS };
         assert_eq!(relay_outcome(&a(503, None, "")), gap);
         assert_eq!(relay_outcome(&a(502, None, r#"{"apns":503,"reason":"ServiceUnavailable"}"#)), gap);
@@ -2057,6 +3142,25 @@ mod tests {
         assert_eq!(relay_outcome(&a(400, None, r#"{"apns":400,"reason":"DeviceTokenNotForTopic"}"#)), Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS });
         assert_eq!(relay_outcome(&a(400, None, r#"{"error":"bad_request"}"#)), gap);
         assert_eq!(relay_outcome(&Err("curl: (28) timed out".into())), gap, "no answer");
+    }
+
+    #[test]
+    fn relay_answers_to_a_mac_s_own_counts_fall_back_or_wait_inside_the_relay_s_10_minutes() {
+        let a = |status: u16, retry_after: Option<&str>, body: &str| Ok(RelayAnswer { status, retry_after: retry_after.map(str::to_owned), body: body.to_owned() });
+        assert_eq!(summed_outcome(&a(200, None, r#"{"summed":true}"#)), Outcome::Delivered);
+        assert_eq!(summed_outcome(&a(400, None, r#"{"error":"bad_request","message":"unknown key scope"}"#)), Outcome::Unsummed, "a relay from before summing");
+        assert_eq!(summed_outcome(&a(400, None, r#"{"error":"bad_request","message":"scope mac needs a per-Mac send token, not the original one"}"#)), Outcome::Unsummed, "the phone's original token");
+        assert_eq!(summed_outcome(&a(400, None, "")), Outcome::Unsummed);
+        assert_eq!(summed_outcome(&a(400, None, r#"{"error":"gone"}"#)), Outcome::Dead);
+        assert_eq!(summed_outcome(&a(410, None, r#"{"error":"gone"}"#)), Outcome::Dead);
+        assert_eq!(summed_outcome(&a(401, None, r#"{"error":"token_expired"}"#)), Outcome::Dead);
+        assert_eq!(summed_outcome(&a(429, Some("42"), "")), Outcome::Retry { ms: 42_000 });
+        assert_eq!(summed_outcome(&a(429, Some("3600"), "")), Outcome::Retry { ms: ACTIVITY_SUMMED_RETRY_MAX_MS }, "never past the relay's 10 minutes");
+        assert!(ACTIVITY_SUMMED_RETRY_MAX_MS + ACTIVITY_HEARTBEAT_MS < 10 * 60 * 1000, "a heartbeat late by the longest wait still lands in time");
+        assert_eq!(summed_outcome(&a(409, None, r#"{"error":"no_activity"}"#)), Outcome::NoActivity);
+        assert_eq!(summed_outcome(&a(409, None, r#"{"error":"summed_elsewhere"}"#)), Outcome::Retry { ms: ACTIVITY_GAP_MS }, "only unsummed totals are refused so");
+        assert_eq!(summed_outcome(&a(503, None, "")), Outcome::Retry { ms: ACTIVITY_GAP_MS });
+        assert_eq!(summed_outcome(&Err("curl: (28) timed out".into())), Outcome::Retry { ms: ACTIVITY_GAP_MS });
     }
 
     #[test]
