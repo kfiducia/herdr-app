@@ -98,8 +98,8 @@ static TOKENS: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(No
 static ACTIVITY: OnceLock<Mutex<(mpsc::Sender<Counts>, Option<Counts>)>> = OnceLock::new();
 
 /// `push.json`. The APNs fields are optional so a Mac that only pushes through a relay can still
-/// list `relay_hosts` alone; it sends straight to APNs only when `team` and `topic` are set
-/// (`has_apns`).
+/// list `relay_hosts` alone; it sends straight to APNs only when `team`, `topic` and at least one
+/// key are set (`has_apns`).
 #[derive(serde::Deserialize, Clone, Debug, PartialEq)]
 struct Config {
     #[serde(default)]
@@ -123,7 +123,7 @@ struct KeyConfig {
 impl Config {
     /// Whether this `push.json` sets up APNs (not only `relay_hosts`).
     fn has_apns(&self) -> bool {
-        !self.team.is_empty() && !self.topic.is_empty()
+        !self.team.is_empty() && !self.topic.is_empty() && !self.keys.is_empty()
     }
 
     /// Why a `push.json` that starts on APNs (keys, team or topic) still can't send to it, naming
@@ -132,7 +132,7 @@ impl Config {
         if self.has_apns() || (self.team.is_empty() && self.topic.is_empty() && self.keys.is_empty()) {
             return None;
         }
-        let missing: Vec<&str> = [("team", self.team.is_empty()), ("topic", self.topic.is_empty())].into_iter().filter_map(|(f, m)| m.then_some(f)).collect();
+        let missing: Vec<&str> = [("team", self.team.is_empty()), ("topic", self.topic.is_empty()), ("keys", self.keys.is_empty())].into_iter().filter_map(|(f, m)| m.then_some(f)).collect();
         Some(format!("push.json has no {}, so pushes don't go straight to APNs (relay only)", missing.join(" or ")))
     }
 }
@@ -1979,7 +1979,8 @@ mod tests {
     }
 
     fn direct_config() -> Config {
-        Config { team: "T".into(), topic: "com.example.herdr".into(), keys: HashMap::new(), relay_hosts: vec!["relay.example.dev".into()] }
+        let keys = HashMap::from([("production".to_owned(), KeyConfig { key_id: "K".into(), p8: "AuthKey_K.p8".into() })]);
+        Config { team: "T".into(), topic: "com.example.herdr".into(), keys, relay_hosts: vec!["relay.example.dev".into()] }
     }
 
     const SEND_TOKEN: &str = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde";
@@ -2128,7 +2129,7 @@ mod tests {
         let e = route(&other, Some(&config)).unwrap_err();
         assert!(e.contains("kelpie-push.someone.workers.dev") && e.contains("relay_hosts"), "{e}");
         assert_eq!(route(&json!({ "token": "abcd" }), Some(&config)), Err(NO_ROUTE.into()), "no APNs keys: no Direct route");
-        let full: Config = serde_json::from_str(r#"{"team": "T", "topic": "t", "keys": {}}"#).unwrap();
+        let full: Config = serde_json::from_str(r#"{"team": "T", "topic": "t", "keys": {"production": {"key_id": "K", "p8": "a.p8"}}}"#).unwrap();
         assert!(full.has_apns() && full.relay_hosts.is_empty(), "an APNs-only push.json, as before");
     }
 
@@ -2155,6 +2156,15 @@ mod tests {
         let relay_only: Config = serde_json::from_str(r#"{"relay_hosts": ["kelpie-push.someone.workers.dev"]}"#).unwrap();
         assert!(push_enabled(Some(&relay_only), &untrusted), "listed in push.json: on");
         assert!(!push_enabled(Some(&relay_only), &json!({ "d1": { "token": "ab" } })), "relay_hosts alone is not APNs");
+        // Team and topic but no key: every Direct send would fail "no APNs key", so not a sender.
+        let plain = json!({ "d1": { "token": "ab" } });
+        for keyless in [r#"{"team": "T", "topic": "t"}"#, r#"{"team": "T", "topic": "t", "keys": {}}"#] {
+            let keyless: Config = serde_json::from_str(keyless).unwrap();
+            assert!(!keyless.has_apns());
+            assert!(!push_enabled(Some(&keyless), &plain), "{keyless:?}");
+            assert_eq!(route(&plain, Some(&keyless)), Err(NO_ROUTE.into()), "no Direct route without a key");
+        }
+        assert!(push_enabled(Some(&direct_config()), &plain), "with a key: a sender");
         // Why it matters: an announced `a-mac` that can't deliver would keep `b-mac` from sending;
         // unannounced, `b-mac` sends.
         assert!(!sends_activity("b-mac", &[json!({ "core": "a-mac", "alive_ms": 1_000 })], 1_000));
@@ -2166,9 +2176,11 @@ mod tests {
         let parse = |s: &str| serde_json::from_str::<Config>(s).unwrap();
         assert_eq!(parse(r#"{"relay_hosts": ["r.example.dev"]}"#).apns_gap(), None, "relay only, on purpose");
         assert_eq!(parse("{}").apns_gap(), None);
-        assert_eq!(parse(r#"{"team": "T", "topic": "t"}"#).apns_gap(), None, "set up");
-        assert_eq!(parse(r#"{"team": "T"}"#).apns_gap().as_deref(), Some("push.json has no topic, so pushes don't go straight to APNs (relay only)"));
-        assert_eq!(parse(r#"{"topic": "t"}"#).apns_gap().as_deref(), Some("push.json has no team, so pushes don't go straight to APNs (relay only)"));
+        assert_eq!(parse(r#"{"team": "T", "topic": "t", "keys": {"production": {"key_id": "K", "p8": "a.p8"}}}"#).apns_gap(), None, "set up");
+        assert_eq!(parse(r#"{"team": "T", "topic": "t"}"#).apns_gap().as_deref(), Some("push.json has no keys, so pushes don't go straight to APNs (relay only)"));
+        assert_eq!(parse(r#"{"team": "T", "topic": "t", "keys": {}}"#).apns_gap().as_deref(), Some("push.json has no keys, so pushes don't go straight to APNs (relay only)"));
+        assert_eq!(parse(r#"{"team": "T"}"#).apns_gap().as_deref(), Some("push.json has no topic or keys, so pushes don't go straight to APNs (relay only)"));
+        assert_eq!(parse(r#"{"topic": "t"}"#).apns_gap().as_deref(), Some("push.json has no team or keys, so pushes don't go straight to APNs (relay only)"));
         let keys_only = parse(r#"{"keys": {"production": {"key_id": "K", "p8": "a.p8"}}}"#);
         assert_eq!(keys_only.apns_gap().as_deref(), Some("push.json has no team or topic, so pushes don't go straight to APNs (relay only)"));
     }
