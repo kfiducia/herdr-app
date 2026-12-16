@@ -1,6 +1,7 @@
 // Windows: a window app, but tests inherit Cargo's console for their child processes.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod alert;
 mod badge;
 mod status_item;
 mod bench;
@@ -236,6 +237,7 @@ fn main() {
     // `herdr://terminal/<address>` and `herdr://space/<id>`: notifications and other apps link here.
     app.on_open_urls(system_notify::open_urls);
     app.run(move |cx| {
+            cx.set_app_identity("dev.herdr.app", "Herdr");
             let fonts = settings::BUNDLED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
             if let Err(e) = cx.text_system().add_fonts(fonts) {
                 tracing::warn!("bundled fonts not loaded: {e:#}");
@@ -270,7 +272,8 @@ fn main() {
             .detach();
             #[cfg(target_os = "macos")]
             macos::init(cx);
-            system_notify::init(cx);
+            // The one click handler (gpui keeps the last registered): Herdr's alerts, mods' own.
+            window::follow_notification_clicks(cx);
             if fresh {
                 let width = cx.primary_display().map(|d| f32::from(d.bounds().size.width));
                 let zoom = settings::first_zoom(width);

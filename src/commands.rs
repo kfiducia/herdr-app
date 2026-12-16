@@ -93,7 +93,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("mod.open", &[req("name")], "Toggle a mod as the overlay its mod.json describes; calling again closes it."),
     cmd("overlay.close", &[opt("id")], "Close an overlay (default: the top dialog or popup)."),
     cmd("notification.show", &[req("title"), opt("body"), opt("level"), opt("icon"), opt("timeout"), opt("action"), opt("system"), opt("sound")],
-        "Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: \"done\" or \"blocked\"; default \"blocked\" for level error or warning, else \"done\"; false for none; off when settings turn sounds off, in quiet hours, or on a Mac that isn't the one used last) and, while Herdr is behind other apps, a system notification (system false: the toast only). level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id."),
+        "Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: \"done\" or \"blocked\"; default \"blocked\" for level error or warning, else \"done\"; false for none; off when settings turn sounds off, in quiet hours, or on a Mac that isn't the one used last) and, while Herdr is behind other apps, a system notification (system false: the toast only); with Settings > Alerts on System, the system notification instead of the toast. level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id."),
     // The app.
     cmd("app.help", &[], "Toggle the keys dialog."),
     cmd("app.welcome", &[], "Show the welcome again."),
@@ -103,6 +103,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.settings", &[opt("section")], "Open Settings. Sections are look, machines, alerts, updates, privacy, and keyboard (macOS only)."),
     cmd("app.check_updates", &[], "Look for a newer Herdr and herdr-core now, even when automatic checks are off."),
     cmd("app.download_update", &[], "Download an available Herdr update and stage it for restart."),
+    cmd("app.test_notification", &[], "Send a test system notification now (macOS asks for permission the first time)."),
     cmd("app.update_core", &[], "Update herdr-core to its latest release of this generation; terminals keep running."),
     cmd("app.reset", &[], "The escape hatch: set the shown layout and keys aside, back to the default screen."),
     cmd("app.theme", &[req("name")], "Use a theme (a preset or themes/<name>.json)."),

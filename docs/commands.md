@@ -534,7 +534,7 @@ Close an overlay (default: the top dialog or popup).
 
 ## `notification.show`
 
-Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: "done" or "blocked"; default "blocked" for level error or warning, else "done"; false for none; off when settings turn sounds off, in quiet hours, or on a Mac that isn't the one used last) and, while Herdr is behind other apps, a system notification (system false: the toast only). level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id.
+Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: "done" or "blocked"; default "blocked" for level error or warning, else "done"; false for none; off when settings turn sounds off, in quiet hours, or on a Mac that isn't the one used last) and, while Herdr is behind other apps, a system notification (system false: the toast only); with Settings > Alerts on System, the system notification instead of the toast. level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id.
 
 | Argument | Required |
 |---|---|
@@ -597,6 +597,12 @@ No arguments.
 ## `app.download_update`
 
 Download an available Herdr update and stage it for restart.
+
+No arguments.
+
+## `app.test_notification`
+
+Send a test system notification now (macOS asks for permission the first time).
 
 No arguments.
 
