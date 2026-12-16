@@ -287,7 +287,7 @@ impl AppWindow {
 
     /// `window.new {space?, name?, folder?}`: an existing space in a window of
     /// its own, else a new space (as space.new) in a new window.
-    pub(super) fn window_new(&mut self, a: &Value, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn window_new(&mut self, a: &Value, cx: &mut Context<Self>) {
         if self.extras.main.is_none() {
             return self.fail("no main window to open windows from");
         }
@@ -305,15 +305,22 @@ impl AppWindow {
                 }
                 id
             }
-            None => {
-                let machine = self.model.active_space().and_then(|s| s.machine.clone());
-                let made = self.new_space(Self::arg(a, "name").unwrap_or_default(), Self::owned(a, "folder"), None, None, None, machine, false, window);
-                match made {
-                    Ok(v) => v["space"].as_str().unwrap_or_default().to_owned(),
-                    Err(e) => return self.fail(e),
-                }
-            }
+            // A new space starts its terminal off the UI thread (`prepare_launch`), then
+            // opens here through `window_for_new_space`.
+            None => return self.fail("window.new without space starts a new space: run it as a command"),
         };
+        let id = self.open_window_for(space.clone(), cx);
+        self.answer(Ok(json!({ "window": id, "space": space })));
+    }
+
+    /// `window.new` for a space its launch just made: the reply of `space.new` becomes `{window, space}`.
+    pub(super) fn window_for_new_space(&mut self, made: &Value, cx: &mut Context<Self>) -> Value {
+        let space = made["space"].as_str().unwrap_or_default().to_owned();
+        let id = self.open_window_for(space.clone(), cx);
+        json!({ "window": id, "space": space })
+    }
+
+    fn open_window_for(&mut self, space: String, cx: &mut Context<Self>) -> String {
         let id = next_id(self.extras.list.iter().map(|e| e.id.as_str()).chain(self.extras.waiting.iter().chain(&self.extras.failed).map(|s| s.id.as_str())));
         if let Some(acting) = &self.extras.acting
             && acting.main_active.as_deref() == Some(space.as_str())
@@ -321,9 +328,9 @@ impl AppWindow {
             // Taken from the main window: it shows another one when the command ends.
             self.extras.acting.as_mut().unwrap().main_active = None;
         }
-        self.open_extra(id.clone(), space.clone(), None, true, cx);
+        self.open_extra(id.clone(), space, None, true, cx);
         self.extras.save(false, cx);
-        self.answer(Ok(json!({ "window": id, "space": space })));
+        id
     }
 
     /// `window.close {window?}`: an extra window (default: the one the key was
@@ -473,6 +480,13 @@ impl AppWindow {
                 }
             }
         }
+    }
+
+    /// Whether any Herdr window has the keyboard: `window` (the main one, or an extra running a
+    /// command through `act_for`), the main window, or an extra. A window being updated can't be
+    /// asked through its handle, so `window` is asked directly.
+    pub(super) fn herdr_in_front(&self, window: &Window, cx: &mut App) -> bool {
+        window.is_window_active() || self.extras.main.is_some_and(|h| h.is_active(cx).unwrap_or(false)) || self.extra_active(cx)
     }
 
     /// Whether an extra window has the keyboard (the person is looking at it).

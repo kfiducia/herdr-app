@@ -89,9 +89,9 @@ struct Shared {
     /// capped (`Tracker`).
     phones: HashMap<String, u64>,
     tracker: Tracker,
-    /// Machine -> the `last_input_ms` its Mac wrote to `herdr-app-presence`, for the machines
-    /// this core reaches whose Mac rings (read with the phones').
-    macs: HashMap<String, u64>,
+    /// Machine -> the `last_input_ms` its Mac wrote to `herdr-app-presence` and whether that
+    /// Mac rings, for the machines this core reaches (read with the phones').
+    macs: HashMap<String, MacInput>,
     /// A phone is registered: it gets the push once every Mac has sat idle.
     phone: bool,
     /// A document changed: read the phones' again soon.
@@ -193,8 +193,27 @@ fn is_reading(phones: &HashMap<String, u64>, addr: &str, now: u64) -> bool {
 /// a phone registered, one that sat idle 10 minutes stays quiet: the phone gets the push then
 /// (`push.rs`). Without one, the Mac used last rings however long ago that was.
 pub fn rings_here() -> bool {
-    let (others, phone): (Vec<u64>, bool) = with(|s| (s.macs.values().copied().collect(), s.phone));
+    let (others, phone): (Vec<u64>, bool) = with(|s| (s.macs.values().filter(|m| m.rings).map(|m| m.ms).collect(), s.phone));
     rings(crate::push::last_input_ms(), &others, phone, crate::push::now_ms())
+}
+
+/// Whether this is the Mac the person used last: its input is at least as recent as every other
+/// Mac running Herdr that this core reaches, whatever their sounds (`rings_here` counts only Macs
+/// that ring) and however long ago. System notifications go only here (system_notify.rs), so
+/// exactly one Mac posts them even when every Mac sits idle. With no other Mac known, or where
+/// input time can't be told (not macOS), this Mac counts: better twice than nowhere.
+pub fn used_last_here() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = tests::USED_LAST.with(std::cell::Cell::get) {
+        return forced;
+    }
+    let others: Vec<u64> = with(|s| s.macs.values().map(|m| m.ms).collect());
+    used_last(crate::push::last_input_ms(), &others)
+}
+
+fn used_last(mine: Option<u64>, others: &[u64]) -> bool {
+    let Some(mine) = mine else { return true };
+    others.iter().all(|&t| t <= mine)
 }
 
 /// `mine`: this Mac's last input; None where it can't be told (not macOS): rings as before.
@@ -439,10 +458,10 @@ fn other_machines(core: &Core) -> Vec<String> {
     names.filter_map(|m| m.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != own).map(str::to_owned)).collect()
 }
 
-/// Each other ringing Mac's last input, from its `herdr-app-presence`. A machine with none (no
-/// Herdr app, not a Mac) or whose Mac doesn't ring is left out: it can't silence this one. One
-/// that doesn't answer in time keeps what `was` read last, so a slow link doesn't flip the ring.
-fn read_macs(core: &Core, others: &[String], was: &HashMap<String, u64>) -> HashMap<String, u64> {
+/// Each other Mac's last input, from its `herdr-app-presence`. A machine with none (no Herdr
+/// app, not a Mac) is left out: it can't silence this one. One that doesn't answer in time keeps
+/// what `was` read last, so a slow link doesn't flip the ring.
+fn read_macs(core: &Core, others: &[String], was: &HashMap<String, MacInput>) -> HashMap<String, MacInput> {
     let mut macs = HashMap::new();
     for name in others {
         let t = match core.call_timeout("doc.get", json!({ "name": APP_DOC, "on": name }), READ_WAIT) {
@@ -456,13 +475,18 @@ fn read_macs(core: &Core, others: &[String], was: &HashMap<String, u64>) -> Hash
     macs
 }
 
-/// A Mac's last input from its `herdr-app-presence` value, if it rings. An app from before
-/// `rings` was written rings everywhere, so its absence counts as ringing.
-fn mac_input(doc: &Value) -> Option<u64> {
-    if doc.get("rings").and_then(Value::as_bool) == Some(false) {
-        return None;
-    }
-    doc.get("last_input_ms").and_then(Value::as_u64)
+/// Another Mac's last input and whether it rings (sounds on, outside quiet hours).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MacInput {
+    ms: u64,
+    rings: bool,
+}
+
+/// A Mac's last input from its `herdr-app-presence` value. An app from before `rings` was
+/// written rings everywhere, so its absence counts as ringing.
+fn mac_input(doc: &Value) -> Option<MacInput> {
+    let ms = doc.get("last_input_ms").and_then(Value::as_u64)?;
+    Some(MacInput { ms, rings: doc.get("rings").and_then(Value::as_bool) != Some(false) })
 }
 
 /// Every phone's open terminal, from this core's document and each machine's it reaches.
@@ -487,8 +511,17 @@ fn read_phones(core: &Core, others: &[String]) -> HashMap<String, u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Tests that post notifications say whether this is the Mac used last, not the real input clock.
+        pub(crate) static USED_LAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn set_used_last(used_last: Option<bool>) {
+        USED_LAST.with(|c| c.set(used_last));
+    }
 
     fn addrs(readings: &[Reading]) -> HashMap<String, u64> {
         readings.iter().map(|r| (r.addr.clone(), r.until)).collect()
@@ -574,10 +607,22 @@ mod tests {
     }
 
     #[test]
+    fn system_notifications_go_to_the_mac_used_last_however_long_ago() {
+        let (now, min) = (1_000 * 60_000, 60_000);
+        assert!(used_last(Some(now - 5_000), &[]), "no other Mac known: this one");
+        assert!(used_last(Some(now - 5_000), &[now - min]), "used after the other");
+        assert!(!used_last(Some(now - min), &[now - 5_000]), "another Mac was used since");
+        assert!(used_last(Some(now - 300 * min), &[now - 600 * min]), "everyone away: the one used last still posts");
+        assert!(used_last(Some(now - min), &[now - min]), "a tie posts on both: better twice than nowhere");
+        assert!(used_last(None, &[now]), "input time unknown (not macOS): as before");
+    }
+
+    #[test]
     fn a_mac_counts_with_its_last_input_only_while_it_rings() {
-        assert_eq!(mac_input(&json!({"last_input_ms": 123, "rings": true})), Some(123));
-        assert_eq!(mac_input(&json!({"last_input_ms": 123})), Some(123), "an older app rings everywhere");
-        assert_eq!(mac_input(&json!({"last_input_ms": 123, "rings": false})), None, "sounds off or quiet hours");
+        let input = |ms, rings| Some(MacInput { ms, rings });
+        assert_eq!(mac_input(&json!({"last_input_ms": 123, "rings": true})), input(123, true));
+        assert_eq!(mac_input(&json!({"last_input_ms": 123})), input(123, true), "an older app rings everywhere");
+        assert_eq!(mac_input(&json!({"last_input_ms": 123, "rings": false})), input(123, false), "sounds off or quiet hours: still in use");
         assert_eq!(mac_input(&json!({"rings": true})), None, "no input clock: can't silence anyone");
         assert_eq!(mac_input(&Value::Null), None);
     }
@@ -585,7 +630,7 @@ mod tests {
     #[test]
     fn other_macs_input_is_read_from_their_presence_and_fails_open() {
         let (core, sent) = crate::hc::recording();
-        let was = HashMap::from([("studio".to_owned(), 7u64)]);
+        let was = HashMap::from([("studio".to_owned(), MacInput { ms: 7, rings: true })]);
         assert!(read_macs(&core, &["studio".into()], &was).is_empty(), "no input in its document: can't silence this Mac");
         assert_eq!(sent.lock().unwrap()[0]["params"], json!({"name": APP_DOC, "on": "studio"}));
         assert!(read_macs(&crate::hc::offline(), &["studio".into()], &HashMap::new()).is_empty());

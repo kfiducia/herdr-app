@@ -42,6 +42,21 @@ fn extra_windows(app_cx: &mut gpui::TestAppContext) {
 
     // Keys there act on its space: the next tab is b's, the main window keeps c.
     let mut extra_cx = gpui::VisualTestContext::from_window(extra.into(), app_cx);
+
+    // Herdr is in front when any of its windows is, asked from either one: an extra window's
+    // commands run in the main window with the extra's Window.
+    let main = view.read_with(&extra_cx, |this, _| this.extras.main.unwrap());
+    let in_front_from_extra = |cx: &mut gpui::VisualTestContext| extra.update(cx, |_, window, cx| view.update(cx, |this, cx| this.herdr_in_front(window, cx))).unwrap();
+    let in_front_from_main = |cx: &mut gpui::VisualTestContext| main.update(cx, |this, window, cx| this.herdr_in_front(window, cx)).unwrap();
+    extra.update(&mut extra_cx, |_, window, _| window.activate_window()).unwrap();
+    extra_cx.run_until_parked();
+    assert!(in_front_from_main(&mut extra_cx) && in_front_from_extra(&mut extra_cx));
+    extra_cx.deactivate_window();
+    assert!(!in_front_from_main(&mut extra_cx) && !in_front_from_extra(&mut extra_cx));
+    main.update(&mut extra_cx, |_, window, _| window.activate_window()).unwrap();
+    extra_cx.run_until_parked();
+    assert!(in_front_from_extra(&mut extra_cx), "the main window in front counts from an extra window");
+    assert!(in_front_from_main(&mut extra_cx));
     extra.update(&mut extra_cx, |this, window, cx| this.forward("tab.next", json!({}), window, cx)).unwrap();
     view.read_with(&extra_cx, |this, _| {
         assert_eq!(this.model.space("b").unwrap().active.as_deref(), Some("b2"));
@@ -126,4 +141,45 @@ fn extra_windows_restore(app_cx: &mut gpui::TestAppContext) {
     let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(crate::mods::app_dir().join("windows.json")).unwrap()).unwrap();
     let ids: Vec<&str> = saved.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["w2", "w4"]);
+}
+
+#[test]
+fn a_new_window_with_a_new_space_starts_its_terminal_off_the_ui_thread() {
+    in_own_process("extra_window_new_space");
+}
+
+/// `window.new` without a space makes one as space.new does (its terminal starting
+/// off the UI thread), then opens it in a window of its own and answers {window, space}.
+#[gpui::test]
+fn extra_window_new_space(app_cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("extra_window_new_space") { return; }
+    let (view, cx) = open_window(app_cx, "probe", "export default () => null;", json!({
+        "id": "root", "type": "column", "titlebar": "none",
+        "children": [{ "id": "body", "type": "block", "content": { "tab": "active" } }]
+    }));
+    let core = crate::hc::with_test_rpc(|request| {
+        if request["method"] != "terminal.run" { return Some(Ok(json!({}))); }
+        Some(Ok(json!({ "address": "term-new" })))
+    });
+    let reply = view.update_in(cx, |this, window, cx| {
+        this.core = core;
+        this.model.add_space("a", "a", "/", super::Tab::new("a1", "", "pa1", "term-a1"));
+        this.documents.entry(String::new()).or_default().available = true;
+        this.sync(window, cx);
+        let (reply, result) = std::sync::mpsc::channel();
+        this.handle(super::Request::Control { cmd: json!({ "do": "window.new", "args": { "name": "fresh" } }), reply }, window, cx);
+        assert!(matches!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "the window doesn't wait for the core");
+        result
+    });
+    cx.run_until_parked();
+    let reply = reply.try_recv().unwrap();
+    let space = reply["space"].as_str().unwrap().to_owned();
+    assert_eq!(reply, json!({ "window": "w2", "space": space }));
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.model.space(&space).unwrap().name, "fresh");
+        assert_eq!(this.model.active.as_deref(), Some("a"), "the main window keeps its space");
+        assert_eq!(this.window_of_space(&space).as_deref(), Some("w2"));
+        assert_eq!(this.model.pane_of("term-new").and_then(|p| this.model.space_of(&p).map(|s| s.id.clone())), Some(space.clone()));
+    });
 }

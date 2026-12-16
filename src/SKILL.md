@@ -29,7 +29,9 @@ it stays dismissed until the error changes or the update recovers.
 
 ## Show something when asked
 
-New spaces and tabs are shown immediately: only create them when asked.
+New spaces and tabs are shown immediately unless the person moves elsewhere
+while the launch starts (use the returned IDs rather than assuming focus): only
+create them when asked.
 To start one the person will look at later without moving them there, pass
 `--focus false`:
 
@@ -94,6 +96,10 @@ Use `commands` to confirm the command's exact shape:
 herdr-app do pane.split '{"direction":"right","pane":"p12"}'
 ```
 
+`app.settings {section?}` opens or raises the movable Settings window. With a
+section, it selects that page. Escape backs out of the current picker, edit,
+or device page before it closes Settings.
+
 `pane.swap {pane?, direction | target}` trades the places of `pane` (default:
 the focused one) and its neighbor in a direction, or `target`, another pane of
 the same tab. Give `direction` or `target`, not both. Focus stays with the same pane:
@@ -144,8 +150,9 @@ Clicking the terminal while the bar is open puts typing, including Escape, back 
 
 To tell the person something that isn't an agent's turn ending (a review is
 ready, a job failed), post a notification. It shows as Herdr's own alerts do:
-a toast, the attention sound per their settings, a system notification while
-Herdr is behind other apps, and a push to their phone when nobody is at any Mac.
+a toast, the attention sound per their settings, a system notification on the
+Mac they used last while Herdr is behind other apps (with Settings > Alerts on
+System: instead of the toast there), and a push to their phone when nobody is at any Mac.
 `action` runs when it's clicked; `sound: false` keeps it quiet:
 
 ```sh
@@ -197,6 +204,9 @@ set). It is the installed guide to settings, layouts, commands and mods.
 Read the generated `.d.ts` files beside it for full API details; do not edit
 those files or the generated guide. The app rewrites them on start.
 
+- Settings > Alerts chooses In-app or System delivery for app and agent
+  notifications (`notifications` in settings.json). Use
+  `herdr-app do app.test_notification` to send a test system notification.
 - `terminal_line_height` (default 1, 0.8..2) adjusts terminal rows;
   `terminal_cell_width` (default 1, 0.8..2) adjusts terminal columns;
   `terminal_scroll_speed` (default 1, 0.1..5) adjusts wheel and trackpad

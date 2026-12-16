@@ -1,61 +1,87 @@
-//! Notifications that reach the person when Herdr is behind other apps.
+//! Herdr's own alerts in the system's notifications, and `herdr://` links.
 //!
-//! A toast whose notification says `"system": true` is also posted to the
-//! system's notification center when the window isn't in front and someone is
-//! using this computer. Clicking it brings Herdr forward and runs the toast's
-//! action, as clicking the toast does. `herdr://` links go to a terminal or a
-//! space the same way, from anywhere that opens a link.
+//! Settings > Alerts picks the delivery (`notifications` in settings.json):
+//! - `in_app` (default): a toast in Herdr's corner. One whose notification says
+//!   `"system": true` (an agent that needs you, `notification.show`) is also
+//!   posted to the system's notifications while no Herdr window is in front.
+//! - `system`: every toast goes to the system's notifications instead (`"system":
+//!   false` keeps one in the corner).
+//!
+//! Either way the system's notifications are used only on the Mac the person used
+//! last (`presence::used_last_here`, however long ago), so exactly one Mac has
+//! them even while the person is away; every other Mac shows the corner toast,
+//! as `in_app` does there.
+//!
+//! Either way one alert is posted at most once, under its `tag` (`agent:<address>`),
+//! so a newer alert about the same agent replaces the older one, going to the
+//! agent takes it back, and a click on one from before a restart still finds
+//! its agent. Phones get their push here too (push.rs decides). Clicking runs
+//! the toast's action, as clicking the toast does; `herdr://` links go to a
+//! terminal or a space the same way, from anywhere that opens a link. Mods'
+//! own `systemNotify` notifications are alert.rs's.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::VecDeque;
+use std::sync::{LazyLock, Mutex};
 
 use gpui::{App, SharedString, SystemNotification};
 use serde_json::{Value, json};
 
 use crate::mods::{self, Request};
+use crate::settings::NotificationDelivery;
 
-/// Input on this computer more recently than this: the person is here.
-/// Every computer running Herdr sees the same agents; only the one being used
-/// should ring.
-const PRESENT_SECS: f64 = 10.0 * 60.0;
+/// Notifications still remembered (their click runs an action): the platform
+/// only reports clicks, so the oldest beyond this are taken down.
+const KEPT: usize = 256;
+
+/// Untagged toasts are posted as `<this run>/<overlay>`: overlay ids start over
+/// each run, so a click on an older run's never runs a newer toast's action.
+static RUN: LazyLock<String> = LazyLock::new(|| {
+    format!("herdr-app/{:x}/", std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos())
+});
+
+struct Posted {
+    tag: String,
+    overlay: String,
+    action: Value,
+    /// Posted instead of a toast (System delivery): closing the overlay takes it down.
+    instead: bool,
+}
 
 thread_local! {
-    /// The action of each notification still posted, by its tag.
-    static POSTED: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
+    /// What is posted now, oldest first.
+    static POSTED: RefCell<VecDeque<Posted>> = const { RefCell::new(VecDeque::new()) };
 }
 
-/// Links opened before the app could take commands, run once it can.
+/// Links and clicks that came before the app could take commands, run once it can.
 static WAITING: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
-pub fn init(cx: &mut App) {
-    cx.on_system_notification_response(|response, cx| {
-        let tag = response.tag.to_string();
-        // One posted before Herdr last started (it restarted, or updated) is no
-        // longer remembered: its tag still names the terminal it's about.
-        let action = POSTED.with(|p| p.borrow_mut().remove(&tag)).or_else(|| remembered(&tag));
-        cx.activate(true);
-        if let Some(action) = action {
-            run(&action);
-        }
-    });
+/// Where a toast goes: the corner, the system's notifications, or both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Toast,
+    ToastAndSystem,
+    System,
 }
 
-/// Runs the links that opened the app, once it takes commands (`mods::install_policy`).
-pub fn replay_waiting() {
-    let waiting = std::mem::take(&mut *WAITING.lock().unwrap_or_else(|e| e.into_inner()));
-    waiting.iter().for_each(run);
+/// `note` is a toast's notification. `herdr_active`: a Herdr window is in front. `in_use`:
+/// this is the Mac the person used last (`presence::used_last_here`); every Herdr sees the same
+/// agents, and only that one posts to the system.
+pub fn delivery(note: &Value, chosen: NotificationDelivery, herdr_active: bool, in_use: bool) -> Delivery {
+    let system = note.get("system").and_then(Value::as_bool);
+    let titled = note.get("title").and_then(Value::as_str).is_some_and(|t| !t.is_empty());
+    if !titled || !in_use {
+        return Delivery::Toast;
+    }
+    match chosen {
+        NotificationDelivery::System if system != Some(false) => Delivery::System,
+        NotificationDelivery::InApp if system == Some(true) && !herdr_active => Delivery::ToastAndSystem,
+        _ => Delivery::Toast,
+    }
 }
 
-/// The action a tag Herdr gives (`agent:<address>`, Fleet's `ask:<address>`) stands for.
-fn remembered(tag: &str) -> Option<Value> {
-    let terminal = tag.strip_prefix("agent:").or_else(|| tag.strip_prefix("ask:")).filter(|t| !t.is_empty())?;
-    Some(json!({ "name": "agent.focus", "args": { "terminal": terminal } }))
-}
-
-/// Posts `note` (a toast's notification) to the system when it asks for that,
-/// the window isn't in front and the person is at this computer.
-pub fn post(note: &Value, overlay: &str, window_active: bool, cx: &App) {
+/// Where a toast about to show goes, after giving phones their push (both deliveries).
+pub fn route(note: &Value, chosen: NotificationDelivery, herdr_active: bool) -> Delivery {
     // Phones get it when nobody is at any Mac (push.rs decides, and only for this core's agents;
     // a `notification.show` note goes as a note, whoever it's about).
     if note.get("note").and_then(Value::as_bool) == Some(true) {
@@ -63,28 +89,94 @@ pub fn post(note: &Value, overlay: &str, window_active: bool, cx: &App) {
     } else {
         crate::push::on_toast(note);
     }
-    if window_active || note.get("system").and_then(Value::as_bool) != Some(true) || !present() {
-        return;
-    }
+    delivery(note, chosen, herdr_active, crate::presence::used_last_here())
+}
+
+/// The tag a toast is posted under: its own (`agent:<address>`), else this run's overlay id.
+fn tag_for(note: &Value, overlay: &str) -> String {
+    note.get("tag").and_then(Value::as_str).filter(|t| !t.is_empty()).map_or_else(|| format!("{}{overlay}", *RUN), str::to_owned)
+}
+
+/// Posts toast `overlay`'s notification to the system. `instead`: there is no toast.
+pub fn post(note: &Value, overlay: &str, instead: bool, cx: &App) {
     let text = |k: &str| note.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
-    let title = text("title");
-    if title.is_empty() {
-        return;
+    let tag = tag_for(note, overlay);
+    let action = note.get("action").filter(|a| a.get("name").and_then(Value::as_str).is_some()).cloned().unwrap_or(Value::Null);
+    let dropped = remember(Posted { tag: tag.clone(), overlay: overlay.to_owned(), action, instead });
+    for old in dropped {
+        cx.dismiss_system_notification(&old).detach();
     }
-    let tag = Some(text("tag")).filter(|t| !t.is_empty()).unwrap_or_else(|| overlay.to_owned());
-    POSTED.with(|p| {
-        let mut p = p.borrow_mut();
-        match note.get("action").filter(|a| a.get("name").and_then(Value::as_str).is_some()) {
-            Some(action) => p.insert(tag.clone(), action.clone()),
-            None => p.remove(&tag),
-        };
-    });
     cx.show_system_notification(SystemNotification {
         tag: SharedString::from(tag),
-        title: title.into(),
+        title: text("title").into(),
         body: text("body").into(),
         actions: Vec::new(),
     });
+}
+
+/// Keeps `posted`, replacing one with the same tag. Returns the tags let go of for room.
+fn remember(posted: Posted) -> Vec<String> {
+    POSTED.with_borrow_mut(|p| {
+        p.retain(|old| old.tag != posted.tag);
+        let mut dropped = Vec::new();
+        while p.len() >= KEPT {
+            dropped.extend(p.pop_front().map(|old| old.tag));
+        }
+        p.push_back(posted);
+        dropped
+    })
+}
+
+/// A click on one of Herdr's notifications: the action it runs, also for one
+/// from before Herdr last started (restarted, or updated), whose tag still names
+/// the terminal it's about. None: not Herdr's, or nothing to run.
+pub fn clicked(tag: &str) -> Option<Value> {
+    let posted = POSTED.with_borrow_mut(|p| {
+        let i = p.iter().position(|old| old.tag == tag)?;
+        p.remove(i).map(|old| old.action)
+    });
+    match posted {
+        Some(action) => Some(action).filter(|a| !a.is_null()),
+        None => remembered(tag),
+    }
+}
+
+/// Closing toast `overlay` that went to the system instead takes the notification
+/// down. Returns whether it was one.
+pub fn withdraw_overlay(overlay: &str, cx: &App) -> bool {
+    let tag = POSTED.with_borrow_mut(|p| {
+        let i = p.iter().position(|old| old.overlay == overlay && old.instead)?;
+        p.remove(i).map(|old| old.tag)
+    });
+    tag.map(|tag| cx.dismiss_system_notification(&tag).detach()).is_some()
+}
+
+/// Runs the links and clicks that opened the app, once it takes commands (`mods::install_policy`).
+pub fn replay_waiting() {
+    let waiting = std::mem::take(&mut *WAITING.lock().unwrap_or_else(|e| e.into_inner()));
+    waiting.iter().for_each(run);
+}
+
+/// A toast tag a mod gives (`notify`, `openOverlay`) is posted as `mod:<mod>/<tag>`: it replaces
+/// that mod's own toasts only, and can't stand for Herdr's `agent:` alerts or reach another mod's
+/// `systemNotify` clicks (alert.rs). Mod names are folder names, so they hold no `/`.
+pub fn scope_mod_tag(spec: &mut Value, mod_name: &str) {
+    if spec.get("kind").and_then(Value::as_str) != Some("toast") {
+        return;
+    }
+    if let Some(tag) = spec.pointer_mut("/notification/tag")
+        && let Some(own) = tag.as_str().filter(|t| !t.is_empty())
+    {
+        *tag = json!(format!("mod:{mod_name}/{own}"));
+    }
+}
+
+/// The action a tag Herdr gives (`agent:<address>`, a mod's `ask:<address>` as Fleet posts,
+/// scoped to the mod) stands for.
+fn remembered(tag: &str) -> Option<Value> {
+    let tag = tag.strip_prefix("mod:").and_then(|t| t.split_once('/')).map_or(tag, |(_, own)| own);
+    let terminal = tag.strip_prefix("agent:").or_else(|| tag.strip_prefix("ask:")).filter(|t| !t.is_empty())?;
+    Some(json!({ "name": "agent.focus", "args": { "terminal": terminal } }))
 }
 
 /// What `notification.show` posts: the toast's notification and the attention sound to play.
@@ -170,12 +262,9 @@ fn check_action(action: &Value) -> Result<Value, String> {
 
 /// Takes back what was posted about a terminal: the person went to it.
 pub fn seen_terminal(terminal: &str, cx: &App) {
-    let tags: Vec<String> = POSTED.with(|p| {
-        let mut p = p.borrow_mut();
-        let tags: Vec<String> = p.iter().filter(|(_, a)| focuses(a, terminal)).map(|(t, _)| t.clone()).collect();
-        tags.iter().for_each(|t| {
-            p.remove(t);
-        });
+    let tags: Vec<String> = POSTED.with_borrow_mut(|p| {
+        let tags = p.iter().filter(|old| focuses(&old.action, terminal)).map(|old| old.tag.clone()).collect();
+        p.retain(|old| !focuses(&old.action, terminal));
         tags
     });
     for tag in tags {
@@ -188,7 +277,12 @@ fn focuses(action: &Value, terminal: &str) -> bool {
         && action.get("args").and_then(|a| a.get("terminal")).and_then(Value::as_str) == Some(terminal)
 }
 
-fn run(action: &Value) {
+/// Runs a click's or link's action, or keeps it until the app takes commands.
+pub fn run(action: &Value) {
+    if mods::request_sender().is_none() {
+        WAITING.lock().unwrap_or_else(|e| e.into_inner()).push(action.clone());
+        return;
+    }
     let Some(name) = action.get("name").and_then(Value::as_str) else { return };
     let args = action.get("args").cloned().unwrap_or(Value::Null);
     mods::request(Request::Run { name: name.to_owned(), args });
@@ -203,11 +297,7 @@ pub fn open_urls(urls: Vec<String>) {
             tracing::info!("herdr link not understood: {url}");
             continue;
         };
-        if mods::request_sender().is_some() {
-            run(&action);
-        } else {
-            WAITING.lock().unwrap_or_else(|e| e.into_inner()).push(action);
-        }
+        run(&action);
     }
 }
 
@@ -244,23 +334,6 @@ fn decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Whether someone used this computer's keyboard or mouse lately.
-#[cfg(target_os = "macos")]
-fn present() -> bool {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
-    }
-    // kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType.
-    let idle = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
-    idle < PRESENT_SECS
-}
-
-#[cfg(not(target_os = "macos"))]
-fn present() -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +355,8 @@ mod tests {
     fn a_notification_from_before_a_restart_still_goes_to_its_terminal() {
         assert_eq!(remembered("agent:m2air/t2g"), Some(json!({ "name": "agent.focus", "args": { "terminal": "m2air/t2g" } })));
         assert_eq!(remembered("ask:t2g"), Some(json!({ "name": "agent.focus", "args": { "terminal": "t2g" } })));
+        assert_eq!(remembered("mod:fleet/ask:t2g"), Some(json!({ "name": "agent.focus", "args": { "terminal": "t2g" } })), "Fleet's, scoped");
+        assert_eq!(remembered("mod:fleet/x"), None);
         assert_eq!(remembered("o17"), None);
         assert_eq!(remembered("agent:"), None);
     }
@@ -328,6 +403,71 @@ mod tests {
             let e = from_command(&args).unwrap_err();
             assert!(e.contains(error), "{args}: {e}");
         }
+    }
+
+    #[test]
+    fn one_alert_goes_to_the_corner_the_system_or_both_never_twice() {
+        use NotificationDelivery::{InApp, System};
+        let needs = json!({ "title": "Claude needs you", "system": true, "tag": "agent:t1" });
+        let done = json!({ "title": "Claude finished", "tag": "agent:t1" });
+        let quiet = json!({ "title": "Saved", "system": false });
+        // In-app: a needs-you also reaches the system while Herdr is behind, on the Mac used last.
+        assert_eq!(delivery(&needs, InApp, false, true), Delivery::ToastAndSystem);
+        assert_eq!(delivery(&needs, InApp, true, true), Delivery::Toast, "Herdr is in front");
+        assert_eq!(delivery(&needs, InApp, false, false), Delivery::Toast, "not the Mac used last");
+        assert_eq!(delivery(&done, InApp, false, true), Delivery::Toast);
+        // System: every alert goes there instead, unless it asked not to, on the Mac used last only.
+        for active in [true, false] {
+            assert_eq!(delivery(&needs, System, active, true), Delivery::System);
+            assert_eq!(delivery(&done, System, active, true), Delivery::System);
+            assert_eq!(delivery(&quiet, System, active, true), Delivery::Toast);
+            // Another Mac was used since: the corner toast, as in_app shows there.
+            assert_eq!(delivery(&needs, System, active, false), Delivery::Toast);
+            assert_eq!(delivery(&done, System, active, false), Delivery::Toast);
+        }
+        assert_eq!(delivery(&json!({ "title": "" }), System, false, true), Delivery::Toast, "nothing to show there");
+    }
+
+    #[test]
+    fn a_tag_is_posted_once_and_a_click_runs_its_action() {
+        std::thread::spawn(|| {
+            let focus = |t: &str| json!({ "name": "agent.focus", "args": { "terminal": t } });
+            let tag = tag_for(&json!({ "tag": "agent:t1" }), "o1");
+            assert_eq!(tag, "agent:t1");
+            assert!(tag_for(&json!({}), "o2").starts_with("herdr-app/") && tag_for(&json!({}), "o2").ends_with("/o2"));
+            remember(Posted { tag: tag.clone(), overlay: "o1".into(), action: focus("t1"), instead: true });
+            // A newer alert about the same agent replaces the older one.
+            remember(Posted { tag: tag.clone(), overlay: "o3".into(), action: focus("t1"), instead: true });
+            assert_eq!(POSTED.with_borrow(|p| p.len()), 1);
+            assert_eq!(clicked(&tag), Some(focus("t1")));
+            // Clicked once; afterwards (or after a restart) the tag still names its agent.
+            assert_eq!(clicked(&tag), Some(focus("t1")));
+            assert_eq!(clicked(&tag_for(&json!({}), "o9")), None, "an untagged one from another run");
+            remember(Posted { tag: "x".into(), overlay: "o4".into(), action: Value::Null, instead: false });
+            assert_eq!(clicked("x"), None, "nothing to run");
+            for i in 0..KEPT + 3 {
+                let dropped = remember(Posted { tag: format!("t{i}"), overlay: format!("o{i}"), action: Value::Null, instead: true });
+                assert_eq!(dropped, if i < KEPT { vec![] } else { vec![format!("t{}", i - KEPT)] });
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_mod_s_toast_tags_are_its_own() {
+        let mut spec = json!({ "kind": "toast", "notification": { "title": "x", "tag": "agent:t1" } });
+        scope_mod_tag(&mut spec, "fleet");
+        assert_eq!(spec["notification"]["tag"], "mod:fleet/agent:t1");
+        let mut spec = json!({ "kind": "toast", "notification": { "title": "x", "tag": "herdr-mod/other/t" } });
+        scope_mod_tag(&mut spec, "fleet");
+        assert_eq!(spec["notification"]["tag"], "mod:fleet/herdr-mod/other/t");
+        let mut spec = json!({ "kind": "toast", "notification": { "title": "x" } });
+        scope_mod_tag(&mut spec, "fleet");
+        assert_eq!(spec["notification"].get("tag"), None, "untagged stays untagged");
+        let mut spec = json!({ "kind": "window", "notification": { "tag": "t" } });
+        scope_mod_tag(&mut spec, "fleet");
+        assert_eq!(spec["notification"]["tag"], "t", "only toasts");
     }
 
     #[test]
