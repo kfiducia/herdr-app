@@ -55,6 +55,10 @@ pub const DEVICES_DOC: &str = "herdr-mobile-devices";
 pub const PRESENCE_DOC: &str = "herdr-app-presence";
 /// `{"core": <its core's name>, "alive_ms": …}`: this Mac's Herdr sends pushes (`sends_activity`).
 pub const SENDER_DOC: &str = "herdr-app-push-sender";
+/// `{"core": <its core's name>, "alive_ms": …}`: this Mac reports its own counts to the relay for
+/// the summed Live Activity, so linked Macs leave its terminals to it (`summed_duty`). Older builds
+/// don't read it, so it doesn't sway their election.
+pub const SUMMED_DOC: &str = "herdr-app-activity-sum";
 /// `"1"`: never push this terminal to a phone.
 pub const MUTE_LABEL: &str = "herdr.mute";
 /// Epoch ms: parked until then (Fleet's snooze). Done and error pushes wait; blocked ones don't.
@@ -82,11 +86,20 @@ const ACTIVITY_END_MS: u64 = 2 * 60 * 1000;
 const ACTIVITY_DISMISS_S: u64 = 60;
 /// Unchanged non-zero counts are sent again this often, so the activity never goes stale.
 const ACTIVITY_REFRESH_MS: u64 = 10 * 60 * 1000;
+/// Through the relay, this Mac's unchanged non-zero counts are reported again this often: the
+/// relay drops a Mac from the phone's sum after 10 minutes without a report (kelpie
+/// `relay/CONTRACT.md`, "Summed Live Activity"), so this is well inside that.
+const ACTIVITY_HEARTBEAT_MS: u64 = 3 * 60 * 1000;
+/// A 429 to this Mac's own counts waits at most this long, whatever its `Retry-After`: a Mac that
+/// waited longer than the relay's 10 minutes would silently drop out of the sum.
+const ACTIVITY_SUMMED_RETRY_MAX_MS: u64 = 5 * 60 * 1000;
+/// The most of each count one Mac reports (the relay caps each Mac's the same way).
+const SUMMED_COUNT_MAX: u32 = 1000;
 /// Each Mac sending pushes says so in `SENDER_DOC` this often...
 const ALIVE_EVERY_MS: u64 = 5 * 60 * 1000;
 /// ...and counts as one for this long after.
 const ALIVE_FOR_MS: u64 = 8 * 60 * 1000;
-/// Which Mac sends Live Activity updates is worked out again after this long.
+/// Which Mac sends Live Activity updates straight to APNs is worked out again after this long.
 const ELECTED_FOR: Duration = Duration::from_secs(60);
 
 /// The core in use (replaced when the window reconnects to a restarted core).
@@ -95,7 +108,7 @@ static CORE: Mutex<Option<Arc<Core>>> = Mutex::new(None);
 static SENT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static TOKENS: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
 /// The Live Activity sender's inbox: the counts, each time they change.
-static ACTIVITY: OnceLock<Mutex<(mpsc::Sender<Counts>, Option<Counts>)>> = OnceLock::new();
+static ACTIVITY: OnceLock<Mutex<(mpsc::Sender<Tally>, Option<Tally>)>> = OnceLock::new();
 
 /// `push.json`. The APNs fields are optional so a Mac that only pushes through a relay can still
 /// list `relay_hosts` alone; it sends straight to APNs only when `team`, `topic` and at least one
@@ -726,18 +739,98 @@ fn cut(text: &str, most: usize) -> String {
 
 // ---- Live Activity: counts of agents, pushed to each phone's running activity.
 //
-// The counts of agents that need you, work and are done, across every terminal this core
-// sees, go to each phone's running activity (its `activity_token`) as `liveactivity` pushes,
-// whether or not anyone is at a Mac. Only one Mac sends them: the one whose core name sorts
-// first among the Macs sending pushes that this core reaches (each says so every few minutes
-// in `SENDER_DOC` on its own core). Apple sees these counts in the clear, so they never carry
-// a title.
+// The counts of agents that need you, work and are done go to each phone's running activity
+// (its `activity_token`) as `liveactivity` pushes, whether or not anyone is at a Mac. Apple sees
+// these counts in the clear, so they never carry a title.
+//
+// Through the relay (a phone with a relay entry), every Mac sends only its own core's counts,
+// tagged `"scope": "mac"`, with its own send token; the relay keeps each Mac's latest, adds
+// them up and sends the phone one activity with the total, and ends it when the total stays
+// zero (kelpie `relay/CONTRACT.md`, "Summed Live Activity"). So Macs that don't link to each
+// other still add up on the phone. Each Mac reports on change and every
+// `ACTIVITY_HEARTBEAT_MS` while it has anything counted; one that stops drops out of the sum.
+// Each such Mac says so in `SUMMED_DOC`. A linked machine without one (a core with no Herdr app,
+// like a Linux box, or a Mac whose app is off or doesn't push) is reported by the Mac whose core
+// name sorts first among the reporting Macs, so its agents count once (`summed_duty`).
+//
+// Straight to APNs (no relay entry), or through a relay that won't sum (it answers 400 to
+// `scope`: a relay from before summing, or this Mac still holds the phone's original token),
+// one Mac sends what its core sees, unsummed: the one whose core name sorts first among the
+// Macs in that election (each says so every few minutes in `SENDER_DOC` on its own core).
+// Older herdr-app builds use that election for every phone, and the relay passes their totals
+// on unsummed; a Mac that only sends summed counts doesn't write `SENDER_DOC`, so they don't
+// step aside for it.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub needs_you: u32,
     pub working: u32,
     pub done: u32,
+}
+
+/// What the Live Activity sender counts: this core's own agents (to the relay, which sums every
+/// Mac's), every agent this core sees, remote ones too (unsummed, from the elected Mac), and the
+/// remote ones by machine (for linked machines that don't report their own, `report_counts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Tally {
+    own: Counts,
+    seen: Counts,
+    machines: Vec<(String, Counts)>,
+}
+
+fn plus(a: Counts, b: Counts) -> Counts {
+    Counts { needs_you: a.needs_you.saturating_add(b.needs_you), working: a.working.saturating_add(b.working), done: a.done.saturating_add(b.done) }
+}
+
+/// Which linked machines report their own counts to the relay, and whether this Mac reports the
+/// others'.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Duty {
+    /// Machine names (as in terminal addresses) with a live `SUMMED_DOC`.
+    reporting: HashSet<String>,
+    /// This Mac's core name sorts first among them: it reports every other linked machine's agents.
+    others: bool,
+}
+
+/// `markers`: each linked machine's name and its `SUMMED_DOC` (machines without one left out).
+/// A marker older than `ALIVE_FOR_MS` is a Mac that stopped (its agents are then reported for it).
+/// Groups of Macs that don't link to each other each report a machine linked to both, so such a
+/// machine counts twice; it's the price of not electing across groups.
+fn summed_duty(own: &str, markers: &[(String, Value)], now: u64) -> Duty {
+    let mut duty = Duty { reporting: HashSet::new(), others: true };
+    for (machine, doc) in markers {
+        let live = doc.get("alive_ms").and_then(Value::as_u64).is_some_and(|at| now.saturating_sub(at) < ALIVE_FOR_MS);
+        let Some(core) = doc.get("core").and_then(Value::as_str).filter(|c| live && !c.is_empty() && *c != own) else { continue };
+        duty.reporting.insert(machine.clone());
+        if core < own {
+            duty.others = false;
+        }
+    }
+    duty
+}
+
+fn summed_markers(core: &Core) -> Vec<(String, Value)> {
+    let own = core_name(core);
+    core.call("machine.list", json!({}))
+        .ok()
+        .and_then(|m| m.get("machines").and_then(Value::as_array).cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let name = m.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != own)?.to_owned();
+            let doc = core.call("doc.get", json!({ "name": SUMMED_DOC, "on": name })).ok()?.get("value").cloned()?;
+            Some((name, doc))
+        })
+        .collect()
+}
+
+/// What this Mac reports to the relay: its own agents, plus those of linked machines that don't
+/// report their own when it's this Mac's duty.
+fn report_counts(tally: &Tally, duty: &Duty) -> Counts {
+    if !duty.others {
+        return tally.own;
+    }
+    tally.machines.iter().filter(|(m, _)| !duty.reporting.contains(m)).fold(tally.own, |sum, (_, c)| plus(sum, *c))
 }
 
 /// The terminals changed (the window's event feed, `EventLines::live_for`): count them and
@@ -750,10 +843,10 @@ pub fn on_terminals(core: &Arc<Core>, list: &Value) {
             *current = Some(core.clone());
         }
     }
-    let now = counts(list);
+    let now = Tally { own: own_counts(list), seen: counts(list), machines: machine_counts(list) };
     let mut activity = activity.lock().unwrap_or_else(|e| e.into_inner());
-    if activity.1 != Some(now) {
-        activity.1 = Some(now);
+    if activity.1.as_ref() != Some(&now) {
+        activity.1 = Some(now.clone());
         let _ = activity.0.send(now);
     }
 }
@@ -763,9 +856,42 @@ pub fn on_terminals(core: &Arc<Core>, list: &Value) {
 /// whether or not snoozed (a blocked agent is never hidden); the rest count by their status,
 /// and a finished one counts as done only until someone looks at it (`finished_unseen`).
 fn counts(list: &Value) -> Counts {
+    count_where(list, |_| true)
+}
+
+/// `counts`, of this core's own terminals only (a local `tN` address, not `machine/tN`): what
+/// this Mac reports to the relay, which adds every Mac's up. A terminal without an address is
+/// counted as local.
+fn own_counts(list: &Value) -> Counts {
+    count_where(list, |t| !t.get("address").and_then(Value::as_str).unwrap_or_default().contains('/'))
+}
+
+/// `counts` of each other machine's terminals (`machine/tN`), by machine name, sorted.
+fn machine_counts(list: &Value) -> Vec<(String, Counts)> {
+    let address = |t: &Value| t.get("address").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let mut names: Vec<String> = list
+        .get("terminals")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| address(t).split_once('/').map(|(m, _)| m.to_owned()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|m| {
+            let prefix = format!("{m}/");
+            let c = count_where(list, |t| address(t).starts_with(&prefix));
+            (m, c)
+        })
+        .collect()
+}
+
+fn count_where(list: &Value, keep: impl Fn(&Value) -> bool) -> Counts {
     let mut counts = Counts::default();
     for t in list.get("terminals").and_then(Value::as_array).into_iter().flatten() {
-        if t.get("state").and_then(Value::as_str) != Some("live") {
+        if t.get("state").and_then(Value::as_str) != Some("live") || !keep(t) {
             continue;
         }
         let word = crate::hc::status_word(t.get("status").unwrap_or(&Value::Null)).as_str();
@@ -826,6 +952,18 @@ enum Next {
 /// background. Unchanged non-zero counts go again every 10 minutes (priority 5), with a fresh
 /// stale-date, so the phone doesn't show them as stale.
 fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
+    next_every(last, counts, now, zero_since, ACTIVITY_REFRESH_MS)
+}
+
+/// This Mac's own counts for the relay: as `next`, but never an end (the relay ends the activity
+/// when the phone's total stays zero) and unchanged non-zero counts go again every
+/// `ACTIVITY_HEARTBEAT_MS`, so the relay keeps this Mac in the sum. Zeros aren't repeated:
+/// dropping out of the sum changes nothing.
+fn next_summed(last: Option<&Sent>, counts: Counts, now: u64) -> Next {
+    next_every(last, counts, now, None, ACTIVITY_HEARTBEAT_MS)
+}
+
+fn next_every(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>, refresh_ms: u64) -> Next {
     if last.is_some_and(|s| s.ended) {
         return Next::Nothing;
     }
@@ -839,8 +977,8 @@ fn next(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<u64>) 
     let update = if let Some(s) = last.filter(|s| s.counts == counts) {
         match counts == Counts::default() {
             true => Next::Nothing,
-            false if now >= s.at_ms + ACTIVITY_REFRESH_MS => Next::Send { priority: 5 },
-            false => Next::At(s.at_ms + ACTIVITY_REFRESH_MS),
+            false if now >= s.at_ms + refresh_ms => Next::Send { priority: 5 },
+            false => Next::At(s.at_ms + refresh_ms),
         }
     } else if counts.needs_you > before {
         Next::Send { priority: 10 }
@@ -890,7 +1028,8 @@ fn activity_request(topic: &str, counts: Counts, now_ms: u64, priority: u8, end:
     (headers, body)
 }
 
-/// Whether this Mac sends Live Activity updates: its core's name sorts first among the Macs
+/// Whether this Mac sends Live Activity updates straight to APNs (phones without a relay entry;
+/// through the relay every Mac sends its own): its core's name sorts first among the Macs
 /// sending pushes that this core reaches (their `SENDER_DOC`s, written in the last
 /// `ALIVE_FOR_MS`). Each phone registers on every core, so any of them could; one is enough.
 fn sends_activity(own: &str, presences: &[Value], now: u64) -> bool {
@@ -932,6 +1071,10 @@ enum Outcome {
     /// The relay has no activity token for the phone yet (409 `no_activity`): as if the device
     /// record had none, looked at again after `RELAY_NO_ACTIVITY_RETRY_MS`.
     NoActivity,
+    /// The relay won't add this Mac's own counts up (a 400 to `scope`): a relay from before
+    /// summing, or this Mac's send token is the phone's original one. The phone gets unsummed
+    /// totals from the election for `ACTIVITY_SETUP_RETRY_MS`, then summing is tried again.
+    Unsummed,
 }
 
 /// How long a Live Activity push waits after APNs said this Mac's own setup (its topic) is wrong.
@@ -955,10 +1098,12 @@ fn outcome(answer: &Result<(u16, String), String>, phone_topic: bool) -> Outcome
     }
 }
 
-/// `next`, but a token whose last push failed waits until `retry_at` first.
-fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>) -> Next {
+/// `next` (or `next_summed`, through the relay), but a token whose last push failed waits until
+/// `retry_at` first.
+fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>, summed: bool) -> Next {
     match retry_at {
         Some(at) if now < at => Next::At(at),
+        _ if summed => next_summed(last, counts, now),
         _ => next(last, counts, now, zero_since),
     }
 }
@@ -971,76 +1116,120 @@ fn start_activity() {
     }
 }
 
-fn activity_loop(rx: mpsc::Receiver<Counts>) {
-    let mut alive = 0u64;
-    let mut latest: Option<Counts> = None;
-    // Since when every count has been zero.
+fn activity_loop(rx: mpsc::Receiver<Tally>) {
+    // When this Mac last said so in `SENDER_DOC` (it takes part in the election) and in
+    // `SUMMED_DOC` (it reports its own counts to the relay); and whether it did either last round.
+    let (mut alive, mut alive_summed) = (0u64, 0u64);
+    let (mut electing, mut summing) = (false, false);
+    let mut latest: Option<Tally> = None;
+    // Since when every count this core sees has been zero (an activity sent unsummed ends then;
+    // through the relay's sum, the relay ends it).
     let mut zero_since: Option<u64> = None;
     let mut sent: HashMap<String, Sent> = HashMap::new();
     // Tokens whose last push failed (when), and tokens APNs refused for good.
     let mut failed: HashMap<String, u64> = HashMap::new();
     let mut dead: HashSet<String> = HashSet::new();
+    // Phones whose relay won't add this Mac's counts up (it answered 400 to `scope`), and until
+    // when they get unsummed totals from the election instead.
+    let mut unsummed: HashMap<String, u64> = HashMap::new();
     let mut elected: Option<(bool, Instant)> = None;
+    // Which linked machines report their own counts, and whether this Mac reports the others'.
+    let mut duty: Option<(Duty, Instant)> = None;
     let mut due: Option<u64> = None;
     loop {
         // Woken by a change, by an update held back for the 30 s gap, or each minute (a phone
-        // that started an activity since gets the counts).
-        let wait = due.map_or(60_000, |at| at.saturating_sub(now_ms()).max(250));
+        // that started an activity since gets the counts, and the markers below stay fresh).
+        let wait = due.map_or(60_000, |at| at.saturating_sub(now_ms()).clamp(250, 60_000));
         match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(c) => {
                 let c = rx.try_iter().last().unwrap_or(c);
-                zero_since = (c == Counts::default()).then(|| zero_since.unwrap_or_else(now_ms));
+                zero_since = (c.seen == Counts::default()).then(|| zero_since.unwrap_or_else(now_ms));
                 latest = Some(c);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         due = None;
-        // Say this Mac sends pushes, for the other Macs' `activity_sender`.
-        if now_ms().saturating_sub(alive) >= ALIVE_EVERY_MS
-            && let Some(core) = current_core()
-            && pushes_on(&core)
-            && set_doc(&core, SENDER_DOC, None, |_| json!({ "core": core_name(&core), "alive_ms": now_ms() })).is_ok()
-        {
-            alive = now_ms();
-        }
-        let (Some(counts), Some(core)) = (latest, current_core()) else { continue };
-        let config = config();
-        if elected.is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
-            let me = activity_sender(&core);
-            match (elected.map(|(was, _)| was), me) {
-                (Some(false), true) => tracing::info!("push: this Mac takes over Live Activity updates (no earlier-named Mac sends any more)"),
-                (Some(true), false) => tracing::info!("push: another Mac takes over Live Activity updates"),
-                (None, me) => tracing::info!("push: this Mac {} Live Activity updates", if me { "sends" } else { "leaves to another Mac" }),
-                _ => {}
+        // Say what this Mac did last round, for the other Macs: `SENDER_DOC` only while it takes
+        // part in the election (so older builds, which elect for every phone, don't step aside
+        // for a Mac that sends them nothing unsummed), `SUMMED_DOC` while it reports its own
+        // counts (so linked Macs leave its terminals to it).
+        if electing || summing {
+            let now = now_ms();
+            let core = current_core().filter(|core| pushes_on(core));
+            let mark = |doc: &str, at: &mut u64| {
+                if now.saturating_sub(*at) < ALIVE_EVERY_MS {
+                    return;
+                }
+                let ok = core.as_ref().is_some_and(|core| set_doc(core, doc, None, |_| json!({ "core": core_name(core), "alive_ms": now })).is_ok());
+                // A failed write is tried again in a minute, not on every wake.
+                *at = if ok { now } else { now.saturating_sub(ALIVE_EVERY_MS - 60_000) };
+            };
+            if electing {
+                mark(SENDER_DOC, &mut alive);
             }
-            elected = Some((me, Instant::now()));
+            if summing {
+                mark(SUMMED_DOC, &mut alive_summed);
+            }
         }
-        if elected.is_some_and(|(me, _)| !me) {
-            sent.clear();
-            failed.clear();
-            continue;
-        }
+        let (Some(tally), Some(core)) = (latest.as_ref(), current_core()) else { continue };
+        let config = config();
         let Ok(devices) = core.call("doc.get", json!({ "name": DEVICES_DOC })) else { continue };
         let Some(devices) = devices.get("value").and_then(Value::as_object) else { continue };
         let mut running = HashSet::new();
+        (electing, summing) = (false, false);
+        unsummed.retain(|_, until| *until > now_ms());
         for (id, device) in devices {
             let token = device.get("activity_token").and_then(Value::as_str).unwrap_or_default();
             if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
                 continue;
             }
             let Ok(route) = route(device, config.as_ref()) else { continue };
-            // Through the relay, a new send token (rotated, or the phone re-registered) starts afresh.
-            let token = &match &route {
+            // Through the relay a new send token (rotated, or the phone re-registered) starts afresh.
+            let base = match &route {
                 Route::Relay { send_token, .. } => format!("{token} {send_token}"),
                 Route::Direct(_) => token.to_owned(),
             };
+            // Through the relay every Mac reports its own counts and the relay adds them up. Straight
+            // to APNs, or through a relay that won't add them up, only the elected Mac sends, with
+            // what its core sees.
+            let relay = matches!(route, Route::Relay { .. });
+            let summed = relay && !unsummed.contains_key(&base);
+            if summed {
+                summing = true;
+            } else {
+                electing = true;
+                if elected.is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
+                    let me = activity_sender(&core);
+                    match (elected.map(|(was, _)| was), me) {
+                        (Some(false), true) => tracing::info!("push: this Mac takes over unsummed Live Activity updates (no earlier-named Mac sends any more)"),
+                        (Some(true), false) => tracing::info!("push: another Mac takes over unsummed Live Activity updates"),
+                        (None, me) => tracing::info!("push: this Mac {} unsummed Live Activity updates", if me { "sends" } else { "leaves to another Mac" }),
+                        _ => {}
+                    }
+                    elected = Some((me, Instant::now()));
+                }
+                // Not running: its sent state is dropped below, so it starts afresh if elected later.
+                if elected.is_some_and(|(me, _)| !me) {
+                    continue;
+                }
+            }
+            let counts = if summed {
+                if duty.as_ref().is_none_or(|(_, at)| at.elapsed() >= ELECTED_FOR) {
+                    duty = Some((summed_duty(&core_name(&core), &summed_markers(&core), now_ms()), Instant::now()));
+                }
+                duty.as_ref().map_or(tally.own, |(duty, _)| report_counts(tally, duty))
+            } else {
+                tally.seen
+            };
+            // Summed and unsummed sends to one activity keep apart: switching starts afresh.
+            let token = &if relay && !summed { format!("{base} unsummed") } else { base.clone() };
             running.insert(token.to_owned());
             if dead.contains(token) {
                 continue;
             }
             let now = now_ms();
-            let (priority, end) = match next_try(sent.get(token), failed.get(token).copied(), counts, now, zero_since) {
+            let (priority, end) = match next_try(sent.get(token), failed.get(token).copied(), counts, now, zero_since, summed) {
                 Next::Nothing => continue,
                 Next::At(at) => {
                     due = Some(due.map_or(at, |d| d.min(at)));
@@ -1050,7 +1239,7 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                 Next::End => (5, true),
             };
             let (outcome, answer) = match &route {
-                Route::Relay { url, send_token } => relay_activity(url, send_token, counts, now, priority, end),
+                Route::Relay { url, send_token } => relay_activity(url, send_token, counts, now, priority, end, summed),
                 Route::Direct(config) => {
                     let answer = send_activity(config, device, token, counts, now, priority, end);
                     let phone_topic = device.get("topic").and_then(Value::as_str).is_some();
@@ -1063,6 +1252,8 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                     sent.insert(token.to_owned(), Sent { counts, at_ms: now, ended: end });
                     if end {
                         tracing::info!("live activity to {id} ended: nothing to show");
+                    } else if summed {
+                        tracing::info!("live activity to {id}: this Mac's counts to the relay: {} need you, {} working, {} done", counts.needs_you, counts.working, counts.done);
                     } else {
                         tracing::info!("live activity to {id} updated: {} need you, {} working, {} done", counts.needs_you, counts.working, counts.done);
                     }
@@ -1085,11 +1276,27 @@ fn activity_loop(rx: mpsc::Receiver<Counts>) {
                     failed.insert(token.to_owned(), at);
                     due = Some(due.map_or(at, |d| d.min(at)));
                 }
+                Outcome::Unsummed => {
+                    tracing::warn!(
+                        "live activity to {id}: the relay won't add this Mac's counts up ({answer}); sending unsummed totals for {} min",
+                        ACTIVITY_SETUP_RETRY_MS / 60_000
+                    );
+                    failed.remove(token);
+                    sent.remove(token);
+                    unsummed.insert(base.clone(), now + ACTIVITY_SETUP_RETRY_MS);
+                    // Looked at again at once, unsummed (this round's `summing` may still say so).
+                    due = Some(now);
+                }
             }
         }
         sent.retain(|token, _| running.contains(token));
         failed.retain(|token, _| running.contains(token));
         dead.retain(|token| running.contains(token));
+        // A marker that's now due goes out at once, not at the next wake.
+        let now = now_ms();
+        if (electing && now.saturating_sub(alive) >= ALIVE_EVERY_MS) || (summing && now.saturating_sub(alive_summed) >= ALIVE_EVERY_MS) {
+            due = Some(due.map_or(now, |d| d.min(now)));
+        }
     }
 }
 
@@ -1240,9 +1447,14 @@ fn relay_thread(thread: &str) -> String {
 }
 
 /// The relay's body for a Live Activity update or end (`activity_request`'s, in the relay's words).
-fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool) -> Value {
+/// `summed`: this Mac's own counts (`"scope": "mac"`), which the relay adds to the phone's other
+/// Macs' and sends itself, so always an update (the relay ends the activity); their `stale_date`
+/// and `priority` are ignored by the relay, which sets its own for the total.
+fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool, summed: bool) -> Value {
+    let max = if summed { SUMMED_COUNT_MAX } else { 10_000 };
+    let count = |n: u32| n.min(max);
     let now = now_ms / 1000;
-    let count = |n: u32| n.min(10_000);
+    let end = end && !summed;
     let mut body = json!({
         "kind": "activity",
         "event": if end { "end" } else { "update" },
@@ -1258,6 +1470,9 @@ fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool) -> 
     });
     if end {
         body["dismissal_date"] = json!(now + ACTIVITY_DISMISS_S);
+    }
+    if summed {
+        body["scope"] = json!("mac");
     }
     body
 }
@@ -1279,10 +1494,25 @@ fn relay_post(url: &str, send_token: &str, body: &Value) -> Result<(), String> {
     }
 }
 
-/// Sends one Live Activity push through the relay: what it means, and the answer to log.
-fn relay_activity(url: &str, send_token: &str, counts: Counts, now: u64, priority: u8, end: bool) -> (Outcome, String) {
-    let answer = relay_answer(url, send_token, &relay_activity_body(counts, now, priority, end).to_string());
-    (relay_outcome(&answer), format!("{answer:?}"))
+/// Sends one Live Activity push through the relay (this Mac's own counts when `summed`): what the
+/// answer means, and the answer to log.
+fn relay_activity(url: &str, send_token: &str, counts: Counts, now: u64, priority: u8, end: bool, summed: bool) -> (Outcome, String) {
+    let answer = relay_answer(url, send_token, &relay_activity_body(counts, now, priority, end, summed).to_string());
+    let outcome = if summed { summed_outcome(&answer) } else { relay_outcome(&answer) };
+    (outcome, format!("{answer:?}"))
+}
+
+/// `relay_outcome`, for this Mac's own counts: a 400 that isn't `gone` is `Unsummed` (the relay
+/// won't add them up), and a 429 waits at most `ACTIVITY_SUMMED_RETRY_MAX_MS`, inside the relay's
+/// 10 minutes, so the Mac doesn't drop out of the sum while it waits.
+fn summed_outcome(answer: &Result<RelayAnswer, String>) -> Outcome {
+    let status = answer.as_ref().map_or(0, |a| a.status);
+    match (status, relay_outcome(answer)) {
+        (_, Outcome::Dead) => Outcome::Dead,
+        (400, _) => Outcome::Unsummed,
+        (429, Outcome::Retry { ms }) => Outcome::Retry { ms: ms.min(ACTIVITY_SUMMED_RETRY_MAX_MS) },
+        (_, outcome) => outcome,
+    }
 }
 
 /// The relay's answer for a Live Activity push, as `Outcome`: 200 delivered; 410 or `gone`
@@ -1806,6 +2036,39 @@ mod tests {
         // t1, t3 (a blocked sub-agent) and t5 (snoozed but blocked) need you; muted t4 doesn't.
         assert_eq!(counts(&list), Counts { needs_you: 3, working: 1, done: 2 });
         assert_eq!(counts(&json!({})), Counts::default());
+        // What this Mac reports to the relay: only its own core's (m2air/t2 and studio/t6 are
+        // reported by their own Macs, and the relay adds them up).
+        assert_eq!(own_counts(&list), Counts { needs_you: 3, working: 0, done: 1 });
+        assert_eq!(own_counts(&json!({})), Counts::default());
+        let unaddressed = json!({ "terminals": [{ "state": "live", "status": { "state": "working" } }] });
+        assert_eq!(own_counts(&unaddressed).working, 1, "no address: local");
+        // By machine, for linked machines that don't report their own.
+        let c = |needs_you, working, done| Counts { needs_you, working, done };
+        assert_eq!(machine_counts(&list), vec![("m2air".to_owned(), c(0, 1, 0)), ("studio".to_owned(), c(0, 0, 1))]);
+        assert_eq!(machine_counts(&json!({})), vec![]);
+    }
+
+    #[test]
+    fn the_first_reporting_mac_also_reports_linked_machines_that_don_t_report_their_own() {
+        let now = 10_000_000u64;
+        let c = |needs_you, working, done| Counts { needs_you, working, done };
+        let marker = |core: &str, alive_ms: u64| json!({ "core": core, "alive_ms": alive_ms });
+        let tally = Tally {
+            own: c(1, 0, 0),
+            seen: c(4, 2, 1),
+            machines: vec![("m2air".into(), c(1, 1, 0)), ("vps".into(), c(2, 0, 1)), ("studio".into(), c(0, 1, 0))],
+        };
+        // m2air reports its own; vps (a core without the app) and studio (app off: marker stale) don't.
+        let markers = vec![("m2air".to_owned(), marker("m2air", now - 60_000)), ("studio".to_owned(), marker("studio", now - ALIVE_FOR_MS))];
+        let first = summed_duty("fourteen", &markers, now);
+        assert_eq!(first, Duty { reporting: HashSet::from(["m2air".to_owned()]), others: true });
+        assert_eq!(report_counts(&tally, &first), c(3, 1, 1), "its own, vps's and studio's, not m2air's");
+        let later = summed_duty("sixteen", &markers, now);
+        assert!(!later.others, "m2air sorts first: it reports the others");
+        assert_eq!(report_counts(&tally, &later), c(1, 0, 0), "only its own");
+        assert!(summed_duty("m2air", &[("studio".to_owned(), marker("m2air", now))], now).others, "itself, seen through another core");
+        assert!(summed_duty("x", &[("a".to_owned(), json!({ "last_input_ms": now }))], now).others, "not a marker");
+        assert_eq!(report_counts(&Tally { own: c(u32::MAX, 0, 0), seen: c(0, 0, 0), machines: vec![("vps".into(), c(1, 0, 0))] }, &first).needs_you, u32::MAX, "saturates");
     }
 
     #[test]
@@ -1930,18 +2193,38 @@ mod tests {
         let since = Some(at);
         // The end push failed at +130 s: not ended, tried again 30 s later.
         let zeros = Sent { counts: zero, at_ms: at, ended: false };
-        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 140_000, since), Next::At(at + 160_000));
-        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 160_000, since), Next::End);
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 140_000, since, false), Next::At(at + 160_000));
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 160_000, since, false), Next::End);
         // An update that failed goes again after the gap, even when more agents need you.
         let one = Counts { needs_you: 1, working: 0, done: 0 };
-        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None), Next::At(at + 30_000));
-        assert_eq!(next_try(None, Some(at + 30_000), one, at + 30_000, None), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None, false), Next::At(at + 30_000));
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 30_000, None, false), Next::Send { priority: 10 });
         // A setup problem waits its longer time, not the 30 s gap.
         let later = at + ACTIVITY_SETUP_RETRY_MS;
-        assert_eq!(next_try(None, Some(later), one, at + 30_000, None), Next::At(later));
+        assert_eq!(next_try(None, Some(later), one, at + 30_000, None, false), Next::At(later));
         // Once it's past, it sends again (urgently, as someone needs you).
-        assert_eq!(next_try(None, Some(later), one, later + 1, None), Next::Send { priority: 10 });
-        assert_eq!(next_try(None, None, one, at, None), Next::Send { priority: 10 }, "no failure: as before");
+        assert_eq!(next_try(None, Some(later), one, later + 1, None, false), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, None, one, at, None, false), Next::Send { priority: 10 }, "no failure: as before");
+        // Through the relay the same wait applies.
+        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None, true), Next::At(at + 30_000));
+    }
+
+    #[test]
+    fn through_the_relay_a_mac_reports_its_own_counts_on_change_and_every_3_minutes_and_never_ends() {
+        let c = |needs_you, working, done| Counts { needs_you, working, done };
+        let at = 1_000_000u64;
+        let zero = Counts::default();
+        assert_eq!(next_try(None, None, zero, at, Some(at), true), Next::Send { priority: 5 }, "a first report, even of zeros (the relay may hold older counts)");
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        assert_eq!(next_summed(Some(&last), c(1, 2, 0), at + 5), Next::At(at + ACTIVITY_HEARTBEAT_MS), "unchanged: wake for the heartbeat");
+        assert_eq!(next_summed(Some(&last), c(1, 2, 0), at + ACTIVITY_HEARTBEAT_MS), Next::Send { priority: 5 }, "the heartbeat");
+        assert_eq!(next_summed(Some(&last), c(2, 2, 0), at + 5), Next::Send { priority: 10 }, "more need you: at once");
+        assert_eq!(next_summed(Some(&last), c(1, 3, 0), at + 5), Next::At(at + ACTIVITY_GAP_MS), "other changes wait the gap");
+        let zeros = Sent { counts: zero, at_ms: at, ended: false };
+        for later in [at + 5, at + ACTIVITY_END_MS, at + 3_600_000] {
+            assert_eq!(next_try(Some(&zeros), None, zero, later, Some(at), true), Next::Nothing, "zeros: no heartbeat and no end (the relay ends it)");
+        }
+        assert!(ACTIVITY_HEARTBEAT_MS * 3 < 10 * 60 * 1000, "three heartbeats fit in the relay's 10 minutes");
     }
 
     #[test]
@@ -2006,15 +2289,26 @@ mod tests {
 
     #[test]
     fn a_relay_activity_body_is_built_in_the_relay_s_words() {
-        let update = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false);
-        assert_eq!(update.to_string(), r#"{"kind":"activity","event":"update","content_state":{"needsYou":2,"working":5,"done":1,"top":null,"updatedMs":1797000000123},"stale_date":1797000900,"priority":10}"#);
-        let end = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true);
+        let update = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false, true);
+        assert_eq!(update.to_string(), r#"{"kind":"activity","event":"update","content_state":{"needsYou":2,"working":5,"done":1,"top":null,"updatedMs":1797000000123},"stale_date":1797000900,"priority":10,"scope":"mac"}"#);
+        let zeros = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true, true);
+        assert_eq!(zeros, json!({
+            "kind": "activity", "event": "update",
+            "content_state": { "needsYou": 0, "working": 0, "done": 0, "top": null, "updatedMs": 1_797_000_000_123u64 },
+            "stale_date": 1_797_000_900u64, "priority": 5, "scope": "mac",
+        }), "zeros are a report too, never an end: the relay ends the activity");
+        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false, true);
+        assert_eq!(many["content_state"]["needsYou"], json!(SUMMED_COUNT_MAX), "one Mac's counts, capped as the relay caps them");
+        // Unsummed (the election's totals), as before summing: no scope, and it can end.
+        let unsummed = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false, false);
+        assert_eq!(unsummed.to_string(), r#"{"kind":"activity","event":"update","content_state":{"needsYou":2,"working":5,"done":1,"top":null,"updatedMs":1797000000123},"stale_date":1797000900,"priority":10}"#);
+        let end = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true, false);
         assert_eq!(end, json!({
             "kind": "activity", "event": "end",
             "content_state": { "needsYou": 0, "working": 0, "done": 0, "top": null, "updatedMs": 1_797_000_000_123u64 },
             "stale_date": 1_797_000_900u64, "dismissal_date": 1_797_000_060u64, "priority": 5,
         }));
-        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false);
+        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false, false);
         assert_eq!(many["content_state"]["needsYou"], json!(10_000), "within the relay's range");
     }
 
@@ -2205,6 +2499,24 @@ mod tests {
         assert_eq!(relay_outcome(&a(400, None, r#"{"apns":400,"reason":"DeviceTokenNotForTopic"}"#)), Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS });
         assert_eq!(relay_outcome(&a(400, None, r#"{"error":"bad_request"}"#)), gap);
         assert_eq!(relay_outcome(&Err("curl: (28) timed out".into())), gap, "no answer");
+    }
+
+    #[test]
+    fn relay_answers_to_a_mac_s_own_counts_fall_back_or_wait_inside_the_relay_s_10_minutes() {
+        let a = |status: u16, retry_after: Option<&str>, body: &str| Ok(RelayAnswer { status, retry_after: retry_after.map(str::to_owned), body: body.to_owned() });
+        assert_eq!(summed_outcome(&a(200, None, r#"{"summed":true}"#)), Outcome::Delivered);
+        assert_eq!(summed_outcome(&a(400, None, r#"{"error":"bad_request","message":"unknown key scope"}"#)), Outcome::Unsummed, "a relay from before summing");
+        assert_eq!(summed_outcome(&a(400, None, r#"{"error":"bad_request","message":"scope mac needs a per-Mac send token, not the original one"}"#)), Outcome::Unsummed, "the phone's original token");
+        assert_eq!(summed_outcome(&a(400, None, "")), Outcome::Unsummed);
+        assert_eq!(summed_outcome(&a(400, None, r#"{"error":"gone"}"#)), Outcome::Dead);
+        assert_eq!(summed_outcome(&a(410, None, r#"{"error":"gone"}"#)), Outcome::Dead);
+        assert_eq!(summed_outcome(&a(401, None, r#"{"error":"token_expired"}"#)), Outcome::Dead);
+        assert_eq!(summed_outcome(&a(429, Some("42"), "")), Outcome::Retry { ms: 42_000 });
+        assert_eq!(summed_outcome(&a(429, Some("3600"), "")), Outcome::Retry { ms: ACTIVITY_SUMMED_RETRY_MAX_MS }, "never past the relay's 10 minutes");
+        assert!(ACTIVITY_SUMMED_RETRY_MAX_MS + ACTIVITY_HEARTBEAT_MS < 10 * 60 * 1000, "a heartbeat late by the longest wait still lands in time");
+        assert_eq!(summed_outcome(&a(409, None, r#"{"error":"no_activity"}"#)), Outcome::NoActivity);
+        assert_eq!(summed_outcome(&a(503, None, "")), Outcome::Retry { ms: ACTIVITY_GAP_MS });
+        assert_eq!(summed_outcome(&Err("curl: (28) timed out".into())), Outcome::Retry { ms: ACTIVITY_GAP_MS });
     }
 
     #[test]
