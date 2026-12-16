@@ -73,7 +73,15 @@ the phone pairing and to running many Macs.
 - Encrypted push to Kelpie when nobody is at any Mac, with the agent's question, OK / Deny /
   Open, and its final answer. Muted agents stay quiet; snoozed ones hold back their done and error
   pushes but still push when they need you.
-- A Live Activity on the phone with how many agents need you, are working, or are done.
+- A Live Activity on the phone with how many agents need you, are working, or are done, across
+  every Mac. Through the relay each Mac sends only its own agents' counts (on change, and every 3
+  minutes while it has any), and the relay adds every Mac's up and sends the phone the total, so
+  Macs that don't link to each other still add up instead of taking turns on the lock screen. A
+  Mac that stops reporting drops out of the total after 10 minutes. Phones without the relay get
+  the counts straight from APNs, from one Mac elected among those linked (it can't see Macs it
+  isn't linked to). The relay has to understand this before a Mac sends it: deploy the relay
+  first ([kelpie `relay/CONTRACT.md`](https://github.com/kfiducia/kelpie), "Summed Live
+  Activity"); older builds of this app keep working against it unchanged.
 - macOS system notifications for agents needing you, with `herdr://` links back to the terminal.
   (Upstream added its own system notifications after 0.1.21; the next merge reconciles the two.)
 - Menu bar status (Herdr's ram icon, then each nonzero count in the Live Activity's colours) and
