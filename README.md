@@ -7,7 +7,7 @@
 
 ## Differences from upstream
 
-The point of this fork is working hand in hand with [Herdr mobile](https://github.com/kfiducia/herdr-mobile),
+The point of this fork is working hand in hand with [Kelpie](https://github.com/kfiducia/kelpie),
 my iPhone and iPad app:
 
 - **Push to the phone** when nobody is at any Mac: the agent's question with OK / Deny / Open, and

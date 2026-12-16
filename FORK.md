@@ -4,7 +4,7 @@ This is [Kyle Fiducia](https://github.com/kfiducia)'s fork of [herdrdev/herdr-ap
 the Herdr desktop app, kept for my own Macs. It isn't a product or supported for anyone else, and
 the changes worth sharing are meant to go upstream (see [Upstreaming](#upstreaming)).
 
-Its main point is the pairing with [Herdr mobile](https://github.com/kfiducia/herdr-mobile), my
+Its main point is the pairing with [Kelpie](https://github.com/kfiducia/kelpie), my
 iPhone and iPad app: the Macs and the phone work as one system, so an agent that needs me reaches
 me wherever I am, and I can answer it from whichever screen is at hand.
 
@@ -25,7 +25,7 @@ best way I've found to watch them, but three things were missing for that way of
 2. **The Mac and the phone acting as one system.** Answering on the phone, opening the terminal
    there, a Live Activity with the counts, and every Mac knowing which one I'm at (so only that one
    rings) all need the desktop app to share what it knows. That lives in this fork; the phone app
-   is its partner, Herdr mobile.
+   is its partner, Kelpie.
 3. **Remote terminals that feel local, and a fleet layout.** Typing into a slow remote terminal
    shows keys before the echo returns, a space can mix panes from several machines, one app can
    show several windows, and mods can draw a tab's layout. These came from using Herdr to run a
@@ -38,7 +38,7 @@ the phone pairing and to running many Macs.
 
 ![Each Mac running this fork seals an alert's text to the phone's key and sends it through Apple's push service, via the herdr-push relay or directly; the phone decrypts it and answers over post-quantum SSH](docs/fork/how-it-fits.svg)
 
-- **Herdr mobile** (iPhone and iPad; [kfiducia/herdr-mobile](https://github.com/kfiducia/herdr-mobile)) registers itself in each
+- **Kelpie** (iPhone and iPad; [kfiducia/kelpie](https://github.com/kfiducia/kelpie)) registers itself in each
   Mac's herdr-core: its push address, and an ML-KEM-1024 public key. An alert's text is sealed to
   that key on the Mac, so Apple and the relay can't read it. They do see what's needed to deliver
   it: the alert's kind (a question or a permission request), which Mac and terminal it's about,
@@ -57,7 +57,7 @@ the phone pairing and to running many Macs.
 ## What's different from upstream
 
 **Phone and notifications**
-- Encrypted push to Herdr mobile when nobody is at any Mac, with the agent's question, OK / Deny /
+- Encrypted push to Kelpie when nobody is at any Mac, with the agent's question, OK / Deny /
   Open, and its final answer. Muted agents stay quiet; snoozed ones hold back their done and error
   pushes but still push when they need you.
 - A Live Activity on the phone with how many agents need you, are working, or are done.
@@ -121,7 +121,7 @@ smallest first:
 - Bigger, worth asking upstream about first: mixed spaces, several windows, moving tabs between
   spaces.
 
-Push to Herdr mobile and presence are built around the phone app and relay here, so they stay in
+Push to Kelpie and presence are built around the phone app and relay here, so they stay in
 the fork.
 
 ## Credits
