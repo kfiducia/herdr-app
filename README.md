@@ -1,9 +1,11 @@
 # Herdr
 
-> **This is a fork** of [herdrdev/herdr-app](https://github.com/herdrdev/herdr-app). It adds
-> encrypted push notifications to Herdr mobile (an iPhone and iPad client) when you're away from
-> every Mac, a Live Activity and menu bar status, local echo for remote terminals, and signed,
-> notarized macOS releases. **[Why it exists, what's different, and how to install it: FORK.md](FORK.md).**
+> **This is a personal fork** of [herdrdev/herdr-app](https://github.com/herdrdev/herdr-app), built
+> for my own Macs; it isn't supported for anyone else, and changes worth sharing go upstream. Its
+> point is working hand in hand with [Herdr mobile](https://github.com/kfiducia/herdr-mobile), my
+> iPhone and iPad client: encrypted push when you're away from every Mac, a Live Activity, and the
+> phone and Macs knowing which one you're using. It also adds menu bar status, local echo for remote
+> terminals, and signed, notarized macOS releases. **[Why it exists and what's different: FORK.md](FORK.md).**
 > The rest of this README is upstream's: its install commands install the official app.
 
 Herdr is a desktop app for terminals and coding agents. Keep work in spaces, see which agents need you, and leave terminals running when you close the window.

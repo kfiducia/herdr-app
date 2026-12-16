@@ -1,7 +1,14 @@
 # This fork of Herdr
 
 This is [Kyle Fiducia](https://github.com/kfiducia)'s fork of [herdrdev/herdr-app](https://github.com/herdrdev/herdr-app),
-the Herdr desktop app. It follows upstream closely: each upstream release is merged in, and its
+the Herdr desktop app, kept for my own Macs. It isn't a product or supported for anyone else, and
+the changes worth sharing are meant to go upstream (see [Upstreaming](#upstreaming)).
+
+Its main point is the pairing with [Herdr mobile](https://github.com/kfiducia/herdr-mobile), my
+iPhone and iPad app: the Macs and the phone work as one system, so an agent that needs me reaches
+me wherever I am, and I can answer it from whichever screen is at hand.
+
+It follows upstream closely: each upstream release is merged in, and its
 own releases are named after it (`0.1.21-reuse.7` is upstream 0.1.21 plus this fork, build 7;
 the `reuse` comes from the fork's first fix, layout blocks reusing a pane's view). It's currently
 based on upstream 0.1.21; what upstream has changed since arrives with the next merge.
@@ -31,7 +38,7 @@ the phone pairing and to running many Macs.
 
 ![Each Mac running this fork seals an alert's text to the phone's key and sends it through Apple's push service, via the herdr-push relay or directly; the phone decrypts it and answers over post-quantum SSH](docs/fork/how-it-fits.svg)
 
-- **Herdr mobile** (iPhone and iPad; TestFlight, source not yet public) registers itself in each
+- **Herdr mobile** (iPhone and iPad; [kfiducia/herdr-mobile](https://github.com/kfiducia/herdr-mobile)) registers itself in each
   Mac's herdr-core: its push address, and an ML-KEM-1024 public key. An alert's text is sealed to
   that key on the Mac, so Apple and the relay can't read it. They do see what's needed to deliver
   it: the alert's kind (a question or a permission request), which Mac and terminal it's about,
@@ -88,12 +95,12 @@ the phone pairing and to running many Macs.
 - Builds are signed with my Developer ID and notarized by Apple, and update themselves from this
   repository's [releases](https://github.com/kfiducia/herdr-app/releases) (`scripts/fork-release`).
 
-## Install
+## Setting up a Mac
 
 Download [Herdr-macos-aarch64.dmg](https://github.com/kfiducia/herdr-app/releases/latest/download/Herdr-macos-aarch64.dmg)
 and drag Herdr to Applications. It updates itself from this fork's releases.
 
-Things to know:
+Things to remember:
 - **Apple Silicon Macs only.** There are no fork builds for Intel Macs, Linux or Windows (upstream
   has started building for Intel Macs; `scripts/fork-release` hasn't).
 - **It replaces the official app.** It uses the same app ID (`dev.herdr.app`) and settings folder,
@@ -103,6 +110,19 @@ Things to know:
   past what the fork supports: if the core is newer, the setup screen suggests upstream's
   installer, which would replace this build with the official app. Wait for a fork release instead.
 - The install commands in the README below are upstream's and install the official app.
+
+## Upstreaming
+
+Each change that lands upstream is one less to carry through every merge. Likely candidates,
+smallest first:
+- Lighter remote panes (off-screen panes stop pulling output; attaches queued and capped).
+- Local echo for slow remote terminals.
+- `terminal.mute`, `notification.show`, and undoing a close.
+- Bigger, worth asking upstream about first: mixed spaces, several windows, moving tabs between
+  spaces.
+
+Push to Herdr mobile and presence are built around the phone app and relay here, so they stay in
+the fork.
 
 ## Credits
 
