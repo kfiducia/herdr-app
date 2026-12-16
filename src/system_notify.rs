@@ -7,9 +7,10 @@
 //! - `system`: every toast goes to the system's notifications instead (`"system":
 //!   false` keeps one in the corner).
 //!
-//! Either way the system's notifications are used only on the Mac the person is
-//! using (`presence::in_use_here`: used in the last 10 minutes, and after every
-//! other Mac); every other Mac shows the corner toast, as `in_app` does there.
+//! Either way the system's notifications are used only on the Mac the person used
+//! last (`presence::used_last_here`, however long ago), so exactly one Mac has
+//! them even while the person is away; every other Mac shows the corner toast,
+//! as `in_app` does there.
 //!
 //! Either way one alert is posted at most once, under its `tag` (`agent:<address>`),
 //! so a newer alert about the same agent replaces the older one, going to the
@@ -64,7 +65,7 @@ pub enum Delivery {
 }
 
 /// `note` is a toast's notification. `herdr_active`: a Herdr window is in front. `in_use`:
-/// this is the Mac the person is using (`presence::in_use_here`); every Herdr sees the same
+/// this is the Mac the person used last (`presence::used_last_here`); every Herdr sees the same
 /// agents, and only that one posts to the system.
 pub fn delivery(note: &Value, chosen: NotificationDelivery, herdr_active: bool, in_use: bool) -> Delivery {
     let system = note.get("system").and_then(Value::as_bool);
@@ -88,7 +89,7 @@ pub fn route(note: &Value, chosen: NotificationDelivery, herdr_active: bool) -> 
     } else {
         crate::push::on_toast(note);
     }
-    delivery(note, chosen, herdr_active, crate::presence::in_use_here())
+    delivery(note, chosen, herdr_active, crate::presence::used_last_here())
 }
 
 /// The tag a toast is posted under: its own (`agent:<address>`), else this run's overlay id.
@@ -410,17 +411,17 @@ mod tests {
         let needs = json!({ "title": "Claude needs you", "system": true, "tag": "agent:t1" });
         let done = json!({ "title": "Claude finished", "tag": "agent:t1" });
         let quiet = json!({ "title": "Saved", "system": false });
-        // In-app: a needs-you also reaches the system while Herdr is behind, on the Mac in use.
+        // In-app: a needs-you also reaches the system while Herdr is behind, on the Mac used last.
         assert_eq!(delivery(&needs, InApp, false, true), Delivery::ToastAndSystem);
         assert_eq!(delivery(&needs, InApp, true, true), Delivery::Toast, "Herdr is in front");
-        assert_eq!(delivery(&needs, InApp, false, false), Delivery::Toast, "not the Mac in use");
+        assert_eq!(delivery(&needs, InApp, false, false), Delivery::Toast, "not the Mac used last");
         assert_eq!(delivery(&done, InApp, false, true), Delivery::Toast);
-        // System: every alert goes there instead, unless it asked not to, on the Mac in use only.
+        // System: every alert goes there instead, unless it asked not to, on the Mac used last only.
         for active in [true, false] {
             assert_eq!(delivery(&needs, System, active, true), Delivery::System);
             assert_eq!(delivery(&done, System, active, true), Delivery::System);
             assert_eq!(delivery(&quiet, System, active, true), Delivery::Toast);
-            // Idle, or another Mac used since: the corner toast, as in_app shows there.
+            // Another Mac was used since: the corner toast, as in_app shows there.
             assert_eq!(delivery(&needs, System, active, false), Delivery::Toast);
             assert_eq!(delivery(&done, System, active, false), Delivery::Toast);
         }

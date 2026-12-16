@@ -151,7 +151,7 @@ Clicking the terminal while the bar is open puts typing, including Escape, back 
 To tell the person something that isn't an agent's turn ending (a review is
 ready, a job failed), post a notification. It shows as Herdr's own alerts do:
 a toast, the attention sound per their settings, a system notification on the
-Mac they're using while Herdr is behind other apps (with Settings > Alerts on
+Mac they used last while Herdr is behind other apps (with Settings > Alerts on
 System: instead of the toast there), and a push to their phone when nobody is at any Mac.
 `action` runs when it's clicked; `sound: false` keeps it quiet:
 

@@ -3889,7 +3889,11 @@ impl AppWindow {
         { return json!({"error":error}); }
         match self.prepare_launch(name, &args, person, window) {
             Ok(Some(launch)) => {
-                if let Err(error) = self.require_document(launch.machine.as_deref()) {
+                // A split's pane lands in its space's layout, checked by prepare_split: the
+                // terminal's own machine (a mixed tab) needn't hold a layout for it.
+                if !matches!(launch.target, LaunchTarget::Split { .. })
+                    && let Err(error) = self.require_document(launch.machine.as_deref())
+                {
                     return json!({"error": error});
                 }
                 self.start_launch(launch, name, reply.take(), window, cx);
@@ -4923,8 +4927,9 @@ impl AppWindow {
         if kind == OverlayKind::Toast {
             use crate::system_notify::Delivery;
             let note = &spec["notification"];
-            // Any Herdr window in front counts (an extra window too: `window_active`, kept on render).
-            let herdr_active = self.window_active || window.is_window_active();
+            // Any Herdr window in front counts, an extra window too. Asked now: `window_active` is
+            // refreshed only every poll, and starts true.
+            let herdr_active = window.is_window_active() || self.extra_active(cx);
             match crate::system_notify::route(note, self.person.notifications, herdr_active) {
                 Delivery::System => return crate::system_notify::post(note, &id, true, cx),
                 Delivery::ToastAndSystem => crate::system_notify::post(note, &id, false, cx),
@@ -9031,11 +9036,11 @@ export default class extends View {
             this.open_overlay("in-app".into(), note.clone(), window, cx);
             assert!(this.overlays.iter().any(|o| o.id == "in-app"));
             this.person.notifications = crate::settings::NotificationDelivery::System;
-            // Not the Mac in use: the corner toast, as in-app shows there.
-            crate::presence::tests::set_in_use(Some(false));
+            // Not the Mac used last: the corner toast, as in-app shows there.
+            crate::presence::tests::set_used_last(Some(false));
             this.open_overlay("elsewhere".into(), note.clone(), window, cx);
             assert!(this.overlays.iter().any(|o| o.id == "elsewhere"));
-            crate::presence::tests::set_in_use(Some(true));
+            crate::presence::tests::set_used_last(Some(true));
             this.open_overlay("system".into(), note, window, cx);
             assert!(!this.overlays.iter().any(|o| o.id == "system"));
         }));
@@ -9501,7 +9506,8 @@ export default class extends View {
         in_own_process("mixed_split_launch");
     }
 
-    /// `pane.split {machine}` (a mixed tab) on the async launch path: the terminal starts on
+    /// `pane.split {machine}` (a mixed tab) on the async launch path, through the command
+    /// dispatch, onto a machine with no layout document of its own: the terminal starts on
     /// the other machine with no space or tab of its own there and `herdr.home` naming the
     /// space's, while its pane is kept in the space's layout.
     #[gpui::test]
@@ -9519,8 +9525,9 @@ export default class extends View {
         let reply = view.update_in(cx, |this, window, cx| {
             this.core = core;
             this.model.peers = crate::mirror::Peers { me: Some("ID-ME".into()), my_name: None, machines: vec![("vps".into(), "ID-VPS".into(), None)] };
+            // Only the space's machine has a layout: vps needn't, the pane is kept here.
             this.documents.entry(String::new()).or_default().available = true;
-            this.documents.entry("vps".into()).or_default().available = true;
+            assert!(this.require_document(Some("vps")).is_err());
             this.model.add_space("s1", "one", "/tmp", crate::model::Tab::new("a", "", "pa", "ta"));
             let (reply, result) = std::sync::mpsc::channel();
             this.handle(super::Request::Control { cmd: json!({"do":"pane.split","args":{"pane":"pa","direction":"right","machine":"vps"}}), reply }, window, cx);

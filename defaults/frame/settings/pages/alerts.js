@@ -39,7 +39,7 @@ export const alertsPage = {
         this.row(
           t,
           "Show notifications",
-          "In-app shows app and agent alerts in Herdr's corner; one that needs you also goes to the system's notifications while Herdr is behind other apps. System sends every alert there instead. Either way only the computer you're using posts there; others show it in the corner.",
+          "In-app shows app and agent alerts in Herdr's corner; one that needs you also goes to the system's notifications while Herdr is behind other apps. System sends every alert there instead. Either way only the computer you used last posts there, even while you're away; others show it in the corner.",
           this.segmented(t, "st-notifications", [
             ["in_app", "In-app"], ["system", "System"],
           ], this.person.notifications ?? "in_app", (value, cx) => this.change((p) => {

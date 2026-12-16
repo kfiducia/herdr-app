@@ -197,22 +197,23 @@ pub fn rings_here() -> bool {
     rings(crate::push::last_input_ms(), &others, phone, crate::push::now_ms())
 }
 
-/// Whether this is the Mac the person is using: used in the last 10 minutes, and more recently
-/// than every other Mac running Herdr, whatever their sounds (`rings_here` counts only Macs that
-/// ring). System notifications go only here (system_notify.rs). Where input time can't be told
-/// (not macOS), true, as before.
-pub fn in_use_here() -> bool {
+/// Whether this is the Mac the person used last: its input is at least as recent as every other
+/// Mac running Herdr that this core reaches, whatever their sounds (`rings_here` counts only Macs
+/// that ring) and however long ago. System notifications go only here (system_notify.rs), so
+/// exactly one Mac posts them even when every Mac sits idle. With no other Mac known, or where
+/// input time can't be told (not macOS), this Mac counts: better twice than nowhere.
+pub fn used_last_here() -> bool {
     #[cfg(test)]
-    if let Some(forced) = tests::IN_USE.with(std::cell::Cell::get) {
+    if let Some(forced) = tests::USED_LAST.with(std::cell::Cell::get) {
         return forced;
     }
     let others: Vec<u64> = with(|s| s.macs.values().map(|m| m.ms).collect());
-    in_use(crate::push::last_input_ms(), &others, crate::push::now_ms())
+    used_last(crate::push::last_input_ms(), &others)
 }
 
-fn in_use(mine: Option<u64>, others: &[u64], now: u64) -> bool {
+fn used_last(mine: Option<u64>, others: &[u64]) -> bool {
     let Some(mine) = mine else { return true };
-    now.saturating_sub(mine) < crate::push::PRESENT_MS && others.iter().all(|&t| t <= mine)
+    others.iter().all(|&t| t <= mine)
 }
 
 /// `mine`: this Mac's last input; None where it can't be told (not macOS): rings as before.
@@ -514,12 +515,12 @@ pub(crate) mod tests {
     use super::*;
 
     thread_local! {
-        /// Tests that post notifications say whether this is the Mac in use, not the real input clock.
-        pub(crate) static IN_USE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// Tests that post notifications say whether this is the Mac used last, not the real input clock.
+        pub(crate) static USED_LAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 
-    pub(crate) fn set_in_use(in_use: Option<bool>) {
-        IN_USE.with(|c| c.set(in_use));
+    pub(crate) fn set_used_last(used_last: Option<bool>) {
+        USED_LAST.with(|c| c.set(used_last));
     }
 
     fn addrs(readings: &[Reading]) -> HashMap<String, u64> {
@@ -606,13 +607,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_mac_in_use_is_the_one_used_last_and_lately_whatever_its_sounds() {
-        let (now, min) = (100 * 60_000, 60_000);
-        assert!(in_use(Some(now - 5_000), &[], now));
-        assert!(in_use(Some(now - 5_000), &[now - min], now), "used after the other");
-        assert!(!in_use(Some(now - min), &[now - 5_000], now), "another Mac was used since");
-        assert!(!in_use(Some(now - 10 * min), &[], now), "idle 10 minutes: nobody is here");
-        assert!(in_use(None, &[now], now), "input time unknown (not macOS): as before");
+    fn system_notifications_go_to_the_mac_used_last_however_long_ago() {
+        let (now, min) = (1_000 * 60_000, 60_000);
+        assert!(used_last(Some(now - 5_000), &[]), "no other Mac known: this one");
+        assert!(used_last(Some(now - 5_000), &[now - min]), "used after the other");
+        assert!(!used_last(Some(now - min), &[now - 5_000]), "another Mac was used since");
+        assert!(used_last(Some(now - 300 * min), &[now - 600 * min]), "everyone away: the one used last still posts");
+        assert!(used_last(Some(now - min), &[now - min]), "a tie posts on both: better twice than nowhere");
+        assert!(used_last(None, &[now]), "input time unknown (not macOS): as before");
     }
 
     #[test]

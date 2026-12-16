@@ -913,7 +913,7 @@ The main ones:
   the attention sound (`sound`: `"done"` or `"blocked"`; by default `"blocked"` for
   level `error`/`warning`, else `"done"`; `false` for none; silent when settings
   turn sounds off, in quiet hours and on a Mac not used last, see `sounds`) and, while Herdr is behind other apps,
-  a system notification on the Mac in use (`system: false`: the toast only; see
+  a system notification on the Mac used last (`system: false`: the toast only; see
   `notifications`). With `notifications: "system"` it goes to the system's notifications
   instead of a toast on that Mac (`system: false` keeps it a toast). `level`: `info` (default), `success`, `warning`, `error`; `timeout` in ms;
   `action: {name, args}` runs when the toast or system notification is clicked
@@ -1031,10 +1031,10 @@ What's about the user, never a look:
   for it (an agent that needs you, `notification.show`) is also posted to the
   system's notifications while no Herdr window is in front. `"system"` sends every
   one to the system's notifications instead (`notification.show {system: false}`
-  stays a toast). Either way only the Mac the person is using posts there: the one
-  used in the last 10 minutes, and after every other Mac running Herdr (whatever
-  their sounds); the others show the toast in the corner. Linux and Windows can't
-  tell input time, so they always count as in use. An alert is posted there
+  stays a toast). Either way only the Mac the person used last posts there (after
+  every other Mac running Herdr, whatever their sounds and however long ago), so
+  exactly one Mac has it even while they're away; the others show the toast in the
+  corner. Linux and Windows can't tell input time, so they always post. An alert is posted there
   once, under its agent: a newer one about that agent replaces it, and going to
   the agent takes it down. Phone pushes don't depend on it. Change this live in
   Settings > Alerts.
