@@ -49,7 +49,11 @@ the phone pairing and to running many Macs.
   its pushes through the relay, from every Mac. A Mac's own APNs key (`push.json`, see
   `src/push.rs`) is used for phones without a usable relay entry. So a new Mac (say, a work
   machine) needs nothing but this app, once the phone has registered with that Mac's herdr-core
-  (phones register with each core separately).
+  (phones register with each core separately). The Mac sends a phone's relay token only to
+  `kelpie-push.kfiducia.workers.dev` or `herdr-push.kfiducia.workers.dev` (the relay on this
+  fork's Cloudflare account), or to a host listed in `push.json`'s `relay_hosts`. Running your
+  own relay on another account? List its host there; a worker of the same name on another
+  workers.dev subdomain isn't trusted otherwise.
 - **Presence** decides who gets told: each Mac records when it was last used and what it shows,
   and each phone what it has open ([docs/presence.md](docs/presence.md)). A phone reading a
   terminal gets no push about it; a Mac nobody's at doesn't ring.

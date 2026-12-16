@@ -25,10 +25,11 @@
 //! `relay: {"url": "https://…workers.dev", "send_token": "…"}` into its device record. Pushes to
 //! that phone go to `POST {url}/v1/push` with the token instead of to APNs, so a Mac with no
 //! `push.json` (no APNs keys) still pushes; pushes are on when `push.json` exists or any phone
-//! has a relay entry. Only `https://kelpie-push.<account>.workers.dev` (or the older
-//! `herdr-push.<account>.workers.dev`) gets the token, since anyone who can write the devices
-//! doc could otherwise point it elsewhere; `push.json` may list more hosts in
-//! `"relay_hosts": ["…"]` (for testing a relay elsewhere).
+//! has a relay entry. Only the fork's own relay, `https://kelpie-push.kfiducia.workers.dev` (or
+//! the older `herdr-push.kfiducia.workers.dev`), gets the token, since anyone who can write the
+//! devices doc could otherwise point it elsewhere, and anyone can deploy a worker with the same
+//! name on their own workers.dev subdomain. A relay on any other account or host must be listed
+//! in `push.json`'s `"relay_hosts": ["…"]`.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -100,7 +101,8 @@ struct Config {
     team: String,
     topic: String,
     keys: HashMap<String, KeyConfig>,
-    /// Relay hosts allowed besides `*.workers.dev` (exact names).
+    /// Relay hosts allowed besides `RELAY_HOSTS` (exact names), e.g. a relay on another
+    /// Cloudflare account.
     #[serde(default)]
     relay_hosts: Vec<String>,
 }
@@ -1143,10 +1145,17 @@ fn route<'a>(device: &Value, config: Option<&'a Config>) -> Result<Route<'a>, St
     }
 }
 
+/// The relays trusted without `push.json`: the fork's own worker on Kyle's Cloudflare account
+/// (`kfiducia.workers.dev`), as `kelpie-push` or `herdr-push` from before the iPhone app's
+/// rename. Exact names, not a pattern: anyone can deploy a worker called `kelpie-push` on their
+/// own workers.dev subdomain, so a name-only match would let a devices-doc entry send the token
+/// to them.
+const RELAY_HOSTS: [&str; 2] = ["kelpie-push.kfiducia.workers.dev", "herdr-push.kfiducia.workers.dev"];
+
 /// A relay URL from the devices doc, which any herdr client can write: `https://<host>` (a
 /// trailing `/` allowed; no path, port, query or credentials), where the host is under
-/// `kelpie-push.<account>.workers.dev` (or the older `herdr-push.<account>.workers.dev`) or
-/// listed in `push.json`'s `relay_hosts`. So the send token only goes where the relay can be.
+/// one of `RELAY_HOSTS` or listed in `push.json`'s `relay_hosts`. So the send token only goes
+/// where the relay can be.
 fn relay_base(url: &str, extra_hosts: &[String]) -> Result<String, String> {
     let rest = url.strip_prefix("https://").ok_or("relay url is not https://")?;
     let host = rest.strip_suffix('/').unwrap_or(rest).to_ascii_lowercase();
@@ -1154,12 +1163,8 @@ fn relay_base(url: &str, extra_hosts: &[String]) -> Result<String, String> {
     if !labels_ok {
         return Err("relay url must be https://<host> alone".into());
     }
-    // The relay's own name (`kelpie-push`, or `herdr-push` from before the iPhone app's rename,
-    // on someone's workers.dev subdomain): any worker can be on workers.dev, so the name
-    // narrows it further.
-    let workers = ["kelpie-push.", "herdr-push."].iter().filter_map(|p| host.strip_prefix(p)).filter_map(|h| h.strip_suffix(".workers.dev")).any(|sub| !sub.is_empty() && !sub.contains('.'));
-    if !workers && !extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
-        return Err(format!("relay host {host} is not under .workers.dev nor in push.json's relay_hosts"));
+    if !RELAY_HOSTS.contains(&host.as_str()) && !extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+        return Err(format!("relay host {host} is not the fork's relay nor in push.json's relay_hosts"));
     }
     Ok(format!("https://{host}"))
 }
@@ -1961,14 +1966,32 @@ mod tests {
     }
 
     #[test]
-    fn the_send_token_only_goes_to_https_workers_dev_or_a_listed_host() {
-        assert_eq!(relay_base("https://herdr-push.kf.workers.dev", &[]), Ok("https://herdr-push.kf.workers.dev".into()));
-        assert_eq!(relay_base("https://Herdr-Push.KF.workers.dev/", &[]), Ok("https://herdr-push.kf.workers.dev".into()));
+    fn the_send_token_only_goes_to_the_fork_s_relay_or_a_listed_host() {
         assert_eq!(relay_base("https://kelpie-push.kfiducia.workers.dev", &[]), Ok("https://kelpie-push.kfiducia.workers.dev".into()));
-        assert_eq!(relay_base("https://Kelpie-Push.KF.workers.dev/", &[]), Ok("https://kelpie-push.kf.workers.dev".into()));
-        let listed = vec!["relay.example.dev".to_owned()];
+        assert_eq!(relay_base("https://herdr-push.kfiducia.workers.dev", &[]), Ok("https://herdr-push.kfiducia.workers.dev".into()));
+        assert_eq!(relay_base("https://Kelpie-Push.KFiducia.workers.dev/", &[]), Ok("https://kelpie-push.kfiducia.workers.dev".into()));
+        assert_eq!(relay_base("https://Herdr-Push.KFIDUCIA.workers.dev/", &[]), Ok("https://herdr-push.kfiducia.workers.dev".into()));
+        let listed = vec!["relay.example.dev".to_owned(), "kelpie-push.someone.workers.dev".to_owned()];
         assert_eq!(relay_base("https://relay.example.dev", &listed), Ok("https://relay.example.dev".into()));
+        assert_eq!(relay_base("https://Kelpie-Push.Someone.workers.dev/", &listed), Ok("https://kelpie-push.someone.workers.dev".into()), "another account's relay, listed in push.json");
+        // The same worker names on any other Cloudflare account: not without push.json.
+        for other in ["https://kelpie-push.kf.workers.dev", "https://herdr-push.kf.workers.dev", "https://kelpie-push.someone.workers.dev", "https://herdr-push.evil.workers.dev"] {
+            assert!(relay_base(other, &[]).is_err(), "{other:?}");
+        }
+        assert!(relay_base("https://herdr-push.evil.workers.dev", &listed).is_err(), "only the listed account");
         for bad in [
+            "http://kelpie-push.kfiducia.workers.dev",
+            "http://herdr-push.kfiducia.workers.dev",
+            "http://relay.example.dev",
+            "https://kelpie-push.kfiducia.workers.dev:8443",
+            "https://kelpie-push.kfiducia.workers.dev/v1",
+            "https://kelpie-push.kfiducia.workers.dev.evil.com",
+            "https://evil.kelpie-push.kfiducia.workers.dev",
+            "https://kelpie-push.kfiducia.workers.dev.",
+            "https://kfiducia.workers.dev",
+            "https://evil.kfiducia.workers.dev",
+            "https://kelpie-push.kfiducia.evil.workers.dev",
+            "https://user@kelpie-push.kfiducia.workers.dev",
             "http://herdr-push.kf.workers.dev",
             "https://evil.example.com",
             "https://workers.dev",
@@ -2009,8 +2032,8 @@ mod tests {
     #[test]
     fn a_phone_with_a_relay_entry_goes_through_the_relay_else_apns_with_push_json() {
         let config = direct_config();
-        let relay = json!({ "token": "abcd", "relay": { "url": "https://herdr-push.kf.workers.dev", "send_token": SEND_TOKEN } });
-        let through = Route::Relay { url: "https://herdr-push.kf.workers.dev".into(), send_token: SEND_TOKEN.into() };
+        let relay = json!({ "token": "abcd", "relay": { "url": "https://kelpie-push.kfiducia.workers.dev", "send_token": SEND_TOKEN } });
+        let through = Route::Relay { url: "https://kelpie-push.kfiducia.workers.dev".into(), send_token: SEND_TOKEN.into() };
         assert_eq!(route(&relay, Some(&config)), Ok(through.clone()), "the relay first, even with keys");
         assert_eq!(route(&relay, None), Ok(through), "no push.json needed");
         let plain = json!({ "token": "abcd" });
@@ -2019,10 +2042,13 @@ mod tests {
         let elsewhere = json!({ "token": "abcd", "relay": { "url": "https://evil.example.com", "send_token": SEND_TOKEN } });
         assert_eq!(route(&elsewhere, Some(&config)), Ok(Route::Direct(&config)), "a bad relay entry: APNs, and the token stays here");
         assert!(route(&elsewhere, None).is_err());
+        let other_account = json!({ "token": "abcd", "relay": { "url": "https://kelpie-push.someone.workers.dev", "send_token": SEND_TOKEN } });
+        assert_eq!(route(&other_account, Some(&config)), Ok(Route::Direct(&config)), "the relay's name on another account: APNs");
+        assert!(route(&other_account, None).is_err());
         let listed = json!({ "relay": { "url": "https://relay.example.dev", "send_token": SEND_TOKEN } });
         assert!(matches!(route(&listed, Some(&config)), Ok(Route::Relay { .. })), "push.json's relay_hosts");
         assert!(route(&listed, None).is_err(), "no push.json, no extra hosts");
-        let tokenless = json!({ "relay": { "url": "https://herdr-push.kf.workers.dev" } });
+        let tokenless = json!({ "relay": { "url": "https://kelpie-push.kfiducia.workers.dev" } });
         assert!(route(&tokenless, None).is_err());
         assert_eq!(route(&json!({ "relay": null }), Some(&config)), Ok(Route::Direct(&config)));
     }
