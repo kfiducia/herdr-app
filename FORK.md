@@ -77,11 +77,19 @@ the phone pairing and to running many Macs.
   every Mac. Through the relay each Mac sends only its own agents' counts (on change, and every 3
   minutes while it has any), and the relay adds every Mac's up and sends the phone the total, so
   Macs that don't link to each other still add up instead of taking turns on the lock screen. A
-  Mac that stops reporting drops out of the total after 10 minutes. Phones without the relay get
-  the counts straight from APNs, from one Mac elected among those linked (it can't see Macs it
-  isn't linked to). The relay has to understand this before a Mac sends it: deploy the relay
-  first ([kelpie `relay/CONTRACT.md`](https://github.com/kfiducia/kelpie), "Summed Live
-  Activity"); older builds of this app keep working against it unchanged.
+  Mac that stops reporting drops out of the total after 10 minutes. Machines that don't report
+  their own (a Linux box with only a core, or a Mac whose app is off or doesn't push) are counted
+  by the first-named reporting Mac linked to them; one linked to two groups of Macs that don't
+  link to each other counts twice. Phones without the relay get the counts straight from APNs,
+  from one Mac elected among those linked (it can't see Macs it isn't linked to); so does a phone
+  whose relay won't sum (a relay from before this, or a Mac still on the phone's original send
+  token), for 10 minutes at a time. Deploy the relay first ([kelpie
+  `relay/CONTRACT.md`](https://github.com/kfiducia/kelpie), "Summed Live Activity"); against an
+  older relay this build falls back to the election and tries summing again every 10 minutes (one
+  refused report per phone each time). Mixed with older builds of this app, which still elect one Mac
+  and send its totals unsummed: the phone alternates between those totals and the relay's sum
+  until every Mac runs this build (an older Mac no longer steps aside for a new one, which
+  doesn't take part in its election).
 - macOS system notifications for agents needing you, with `herdr://` links back to the terminal.
   (Upstream added its own system notifications after 0.1.21; the next merge reconciles the two.)
 - Menu bar status (Herdr's ram icon, then each nonzero count in the Live Activity's colours) and
