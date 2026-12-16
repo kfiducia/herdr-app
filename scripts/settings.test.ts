@@ -142,7 +142,7 @@ mock.module("herdr", () => ({
 }));
 const { default: Settings } = await import("../defaults/frame/settings/main.js");
 const { palette } = await import("../defaults/frame/settings/ui.js");
-const { ago, phoneFacts, testLine, REMOVE_WARNING } = await import("../defaults/frame/settings/pages/alerts.js");
+const { ago, phoneFacts, testLine, REMOVE_WARNING, REMOVE_TOKEN_NOTE } = await import("../defaults/frame/settings/pages/alerts.js");
 const { surfaces } = await import("../defaults/mods/machine-add/main.js");
 
 function contrastRatio(a: string, b: string) {
@@ -687,8 +687,14 @@ test("Phones: the switch, Send test, Remove (which warns first) and Allow again 
     const asking = view.alerts(palette({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" }));
     expect(words(asking)).toContain(REMOVE_WARNING);
     expect(REMOVE_WARNING).toContain("~/.ssh/authorized_keys");
+    expect(words(asking).some((w) => w.includes(REMOVE_TOKEN_NOTE))).toBe(true);
     control(asking, "st-phone-p1-remove-confirm")!.click!(null, cx);
     expect(commandArgs).toEqual([["push.phone_remove", { phone: "p1" }]]);
+    // A phones.json that can't be read, and a command that failed, say so in the group.
+    view.phones = { ...view.phones, notice: "phones.json can't be read: bad", command_error: { command: "push.phone_alerts", error: "no phone p9" } };
+    const troubled = words(view.alerts(palette({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" })));
+    expect(troubled).toContain("phones.json can't be read: bad");
+    expect(troubled).toContain("no phone p9");
   } finally {
     record = false;
   }

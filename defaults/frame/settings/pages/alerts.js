@@ -15,6 +15,7 @@ const STATUS = {
 const ROUTE = { relay: "Through the relay", direct: "Straight to Apple (APNs)", none: "No way to send yet" };
 
 export const REMOVE_WARNING = "Stops alerts to this phone from this Mac. The phone can still connect and use this Mac; to fully revoke it, remove its key from ~/.ssh/authorized_keys.";
+export const REMOVE_TOKEN_NOTE = "Its relay token isn't revoked: alerts stop because this Mac stops sending them.";
 
 export function ago(ms, now = Date.now()) {
   if (!ms) return null;
@@ -106,7 +107,7 @@ export const alertsPage = {
         ? v_flex().pl(30).pt(2).gap(8)
           .child(div().text_size(12).line_height("17px").text_color(t.foreground).child(REMOVE_WARNING))
           .child(div().text_size(11.5).line_height("16px").text_color(t.muted)
-            .child("It can't add itself back for alerts: Allow again under Removed phones."))
+            .child(`${REMOVE_TOKEN_NOTE} It can't add itself back for alerts: Allow again under Removed phones.`))
           .child(h_flex().gap(8)
             .child(this.button(t, id + "-remove-cancel", "Cancel", (_e, cx) => { this.removingPhone = null; cx.notify(); }))
             .child(this.button(t, id + "-remove-confirm", "Stop alerts to this phone",
@@ -129,7 +130,10 @@ export const alertsPage = {
     const rows = phones.length
       ? phones.map(phone => this.phoneRow(t, phone, view.test))
       : [this.row(t, "No phones yet", "A phone gets alerts from this Mac once Kelpie connects to it and registers. It shows here then.")];
-    if (this.phonesError) rows.unshift(this.row(t, "Phones", this.notice(t, this.phonesError)));
+    // phones.json can't be read (nothing, or only the last good choices, is sent), or a command failed.
+    for (const problem of [view.notice, view.command_error?.error, this.phonesError].filter(Boolean).reverse()) {
+      rows.unshift(this.row(t, "Phones", this.notice(t, problem)));
+    }
     const groups = [this.group(t, "Phones", rows,
       "Phones get alerts from this Mac when nobody has used any Mac for 10 minutes. Send alerts off keeps a phone listed but sends it nothing from this Mac; Remove also keeps it from registering again.",
       phones.length ? String(phones.length) : undefined)];

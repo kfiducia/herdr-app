@@ -3,8 +3,11 @@
 //! reads the documents and files and sends.
 //!
 //! - **This Mac's choices**, `phones.json` in the app's config folder (local, so a phone can't
-//!   change them): `{"off": ["<device id>"…], "removed": {"<device id>": {"name", "key", "at_ms"}}}`.
-//!   `off` is the per-phone "Send alerts" switch. `removed` phones get nothing from this Mac and
+//!   change them): `{"off": ["<device id>"…], "off_keys": ["<key>"…], "removed": {"<device id>": {"name", "key", "at_ms"}}}`.
+//!   `off` is the per-phone "Send alerts" switch, by device id and (`off_keys`) by the SHA-256
+//!   of the phone's notify key, so a phone that registers again under a new id stays off. A
+//!   `phones.json` that can't be read fails closed (push.rs keeps the last good one, or sends
+//!   nothing: `Choices::closed`). `removed` phones get nothing from this Mac and
 //!   are left out of the list until allowed again, even if they write a new record into
 //!   `herdr-mobile-devices` (matched by their device id, or by `key`, the SHA-256 of their
 //!   notify key, so a new device id with the same key is still removed). Removing stops alerts
@@ -85,8 +88,22 @@ pub struct Removed {
 pub struct Choices {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub off: BTreeSet<String>,
+    /// `key_hash` of the notify keys of phones switched off.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub off_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub removed: BTreeMap<String, Removed>,
+    /// `phones.json` couldn't be read and there was never a good copy: nothing is sent.
+    #[serde(skip)]
+    pub closed: bool,
+}
+
+/// The longest phone name kept or shown, in characters (a record's name is the phone's to write).
+pub const NAME_MAX: usize = 100;
+
+/// A phone's name as kept and shown: at most `NAME_MAX` characters.
+pub fn short_name(name: &str) -> String {
+    name.chars().take(NAME_MAX).collect()
 }
 
 /// Whether this Mac sends a phone alerts.
@@ -97,6 +114,8 @@ pub enum Gate {
     Off,
     /// Removed: not sent anything and not listed until allowed again.
     Removed,
+    /// `phones.json` can't be read (and no good copy is known): nothing is sent.
+    Unreadable,
 }
 
 /// SHA-256 of a notify key as the device record carries it (base64), in hex: enough to know the
@@ -125,26 +144,45 @@ impl Choices {
         self.removed.iter().find(|(_, r)| r.key == key).map(|(id, _)| id.as_str())
     }
 
-    pub fn gate(&self, id: &str, device: &Value) -> Gate {
-        if self.removed_as(id, device).is_some() {
-            Gate::Removed
-        } else if self.off.contains(id) {
-            Gate::Off
-        } else {
-            Gate::Send
-        }
+    /// Every phone gated as `Unreadable`: for a `phones.json` that never read.
+    pub fn closed() -> Self {
+        Self { closed: true, ..Self::default() }
     }
 
-    /// The "Send alerts" switch. Returns whether anything changed.
-    pub fn set_alerts(&mut self, id: &str, on: bool) -> bool {
-        if on { self.off.remove(id) } else { self.off.insert(id.to_owned()) }
+    pub fn gate(&self, id: &str, device: &Value) -> Gate {
+        if self.closed {
+            return Gate::Unreadable;
+        }
+        if self.removed_as(id, device).is_some() {
+            return Gate::Removed;
+        }
+        let key = key_hash(notify_key(device));
+        if self.off.contains(id) || (!key.is_empty() && self.off_keys.contains(&key)) { Gate::Off } else { Gate::Send }
+    }
+
+    /// The "Send alerts" switch for a phone (its record gives its key). Returns whether anything
+    /// changed.
+    pub fn set_alerts(&mut self, id: &str, device: Option<&Value>, on: bool) -> bool {
+        let key = device.map(|d| key_hash(notify_key(d))).unwrap_or_default();
+        let before = (self.off.clone(), self.off_keys.clone());
+        if on {
+            self.off.remove(id);
+            self.off_keys.remove(&key);
+        } else {
+            self.off.insert(id.to_owned());
+            if !key.is_empty() {
+                self.off_keys.insert(key);
+            }
+        }
+        before != (self.off.clone(), self.off_keys.clone())
     }
 
     /// Removes a phone (its record, if still there, gives its name and key).
     pub fn remove(&mut self, id: &str, device: Option<&Value>, now: u64) {
-        let name = device.map(name_of).filter(|n| !n.is_empty()).unwrap_or(id).to_owned();
+        let name = short_name(device.map(name_of).filter(|n| !n.is_empty()).unwrap_or(id));
         let key = device.map(|d| key_hash(notify_key(d))).unwrap_or_default();
         self.off.remove(id);
+        self.off_keys.remove(&key);
         self.removed.insert(id.to_owned(), Removed { name, key, at_ms: now });
     }
 
@@ -201,8 +239,10 @@ impl Status {
 
 /// A listed phone's status, and one plain sentence saying why when it isn't getting alerts.
 pub fn status(gate: Gate, via: Via, health: Option<&Health>) -> (Status, &'static str) {
-    if gate != Gate::Send {
-        return (Status::Paused, "Send alerts is off for this phone on this Mac.");
+    match gate {
+        Gate::Send => {}
+        Gate::Unreadable => return (Status::Paused, "This Mac's phones.json can't be read, so it sends no alerts to any phone until it's fixed."),
+        Gate::Off | Gate::Removed => return (Status::Paused, "Send alerts is off for this phone on this Mac."),
     }
     if via == Via::None {
         return (Status::Paused, "This Mac has no way to send to it yet: the phone hasn't given it a relay token, and push.json has no APNs keys.");
@@ -222,7 +262,7 @@ pub fn status_doc(core: &str, devices: &Value, choices: &Choices, health: &HashM
         let mut entry = serde_json::to_value(health.get(id).cloned().unwrap_or_default()).unwrap_or_else(|_| json!({}));
         match choices.gate(id, device) {
             Gate::Send => {}
-            Gate::Off => entry["off"] = json!(true),
+            Gate::Off | Gate::Unreadable => entry["off"] = json!(true),
             Gate::Removed => entry["removed"] = json!(true),
         }
         phones.insert(id.clone(), entry);
@@ -248,7 +288,7 @@ pub fn view(core: &str, devices: &Value, choices: &Choices, health: &HashMap<Str
         let (status, detail) = status(gate, way, h);
         phones.push(json!({
             "id": id,
-            "name": Some(name_of(device)).filter(|n| !n.is_empty()).unwrap_or("Phone"),
+            "name": short_name(Some(name_of(device)).filter(|n| !n.is_empty()).unwrap_or("Phone")),
             "route": way.word(),
             "registered_ms": device.get("updated_ms").and_then(Value::as_u64),
             "ok_ms": h.and_then(|h| h.ok_ms),
@@ -260,7 +300,7 @@ pub fn view(core: &str, devices: &Value, choices: &Choices, health: &HashMap<Str
         }));
     }
     phones.sort_by(|a, b| (a["name"].as_str(), a["id"].as_str()).cmp(&(b["name"].as_str(), b["id"].as_str())));
-    let removed: Vec<Value> = choices.removed.iter().map(|(id, r)| json!({ "id": id, "name": r.name, "at_ms": r.at_ms })).collect();
+    let removed: Vec<Value> = choices.removed.iter().map(|(id, r)| json!({ "id": id, "name": short_name(&r.name), "at_ms": r.at_ms })).collect();
     let mut out = json!({ "v": 1, "core": core, "phones": phones, "removed": removed });
     if let Some(test) = test {
         out["test"] = test.clone();
@@ -302,17 +342,69 @@ mod tests {
         let mut c = Choices::default();
         let d = device("Kyle's iPhone", "KEY");
         assert_eq!(c.gate("p1", &d), Gate::Send);
-        assert!(c.set_alerts("p1", false));
+        assert!(c.set_alerts("p1", Some(&d), false));
         assert_eq!(c.gate("p1", &d), Gate::Off);
-        assert!(!c.set_alerts("p1", false), "already off");
-        assert!(c.set_alerts("p1", true));
+        assert!(!c.set_alerts("p1", Some(&d), false), "already off");
+        assert!(c.set_alerts("p1", Some(&d), true));
         assert_eq!(c.gate("p1", &d), Gate::Send);
+    }
+
+    #[test]
+    fn a_phone_switched_off_stays_off_under_a_new_device_id_with_the_same_key() {
+        let mut c = Choices::default();
+        c.set_alerts("p1", Some(&device("iPhone", "KEY")), false);
+        assert_eq!(c.gate("p2", &device("iPhone", "KEY")), Gate::Off, "registered again under a new id");
+        assert_eq!(c.gate("p3", &device("iPad", "OTHER")), Gate::Send);
+        // Switched on from its new id: on under both.
+        assert!(c.set_alerts("p2", Some(&device("iPhone", "KEY")), true));
+        assert_eq!(c.gate("p2", &device("iPhone", "KEY")), Gate::Send);
+        assert!(c.off_keys.is_empty());
+        // Removing it clears its switch, keys included.
+        c.set_alerts("p1", Some(&device("iPhone", "KEY")), false);
+        c.remove("p1", Some(&device("iPhone", "KEY")), 1);
+        assert!(c.off.is_empty() && c.off_keys.is_empty());
+    }
+
+    #[test]
+    fn choices_that_never_read_send_nothing() {
+        let c = Choices::closed();
+        let d = device("iPhone", "KEY");
+        assert_eq!(c.gate("p1", &d), Gate::Unreadable);
+        let (s, why) = status(Gate::Unreadable, Via::Relay, None);
+        assert_eq!(s, Status::Paused);
+        assert!(why.contains("phones.json"));
+        let doc = status_doc("studio", &json!({ "p1": d }), &c, &HashMap::new());
+        assert_eq!(doc["phones"]["p1"], json!({ "off": true }), "the phone hears alerts are off");
+        assert_eq!(serde_json::to_value(&c).unwrap(), json!({}), "the flag is never written");
+    }
+
+    #[test]
+    fn a_gated_phones_live_activity_is_taken_back() {
+        use super::super::{Counts, relay_activity_body, take_back};
+        assert_eq!(take_back("tok send", true), (false, true), "summed: zero as this Mac's share");
+        assert_eq!(take_back("tok send unsummed", true), (true, false), "unsummed: an end");
+        assert_eq!(take_back("tok", false), (true, false), "APNs: an end");
+        let body = relay_activity_body(Counts::default(), 1_000, 5, false, true);
+        assert_eq!(body["scope"], "mac");
+        assert_eq!((body["content_state"]["needsYou"].as_u64(), body["content_state"]["working"].as_u64(), body["content_state"]["done"].as_u64()), (Some(0), Some(0), Some(0)));
+        assert_eq!(relay_activity_body(Counts::default(), 1_000, 5, true, false)["event"], "end");
+    }
+
+    #[test]
+    fn a_long_name_is_cut() {
+        let long = "x".repeat(500);
+        let devices = json!({ "p1": device(&long, "K") });
+        let v = view("studio", &devices, &Choices::default(), &HashMap::new(), |_| Via::Relay, None);
+        assert_eq!(v["phones"][0]["name"].as_str().unwrap().chars().count(), NAME_MAX);
+        let mut c = Choices::default();
+        c.remove("p1", Some(&devices["p1"]), 1);
+        assert_eq!(c.removed["p1"].name.chars().count(), NAME_MAX);
     }
 
     #[test]
     fn a_removed_phone_stays_removed_under_a_new_device_id_with_the_same_key() {
         let mut c = Choices::default();
-        c.set_alerts("p1", false);
+        c.set_alerts("p1", None, false);
         c.remove("p1", Some(&device("Kyle's iPhone", "KEY")), 5);
         assert!(c.off.is_empty(), "removing clears the switch");
         assert_eq!(c.removed["p1"], Removed { name: "Kyle's iPhone".into(), key: key_hash("KEY"), at_ms: 5 });
@@ -372,7 +464,7 @@ mod tests {
     fn the_status_doc_tells_each_phone_only_what_this_mac_knows() {
         let devices = json!({ "p1": device("iPhone", "K1"), "p2": device("iPad", "K2"), "p3": device("Old", "K3") });
         let mut c = Choices::default();
-        c.set_alerts("p2", false);
+        c.set_alerts("p2", Some(&devices["p2"]), false);
         c.remove("p3", Some(&devices["p3"]), 9);
         c.remove("gone", None, 9);
         let mut health = HashMap::new();
@@ -396,7 +488,7 @@ mod tests {
     fn the_view_lists_phones_by_name_and_removed_ones_apart() {
         let devices = json!({ "b": device("Zed's phone", "K1"), "a": device("", "K2"), "r": device("Old", "K3") });
         let mut c = Choices::default();
-        c.set_alerts("a", false);
+        c.set_alerts("a", Some(&devices["a"]), false);
         c.remove("r", Some(&devices["r"]), 9);
         let mut health = HashMap::new();
         health.entry("b".to_owned()).or_insert_with(Health::default).record(Err(Fail::Failed), 5);
