@@ -125,7 +125,20 @@ impl Config {
     fn has_apns(&self) -> bool {
         !self.team.is_empty() && !self.topic.is_empty()
     }
+
+    /// Why a `push.json` that starts on APNs (keys, team or topic) still can't send to it, naming
+    /// the missing fields; `None` when APNs is set up or not attempted (relay only).
+    fn apns_gap(&self) -> Option<String> {
+        if self.has_apns() || (self.team.is_empty() && self.topic.is_empty() && self.keys.is_empty()) {
+            return None;
+        }
+        let missing: Vec<&str> = [("team", self.team.is_empty()), ("topic", self.topic.is_empty())].into_iter().filter_map(|(f, m)| m.then_some(f)).collect();
+        Some(format!("push.json has no {}, so pushes don't go straight to APNs (relay only)", missing.join(" or ")))
+    }
 }
+
+/// The last `apns_gap` warned about, so it's logged once (again only if it changes).
+static APNS_GAP: Mutex<Option<String>> = Mutex::new(None);
 
 fn config_path() -> PathBuf {
     crate::mods::app_dir().join("push.json")
@@ -133,8 +146,16 @@ fn config_path() -> PathBuf {
 
 fn config() -> Option<Config> {
     let text = std::fs::read_to_string(config_path()).ok()?;
-    match serde_json::from_str(&text) {
-        Ok(c) => Some(c),
+    match serde_json::from_str::<Config>(&text) {
+        Ok(c) => {
+            let gap = c.apns_gap();
+            let mut last = APNS_GAP.lock().unwrap_or_else(|p| p.into_inner());
+            if gap.is_some() && *last != gap {
+                tracing::warn!("{}", gap.as_deref().unwrap_or_default());
+            }
+            *last = gap;
+            Some(c)
+        }
         Err(e) => {
             tracing::warn!("push.json: {e}");
             None
@@ -1105,7 +1126,8 @@ const RELAY_RETRY_MAX_MS: u64 = 60 * 60 * 1000;
 const RELAY_THREAD_MAX: usize = 64;
 
 fn pushes_on(core: &Core) -> bool {
-    if config().is_some_and(|c| c.has_apns()) {
+    let config = config();
+    if config.as_ref().is_some_and(Config::has_apns) {
         return true;
     }
     let mut on = ON.lock().unwrap_or_else(|e| e.into_inner());
@@ -1114,14 +1136,18 @@ fn pushes_on(core: &Core) -> bool {
     {
         return was;
     }
-    let now = core.call("doc.get", json!({ "name": DEVICES_DOC })).ok().is_some_and(|d| push_enabled(false, d.get("value").unwrap_or(&Value::Null)));
+    let now = core.call("doc.get", json!({ "name": DEVICES_DOC })).ok().is_some_and(|d| push_enabled(config.as_ref(), d.get("value").unwrap_or(&Value::Null)));
     *on = Some((now, Instant::now()));
     now
 }
 
 /// Pushes are on with `push.json`, or when any phone in the devices doc has a relay entry.
-fn push_enabled(has_config: bool, devices: &Value) -> bool {
-    has_config || devices.as_object().is_some_and(|d| d.values().any(|device| device.get("relay").is_some_and(|r| r.is_object())))
+/// A relay entry counts only when this Mac would actually send to it (`relay_route`): a Mac that
+/// can't deliver anywhere mustn't announce itself in `SENDER_DOC` and win the Live Activity
+/// election, then skip every phone.
+fn push_enabled(config: Option<&Config>, devices: &Value) -> bool {
+    let extra = config.map_or(&[][..], |c| c.relay_hosts.as_slice());
+    config.is_some_and(Config::has_apns) || devices.as_object().is_some_and(|d| d.values().any(|device| device.get("relay").is_some_and(|r| relay_route(r, extra).is_ok())))
 }
 
 /// How one phone is pushed.
@@ -1139,14 +1165,8 @@ enum Route<'a> {
 fn route<'a>(device: &Value, config: Option<&'a Config>) -> Result<Route<'a>, String> {
     let extra = config.map_or(&[][..], |c| c.relay_hosts.as_slice());
     let apns = config.filter(|c| c.has_apns());
-    let relay = device.get("relay").filter(|r| !r.is_null()).map(|relay| {
-        let url = relay_base(relay.get("url").and_then(Value::as_str).unwrap_or_default(), extra)?;
-        let send_token = relay.get("send_token").and_then(Value::as_str).unwrap_or_default();
-        if !send_token_ok(send_token) {
-            return Err("relay send token is missing or has unexpected characters".to_owned());
-        }
-        Ok(Route::Relay { url, send_token: send_token.to_owned() })
-    });
+    let relay = device.get("relay").filter(|r| !r.is_null()).map(|relay| relay_route(relay, extra));
+    // Keyed by the error, which names the host: once per host (and per kind of bad entry).
     let warn_once = |e: &String, instead: &str| {
         if BAD_RELAYS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).insert(e.clone()) {
             tracing::warn!("push: ignoring a phone's relay entry ({e}); {instead}");
@@ -1165,6 +1185,16 @@ fn route<'a>(device: &Value, config: Option<&'a Config>) -> Result<Route<'a>, St
         (None, Some(config)) => Ok(Route::Direct(config)),
         (None, None) => Err(NO_ROUTE.into()),
     }
+}
+
+/// A phone's relay entry, if this Mac would send to it: a trusted host and a well-formed token.
+fn relay_route<'a>(relay: &Value, extra_hosts: &[String]) -> Result<Route<'a>, String> {
+    let url = relay_base(relay.get("url").and_then(Value::as_str).unwrap_or_default(), extra_hosts)?;
+    let send_token = relay.get("send_token").and_then(Value::as_str).unwrap_or_default();
+    if !send_token_ok(send_token) {
+        return Err("relay send token is missing or has unexpected characters".to_owned());
+    }
+    Ok(Route::Relay { url, send_token: send_token.to_owned() })
 }
 
 /// The relays trusted without `push.json`: the fork's own worker on Kyle's Cloudflare account
@@ -2104,12 +2134,43 @@ mod tests {
 
     #[test]
     fn pushes_are_on_with_push_json_or_a_phone_with_a_relay_entry() {
-        let relay = json!({ "d1": { "token": "ab" }, "d2": { "relay": { "url": "https://x.workers.dev", "send_token": SEND_TOKEN } } });
-        assert!(push_enabled(false, &relay), "no push.json: the relay is enough");
-        assert!(!push_enabled(false, &json!({ "d1": { "token": "ab" } })), "no keys, no relay: off");
-        assert!(!push_enabled(false, &Value::Null), "no devices doc");
-        assert!(!push_enabled(false, &json!({ "d1": { "relay": null } })));
-        assert!(push_enabled(true, &Value::Null), "push.json alone, as before");
+        let relay = json!({ "d1": { "token": "ab" }, "d2": { "relay": { "url": "https://kelpie-push.kfiducia.workers.dev", "send_token": SEND_TOKEN } } });
+        assert!(push_enabled(None, &relay), "no push.json: the relay is enough");
+        assert!(!push_enabled(None, &json!({ "d1": { "token": "ab" } })), "no keys, no relay: off");
+        assert!(!push_enabled(None, &Value::Null), "no devices doc");
+        assert!(!push_enabled(None, &json!({ "d1": { "relay": null } })));
+        let config = direct_config();
+        assert!(push_enabled(Some(&config), &Value::Null), "push.json alone, as before");
+    }
+
+    #[test]
+    fn a_mac_that_cant_reach_any_phone_s_relay_stays_out_of_the_live_activity_election() {
+        // pushes_on gates this Mac's SENDER_DOC, which is what makes it a candidate in
+        // sends_activity; a relay it won't send to mustn't put it there.
+        let untrusted = json!({ "d1": { "relay": { "url": "https://kelpie-push.someone.workers.dev", "send_token": SEND_TOKEN } } });
+        assert!(!push_enabled(None, &untrusted), "another account's relay: off");
+        let bad_token = json!({ "d1": { "relay": { "url": "https://kelpie-push.kfiducia.workers.dev", "send_token": "x" } } });
+        assert!(!push_enabled(None, &bad_token), "a token this Mac won't send: off");
+        assert!(!push_enabled(None, &json!({ "d1": { "relay": { "url": "https://kelpie-push.kfiducia.workers.dev" } } })));
+        let relay_only: Config = serde_json::from_str(r#"{"relay_hosts": ["kelpie-push.someone.workers.dev"]}"#).unwrap();
+        assert!(push_enabled(Some(&relay_only), &untrusted), "listed in push.json: on");
+        assert!(!push_enabled(Some(&relay_only), &json!({ "d1": { "token": "ab" } })), "relay_hosts alone is not APNs");
+        // Why it matters: an announced `a-mac` that can't deliver would keep `b-mac` from sending;
+        // unannounced, `b-mac` sends.
+        assert!(!sends_activity("b-mac", &[json!({ "core": "a-mac", "alive_ms": 1_000 })], 1_000));
+        assert!(sends_activity("b-mac", &[], 1_000));
+    }
+
+    #[test]
+    fn a_push_json_that_starts_on_apns_but_can_t_use_it_says_what_s_missing() {
+        let parse = |s: &str| serde_json::from_str::<Config>(s).unwrap();
+        assert_eq!(parse(r#"{"relay_hosts": ["r.example.dev"]}"#).apns_gap(), None, "relay only, on purpose");
+        assert_eq!(parse("{}").apns_gap(), None);
+        assert_eq!(parse(r#"{"team": "T", "topic": "t"}"#).apns_gap(), None, "set up");
+        assert_eq!(parse(r#"{"team": "T"}"#).apns_gap().as_deref(), Some("push.json has no topic, so pushes don't go straight to APNs (relay only)"));
+        assert_eq!(parse(r#"{"topic": "t"}"#).apns_gap().as_deref(), Some("push.json has no team, so pushes don't go straight to APNs (relay only)"));
+        let keys_only = parse(r#"{"keys": {"production": {"key_id": "K", "p8": "a.p8"}}}"#);
+        assert_eq!(keys_only.apns_gap().as_deref(), Some("push.json has no team or topic, so pushes don't go straight to APNs (relay only)"));
     }
 
     #[test]

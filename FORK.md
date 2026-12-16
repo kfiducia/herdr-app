@@ -55,7 +55,11 @@ the phone pairing and to running many Macs.
   own relay on another account? List its host there; a worker of the same name on another
   workers.dev subdomain isn't trusted otherwise. A relay-only Mac needs no APNs keys for this:
   `{"relay_hosts": ["kelpie-push.<you>.workers.dev"]}` is a complete `push.json`. A phone whose
-  relay isn't trusted is logged once (naming the host) and gets APNs, or no push without keys.
+  relay isn't trusted is logged once as a warning (naming the host) and gets APNs, or no push
+  without keys; a `push.json` with only some APNs fields (say keys but no `team`) is warned
+  about too, naming what's missing. **Upgrading:** phones registered with a relay on another
+  account stop getting pushes from this version on until that host is added to `relay_hosts`
+  (Kelpie registers with `kelpie-push.kfiducia.workers.dev`, so its phones are unaffected).
   The `kfiducia` workers.dev subdomain must never be renamed or released before a herdr-app
   release drops it from `RELAY_HOSTS` (`src/push.rs`): whoever claimed the name next would get
   every phone's send token.
