@@ -2087,11 +2087,10 @@ pub fn phone_command(name: &str, args: &Value) -> Result<(), String> {
             Box::new(move || {
                 // Off needs the phone's record (its key keeps it off under a new id). On never
                 // does: a phone whose record is gone can always be switched back on.
-                let device = if on {
-                    device_record(&core, &phone).ok().flatten()
-                } else {
-                    Some(device_record(&core, &phone)?.ok_or_else(|| format!("no phone {phone} has a push record on this Mac"))?)
-                };
+                let device = device_record(&core, &phone)?;
+                if !on && device.is_none() {
+                    return Err(format!("no phone {phone} has a push record on this Mac"));
+                }
                 change_choices(|c| {
                     c.set_alerts(&phone, device.as_ref(), on);
                 })

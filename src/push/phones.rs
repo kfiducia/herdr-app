@@ -91,28 +91,14 @@ pub struct Choices {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub off: BTreeSet<String>,
     /// `key_hash` of the notify keys of phones switched off, each to the device id it was
-    /// switched off from ("" when read from the older list form).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "off_keys_either")]
+    /// switched off from.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub off_keys: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub removed: BTreeMap<String, Removed>,
     /// `phones.json` couldn't be read and there was never a good copy: nothing is sent.
     #[serde(skip)]
     pub closed: bool,
-}
-
-/// `off_keys` as a map, or as the plain list of keys an earlier build wrote.
-fn off_keys_either<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Either {
-        Map(BTreeMap<String, String>),
-        List(BTreeSet<String>),
-    }
-    Ok(match <Either as serde::Deserialize>::deserialize(d)? {
-        Either::Map(m) => m,
-        Either::List(l) => l.into_iter().map(|k| (k, String::new())).collect(),
-    })
 }
 
 /// The longest phone name kept or shown, in characters (a record's name is the phone's to write).
@@ -400,14 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn off_keys_written_as_a_list_by_an_earlier_build_still_read() {
-        let c: Choices = serde_json::from_value(json!({ "off": ["p1"], "off_keys": [key_hash("KEY")] })).unwrap();
-        assert_eq!(c.gate("p2", &device("iPhone", "KEY")), Gate::Off);
-        let c: Choices = serde_json::from_value(json!({ "off_keys": { key_hash("KEY"): "p1" } })).unwrap();
-        assert_eq!(c.off_keys.get(&key_hash("KEY")).map(String::as_str), Some("p1"));
-    }
-
-    #[test]
     fn choices_that_never_read_send_nothing() {
         let c = Choices::closed();
         let d = device("iPhone", "KEY");
@@ -473,8 +451,9 @@ mod tests {
 
     #[test]
     fn choices_read_and_write_as_documented() {
-        let c: Choices = serde_json::from_str(r#"{"off":["a"],"removed":{"b":{"name":"iPad","key":"k","at_ms":3}}}"#).unwrap();
+        let c: Choices = serde_json::from_str(r#"{"off":["a"],"off_keys":{"h":"a"},"removed":{"b":{"name":"iPad","key":"k","at_ms":3}}}"#).unwrap();
         assert!(c.off.contains("a"));
+        assert_eq!(c.off_keys["h"], "a");
         assert_eq!(c.removed["b"].name, "iPad");
         assert_eq!(serde_json::to_value(Choices::default()).unwrap(), json!({}), "nothing chosen writes {{}}");
         let empty: Choices = serde_json::from_str("{}").unwrap();
