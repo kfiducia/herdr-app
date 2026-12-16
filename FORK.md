@@ -53,7 +53,12 @@ the phone pairing and to running many Macs.
   `kelpie-push.kfiducia.workers.dev` or `herdr-push.kfiducia.workers.dev` (the relay on this
   fork's Cloudflare account), or to a host listed in `push.json`'s `relay_hosts`. Running your
   own relay on another account? List its host there; a worker of the same name on another
-  workers.dev subdomain isn't trusted otherwise.
+  workers.dev subdomain isn't trusted otherwise. A relay-only Mac needs no APNs keys for this:
+  `{"relay_hosts": ["kelpie-push.<you>.workers.dev"]}` is a complete `push.json`. A phone whose
+  relay isn't trusted is logged once (naming the host) and gets APNs, or no push without keys.
+  The `kfiducia` workers.dev subdomain must never be renamed or released before a herdr-app
+  release drops it from `RELAY_HOSTS` (`src/push.rs`): whoever claimed the name next would get
+  every phone's send token.
 - **Presence** decides who gets told: each Mac records when it was last used and what it shows,
   and each phone what it has open ([docs/presence.md](docs/presence.md)). A phone reading a
   terminal gets no push about it; a Mac nobody's at doesn't ring.
