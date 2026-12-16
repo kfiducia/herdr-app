@@ -25,9 +25,10 @@
 //! `relay: {"url": "https://…workers.dev", "send_token": "…"}` into its device record. Pushes to
 //! that phone go to `POST {url}/v1/push` with the token instead of to APNs, so a Mac with no
 //! `push.json` (no APNs keys) still pushes; pushes are on when `push.json` exists or any phone
-//! has a relay entry. Only `https://herdr-push.<account>.workers.dev` gets the token, since anyone who
-//! can write the devices doc could otherwise point it elsewhere; `push.json` may list more hosts
-//! in `"relay_hosts": ["…"]` (for testing a relay elsewhere).
+//! has a relay entry. Only `https://kelpie-push.<account>.workers.dev` (or the older
+//! `herdr-push.<account>.workers.dev`) gets the token, since anyone who can write the devices
+//! doc could otherwise point it elsewhere; `push.json` may list more hosts in
+//! `"relay_hosts": ["…"]` (for testing a relay elsewhere).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -1144,8 +1145,8 @@ fn route<'a>(device: &Value, config: Option<&'a Config>) -> Result<Route<'a>, St
 
 /// A relay URL from the devices doc, which any herdr client can write: `https://<host>` (a
 /// trailing `/` allowed; no path, port, query or credentials), where the host is under
-/// `herdr-push.<account>.workers.dev` or listed in `push.json`'s `relay_hosts`. So the send token only goes where
-/// the relay can be.
+/// `kelpie-push.<account>.workers.dev` (or the older `herdr-push.<account>.workers.dev`) or
+/// listed in `push.json`'s `relay_hosts`. So the send token only goes where the relay can be.
 fn relay_base(url: &str, extra_hosts: &[String]) -> Result<String, String> {
     let rest = url.strip_prefix("https://").ok_or("relay url is not https://")?;
     let host = rest.strip_suffix('/').unwrap_or(rest).to_ascii_lowercase();
@@ -1153,9 +1154,10 @@ fn relay_base(url: &str, extra_hosts: &[String]) -> Result<String, String> {
     if !labels_ok {
         return Err("relay url must be https://<host> alone".into());
     }
-    // The relay's own name (`herdr-push`, on someone's workers.dev subdomain): any worker can
-    // be on workers.dev, so the name narrows it further.
-    let workers = host.strip_prefix("herdr-push.").and_then(|h| h.strip_suffix(".workers.dev")).is_some_and(|sub| !sub.is_empty() && !sub.contains('.'));
+    // The relay's own name (`kelpie-push`, or `herdr-push` from before the iPhone app's rename,
+    // on someone's workers.dev subdomain): any worker can be on workers.dev, so the name
+    // narrows it further.
+    let workers = ["kelpie-push.", "herdr-push."].iter().filter_map(|p| host.strip_prefix(p)).filter_map(|h| h.strip_suffix(".workers.dev")).any(|sub| !sub.is_empty() && !sub.contains('.'));
     if !workers && !extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
         return Err(format!("relay host {host} is not under .workers.dev nor in push.json's relay_hosts"));
     }
@@ -1962,6 +1964,8 @@ mod tests {
     fn the_send_token_only_goes_to_https_workers_dev_or_a_listed_host() {
         assert_eq!(relay_base("https://herdr-push.kf.workers.dev", &[]), Ok("https://herdr-push.kf.workers.dev".into()));
         assert_eq!(relay_base("https://Herdr-Push.KF.workers.dev/", &[]), Ok("https://herdr-push.kf.workers.dev".into()));
+        assert_eq!(relay_base("https://kelpie-push.kfiducia.workers.dev", &[]), Ok("https://kelpie-push.kfiducia.workers.dev".into()));
+        assert_eq!(relay_base("https://Kelpie-Push.KF.workers.dev/", &[]), Ok("https://kelpie-push.kf.workers.dev".into()));
         let listed = vec!["relay.example.dev".to_owned()];
         assert_eq!(relay_base("https://relay.example.dev", &listed), Ok("https://relay.example.dev".into()));
         for bad in [
@@ -1972,6 +1976,16 @@ mod tests {
             "https://herdr-push.workers.dev",
             "https://herdr-push.a.evil.workers.dev",
             "https://evil.herdr-push.kf.workers.dev",
+            "http://kelpie-push.kf.workers.dev",
+            "https://kelpie-push.workers.dev",
+            "https://kelpie-push..workers.dev",
+            "https://kelpie-push.a.b.workers.dev",
+            "https://evilkelpie-push.x.workers.dev",
+            "https://evil.kelpie-push.kf.workers.dev",
+            "https://kelpie-push.kf.workers.dev.evil.com",
+            "https://kelpie-push.kf.workers.dev:8443",
+            "https://kelpie-push.kf.workers.dev/v1",
+            "https://kelpie.kf.workers.dev",
             "https://.workers.dev",
             "https://evil.com/.workers.dev",
             "https://evil.com?.workers.dev",
