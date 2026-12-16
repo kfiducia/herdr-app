@@ -37,7 +37,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce, aead::Aead};
@@ -480,7 +480,7 @@ mod note_tests {
     }
 }
 
-fn push(core: &Core, config: Option<&Config>, terminal: &str, title: &str, body: &str) -> Result<(), String> {
+fn push(core: &Arc<Core>, config: Option<&Config>, terminal: &str, title: &str, body: &str) -> Result<(), String> {
     if let Some(who) = someone_present(core) {
         tracing::info!("push {terminal}: skipped, {who} is in use");
         return Ok(());
@@ -1867,10 +1867,9 @@ pub(crate) fn set_doc(core: &Core, name: &str, on: Option<&str>, change: impl Fn
 // ---- The Phones list (Settings > Alerts) and what each phone hears back (phones.rs).
 
 /// When each phone's alerts last went through or failed, by device id; `None` until read back
-/// from `phones::STATUS_DOC` (so it outlives a restart). Keyed to one core (`HEALTH_CORE`): a
-/// different core starts afresh.
-static HEALTH: Mutex<Option<HashMap<String, Health>>> = Mutex::new(None);
-static HEALTH_CORE: Mutex<usize> = Mutex::new(0);
+/// from `phones::STATUS_DOC` (so it outlives a restart). Kept for one core connection: a
+/// different one starts afresh.
+static HEALTH: Mutex<ForCore<Core, HashMap<String, Health>>> = Mutex::new(ForCore::new());
 /// The last `phones.json` that read, for when it later can't be (fail closed to the last good).
 static GOOD_CHOICES: Mutex<Option<Choices>> = Mutex::new(None);
 /// The last error reading `phones.json` warned about, so it's logged once.
@@ -1966,22 +1965,35 @@ fn change_choices(edit: impl FnOnce(&mut Choices)) -> Result<(), String> {
     Ok(())
 }
 
-/// A core's identity for `HEALTH_CORE` (its connection, replaced when the window reconnects).
-fn core_key(core: &Core) -> usize {
-    core as *const Core as usize
+/// A value kept for one connection (`Arc<C>`): every clone of that `Arc` gets the same value,
+/// and another connection starts from `None`. It holds the connection by `Weak`, which keeps its
+/// allocation (not the connection) alive, so a later connection can't land at the same address
+/// and be taken for it.
+struct ForCore<C, T> {
+    core: Weak<C>,
+    value: Option<T>,
 }
 
-/// The phones' send health for this core, read back from the status document the first time
-/// (only from a read that worked: a failed one is tried again next time).
-fn with_health<R>(core: &Core, f: impl FnOnce(&mut HashMap<String, Health>) -> R) -> R {
-    let mut health = HEALTH.lock().unwrap_or_else(|e| e.into_inner());
-    {
-        let mut on = HEALTH_CORE.lock().unwrap_or_else(|e| e.into_inner());
-        if *on != core_key(core) {
-            *on = core_key(core);
-            *health = None;
-        }
+impl<C, T> ForCore<C, T> {
+    const fn new() -> Self {
+        Self { core: Weak::new(), value: None }
     }
+
+    /// The value for `core`, cleared first if it was kept for another connection.
+    fn on(&mut self, core: &Arc<C>) -> &mut Option<T> {
+        if !std::ptr::eq(self.core.as_ptr(), Arc::as_ptr(core)) {
+            self.core = Arc::downgrade(core);
+            self.value = None;
+        }
+        &mut self.value
+    }
+}
+
+/// The phones' send health for this core connection, read back from the status document the
+/// first time (only from a read that worked: a failed one is tried again next time).
+fn with_health<R>(core: &Arc<Core>, f: impl FnOnce(&mut HashMap<String, Health>) -> R) -> R {
+    let mut kept = HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    let health = kept.on(core);
     if health.is_none()
         && let Ok(doc) = core.call("doc.get", json!({ "name": phones::STATUS_DOC }))
     {
@@ -1997,7 +2009,7 @@ fn with_health<R>(core: &Core, f: impl FnOnce(&mut HashMap<String, Health>) -> R
     }
 }
 
-fn record_health(core: &Core, id: &str, result: Result<(), Fail>) {
+fn record_health(core: &Arc<Core>, id: &str, result: Result<(), Fail>) {
     let now = now_ms();
     with_health(core, |h| h.entry(id.to_owned()).or_default().record(result, now));
 }
@@ -2015,7 +2027,7 @@ fn via(device: &Value, config: Option<&Config>) -> Via {
 /// `phones-status.json`, each only when it differs from what's there now (the document is read
 /// back each time, so one someone else changed or deleted is put right). Nothing is written on a
 /// Mac that has never had a phone.
-fn publish_phones(core: &Core) {
+fn publish_phones(core: &Arc<Core>) {
     let _held = PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(devices) = core.call("doc.get", json!({ "name": DEVICES_DOC })) else { return };
     let devices = devices.get("value").cloned().unwrap_or(Value::Null);
@@ -2045,10 +2057,11 @@ fn publish_phones(core: &Core) {
     let path = view_path();
     let old = std::fs::read_to_string(&path).ok();
     let empty = view["phones"].as_array().is_none_or(Vec::is_empty) && view["removed"].as_array().is_none_or(Vec::is_empty) && view.get("notice").is_none();
-    if old.as_deref() != Some(text.as_str()) && !(empty && old.is_none()) {
-        if let Err(e) = write_private(&path, text) {
-            tracing::warn!("phones-status.json: {e}");
-        }
+    if old.as_deref() != Some(text.as_str())
+        && !(empty && old.is_none())
+        && let Err(e) = write_private(&path, text)
+    {
+        tracing::warn!("phones-status.json: {e}");
     }
 }
 
@@ -2072,9 +2085,15 @@ pub fn phone_command(name: &str, args: &Value) -> Result<(), String> {
             let phone = phone()?;
             let core = core.clone();
             Box::new(move || {
-                let device = device_record(&core, &phone)?.ok_or_else(|| format!("no phone {phone} has a push record on this Mac"))?;
+                // Off needs the phone's record (its key keeps it off under a new id). On never
+                // does: a phone whose record is gone can always be switched back on.
+                let device = if on {
+                    device_record(&core, &phone).ok().flatten()
+                } else {
+                    Some(device_record(&core, &phone)?.ok_or_else(|| format!("no phone {phone} has a push record on this Mac"))?)
+                };
                 change_choices(|c| {
-                    c.set_alerts(&phone, Some(&device), on);
+                    c.set_alerts(&phone, device.as_ref(), on);
                 })
             })
         }
@@ -2144,7 +2163,7 @@ fn remove_phone(core: &Core, phone: &str) -> Result<(), String> {
 /// "Send test": a harmless note to one phone, now, whoever is at a Mac. The result shows under
 /// that phone in Settings (`LAST_TEST`, its error cut to `SHOWN_ERROR_MAX`) and counts toward its
 /// status.
-fn test_phone(core: &Core, phone: &str) {
+fn test_phone(core: &Arc<Core>, phone: &str) {
     let now = now_ms();
     let result = (|| -> Result<(), SendFail> {
         let device = device_record(core, phone)?.ok_or_else(|| "that phone has no push record on this Mac any more".to_owned())?;
@@ -2192,6 +2211,24 @@ mod tests {
     use ml_kem::{Decapsulate, DecapsulationKey, KeyExport, MlKem1024};
     use p256::ecdsa::{VerifyingKey, signature::Verifier};
     use p256::pkcs8::EncodePrivateKey;
+
+    #[test]
+    fn health_is_kept_across_clones_of_one_core_and_not_for_another() {
+        let mut kept: ForCore<u8, Vec<&str>> = ForCore::new();
+        let core = Arc::new(1u8);
+        kept.on(&core).get_or_insert_with(Vec::new).push("p1 ok");
+        // Each call site holds its own clone of the core (`current_core`, `phone_command`).
+        let (a, b) = (core.clone(), core.clone());
+        kept.on(&a).get_or_insert_with(Vec::new).push("p2 failed");
+        assert_eq!(kept.on(&b).as_deref(), Some(&["p1 ok", "p2 failed"][..]));
+        // A reconnect is another core: it starts afresh, and the old one isn't taken back for
+        // it even once dropped (its allocation is held, so the new one can't reuse its address).
+        drop((core, a, b));
+        let next = Arc::new(1u8);
+        assert_eq!(kept.on(&next), &None);
+        kept.on(&next).get_or_insert_with(Vec::new).push("p1 ok");
+        assert_eq!(kept.on(&next.clone()).as_deref(), Some(&["p1 ok"][..]));
+    }
 
     #[test]
     fn a_sealed_payload_opens_with_the_notify_key() {

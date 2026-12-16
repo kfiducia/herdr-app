@@ -3,9 +3,11 @@
 //! reads the documents and files and sends.
 //!
 //! - **This Mac's choices**, `phones.json` in the app's config folder (local, so a phone can't
-//!   change them): `{"off": ["<device id>"…], "off_keys": ["<key>"…], "removed": {"<device id>": {"name", "key", "at_ms"}}}`.
+//!   change them): `{"off": ["<device id>"…], "off_keys": {"<key>": "<device id>"…}, "removed": {"<device id>": {"name", "key", "at_ms"}}}`.
 //!   `off` is the per-phone "Send alerts" switch, by device id and (`off_keys`) by the SHA-256
-//!   of the phone's notify key, so a phone that registers again under a new id stays off. A
+//!   of the phone's notify key (mapped to the id it was switched off from), so a phone that
+//!   registers again under a new id stays off. Switching on works without the phone's record:
+//!   by its id, and every key switched off from that id. A
 //!   `phones.json` that can't be read fails closed (push.rs keeps the last good one, or sends
 //!   nothing: `Choices::closed`). `removed` phones get nothing from this Mac and
 //!   are left out of the list until allowed again, even if they write a new record into
@@ -88,14 +90,29 @@ pub struct Removed {
 pub struct Choices {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub off: BTreeSet<String>,
-    /// `key_hash` of the notify keys of phones switched off.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub off_keys: BTreeSet<String>,
+    /// `key_hash` of the notify keys of phones switched off, each to the device id it was
+    /// switched off from ("" when read from the older list form).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "off_keys_either")]
+    pub off_keys: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub removed: BTreeMap<String, Removed>,
     /// `phones.json` couldn't be read and there was never a good copy: nothing is sent.
     #[serde(skip)]
     pub closed: bool,
+}
+
+/// `off_keys` as a map, or as the plain list of keys an earlier build wrote.
+fn off_keys_either<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Map(BTreeMap<String, String>),
+        List(BTreeSet<String>),
+    }
+    Ok(match <Either as serde::Deserialize>::deserialize(d)? {
+        Either::Map(m) => m,
+        Either::List(l) => l.into_iter().map(|k| (k, String::new())).collect(),
+    })
 }
 
 /// The longest phone name kept or shown, in characters (a record's name is the phone's to write).
@@ -157,21 +174,23 @@ impl Choices {
             return Gate::Removed;
         }
         let key = key_hash(notify_key(device));
-        if self.off.contains(id) || (!key.is_empty() && self.off_keys.contains(&key)) { Gate::Off } else { Gate::Send }
+        if self.off.contains(id) || (!key.is_empty() && self.off_keys.contains_key(&key)) { Gate::Off } else { Gate::Send }
     }
 
-    /// The "Send alerts" switch for a phone (its record gives its key). Returns whether anything
-    /// changed.
+    /// The "Send alerts" switch for a phone (its record, if still there, gives its key). On
+    /// needs no record: it clears the id, every key switched off from it, and the record's key
+    /// if known. Returns whether anything changed.
     pub fn set_alerts(&mut self, id: &str, device: Option<&Value>, on: bool) -> bool {
         let key = device.map(|d| key_hash(notify_key(d))).unwrap_or_default();
         let before = (self.off.clone(), self.off_keys.clone());
         if on {
             self.off.remove(id);
             self.off_keys.remove(&key);
+            self.off_keys.retain(|_, from| from != id);
         } else {
             self.off.insert(id.to_owned());
             if !key.is_empty() {
-                self.off_keys.insert(key);
+                self.off_keys.insert(key, id.to_owned());
             }
         }
         before != (self.off.clone(), self.off_keys.clone())
@@ -363,6 +382,29 @@ mod tests {
         c.set_alerts("p1", Some(&device("iPhone", "KEY")), false);
         c.remove("p1", Some(&device("iPhone", "KEY")), 1);
         assert!(c.off.is_empty() && c.off_keys.is_empty());
+    }
+
+    #[test]
+    fn a_phone_switches_back_on_after_its_record_is_gone() {
+        let mut c = Choices::default();
+        c.set_alerts("p1", Some(&device("iPhone", "KEY")), false);
+        // Its record went away (it unregistered): on by id alone clears the id and its key.
+        assert!(c.set_alerts("p1", None, true));
+        assert!(c.off.is_empty() && c.off_keys.is_empty());
+        assert_eq!(c.gate("p1", &device("iPhone", "KEY")), Gate::Send, "it registers again");
+        assert_eq!(c.gate("p2", &device("iPhone", "KEY")), Gate::Send, "under a new id");
+        // Another phone's switch is left alone.
+        c.set_alerts("p3", Some(&device("iPad", "OTHER")), false);
+        assert!(!c.set_alerts("p1", None, true), "nothing of p1's left to clear");
+        assert_eq!(c.gate("p3", &device("iPad", "OTHER")), Gate::Off);
+    }
+
+    #[test]
+    fn off_keys_written_as_a_list_by_an_earlier_build_still_read() {
+        let c: Choices = serde_json::from_value(json!({ "off": ["p1"], "off_keys": [key_hash("KEY")] })).unwrap();
+        assert_eq!(c.gate("p2", &device("iPhone", "KEY")), Gate::Off);
+        let c: Choices = serde_json::from_value(json!({ "off_keys": { key_hash("KEY"): "p1" } })).unwrap();
+        assert_eq!(c.off_keys.get(&key_hash("KEY")).map(String::as_str), Some("p1"));
     }
 
     #[test]

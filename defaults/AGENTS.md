@@ -928,7 +928,7 @@ The main ones:
   `relay|direct|none`, `registered_ms`, `ok_ms`, `error` `refused|failed|no_route` or null,
   `alerts`, `status` `getting|paused|cant_reach`; `removed[]`; `notice` when `phones.json` can't be
   read, `command_error` when a command below failed). This Mac's choices live in `phones.json`
-  (`off`, `off_keys`, `removed`; a copy that can't be read sends by the last good one, or nothing);
+  (`off`, `off_keys` key hash to device id, `removed`; a copy that can't be read sends by the last good one, or nothing);
   change them with `push.phone_alerts {phone, on}`, `push.phone_test {phone}` (once per 5 s per phone),
   `push.phone_remove {phone}` (stops alerts only: the phone can still connect, and its relay token
   isn't revoked; remove its key from `~/.ssh/authorized_keys` to revoke it), `push.phone_allow {phone}`,
