@@ -54,9 +54,11 @@ the phone pairing and to running many Macs.
   fork's Cloudflare account), or to a host listed in `push.json`'s `relay_hosts`. Running your
   own relay on another account? List its host there; a worker of the same name on another
   workers.dev subdomain isn't trusted otherwise. A relay-only Mac needs no APNs keys for this:
-  `{"relay_hosts": ["kelpie-push.<you>.workers.dev"]}` is a complete `push.json`. A phone whose
-  relay isn't trusted is logged once as a warning (naming the host) and gets APNs, or no push
-  without keys; a `push.json` with only some APNs fields (`team`, `topic` and at least one key
+  `{"relay_hosts": ["kelpie-push.<you>.workers.dev"]}` is a complete `push.json`. **A relay on
+  any other host is never used until its host is in `relay_hosts`, and nothing on screen says
+  why:** the phone is logged once as a warning (`push: ignoring a phone's relay entry`, naming
+  the host) and gets APNs, or no push without keys, and Settings > Alerts > Phones shows it as
+  reached directly or as having no way to send. A `push.json` with only some APNs fields (`team`, `topic` and at least one key
   are all needed) is warned about too, naming what's missing. **Upgrading:** phones registered with a relay on another
   account stop getting pushes from this version on until that host is added to `relay_hosts`
   (Kelpie registers with `kelpie-push.kfiducia.workers.dev`, so its phones are unaffected).
@@ -78,12 +80,16 @@ the phone pairing and to running many Macs.
   minutes while it has any), and the relay adds every Mac's up and sends the phone the total, so
   Macs that don't link to each other still add up instead of taking turns on the lock screen. A
   Mac that stops reporting drops out of the total after 10 minutes. Machines that don't report
-  their own (a Linux box with only a core, or a Mac whose app is off or doesn't push) are counted
-  by the first-named reporting Mac linked to them; one linked to two groups of Macs that don't
-  link to each other counts twice. Phones without the relay get the counts straight from APNs,
-  from one Mac elected among those linked (it can't see Macs it isn't linked to); so does a phone
-  whose relay won't sum (a relay from before this, or a Mac still on the phone's original send
-  token), for 10 minutes at a time. Deploy the relay first ([kelpie
+  their own for a phone (a Linux box with only a core, or a Mac whose app is off, doesn't push,
+  or has that phone switched off) are counted for it by the first-named Mac linked to them that
+  reports for that phone; one linked to two groups of Macs that don't link to each other counts
+  twice. Phones without the relay get the counts straight from APNs, from one Mac elected per
+  phone among those linked (it can't see Macs it isn't linked to); so does a phone whose relay
+  won't sum (a relay from before this, or a Mac still on the phone's original send token), for
+  10 minutes at a time. While other Macs sum a phone, a relay that knows it refuses such a Mac's
+  unsummed totals (`summed_elsewhere`), and that Mac leaves the phone to them for 10 minutes at a
+  time (logged once). Removing a phone or switching it off takes back this Mac's last counts.
+  Deploy the relay first ([kelpie
   `relay/CONTRACT.md`](https://github.com/kfiducia/kelpie), "Summed Live Activity"); against an
   older relay this build falls back to the election and tries summing again every 10 minutes (one
   refused report per phone each time). Mixed with older builds of this app, which still elect one Mac

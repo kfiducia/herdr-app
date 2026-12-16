@@ -182,19 +182,35 @@ impl Choices {
         before != (self.off.clone(), self.off_keys.clone())
     }
 
-    /// Removes a phone (its record, if still there, gives its name and key).
+    /// Removes a phone (its record, if still there, gives its name and key). Its switch goes with
+    /// it: the id, the record's key, and every key switched off from that id (known even when the
+    /// record is gone), so allowing it again later sends to it.
     pub fn remove(&mut self, id: &str, device: Option<&Value>, now: u64) {
         let name = short_name(device.map(name_of).filter(|n| !n.is_empty()).unwrap_or(id));
-        let key = device.map(|d| key_hash(notify_key(d))).unwrap_or_default();
+        let mut key = device.map(|d| key_hash(notify_key(d))).unwrap_or_default();
+        if key.is_empty() {
+            // No record: the key it was switched off by (if any) still identifies the phone.
+            key = self.off_keys.iter().find(|(_, from)| *from == id).map(|(k, _)| k.clone()).unwrap_or_default();
+        }
         self.off.remove(id);
         self.off_keys.remove(&key);
+        self.off_keys.retain(|_, from| from != id);
         self.removed.insert(id.to_owned(), Removed { name, key, at_ms: now });
     }
 
-    /// Lets a removed phone get alerts again (it registers again when it next connects).
-    /// Returns whether it was removed.
+    /// Lets a removed phone get alerts again (it registers again when it next connects), switched
+    /// on: a switch left from before it was removed (a `phones.json` written by an earlier build)
+    /// is cleared too. Returns whether it was removed.
     pub fn allow(&mut self, id: &str) -> bool {
-        self.removed.remove(id).is_some()
+        let was = self.removed.remove(id);
+        if was.is_some() {
+            self.off.remove(id);
+            self.off_keys.retain(|_, from| from != id);
+            if let Some(key) = was.as_ref().map(|r| r.key.as_str()).filter(|k| !k.is_empty()) {
+                self.off_keys.remove(key);
+            }
+        }
+        was.is_some()
     }
 }
 
@@ -439,6 +455,40 @@ mod tests {
         assert!(c.allow("p1"));
         assert!(!c.allow("p1"));
         assert_eq!(c.gate("p2", &device("Renamed", "KEY")), Gate::Send);
+    }
+
+    #[test]
+    fn a_phone_switched_off_then_removed_without_a_record_stays_removed_under_a_new_id() {
+        let mut c = Choices::default();
+        let d = device("iPhone", "KEY");
+        c.set_alerts("p1", Some(&d), false);
+        c.remove("p1", None, 7);
+        assert_eq!(c.removed["p1"].key, key_hash("KEY"));
+        assert_ne!(c.gate("p2", &d), Gate::Send);
+        assert_eq!(c.gate("p2", &d), Gate::Removed);
+    }
+
+    #[test]
+    fn a_phone_switched_off_then_removed_then_allowed_gets_alerts_again() {
+        let mut c = Choices::default();
+        let d = device("iPhone", "KEY");
+        c.set_alerts("p1", Some(&d), false);
+        // Removed after its record went away: only its id is known.
+        c.remove("p1", None, 3);
+        assert!(c.off_keys.is_empty(), "keys switched off from p1 go with it");
+        assert!(c.allow("p1"));
+        assert_eq!(c.gate("p1", &d), Gate::Send, "it registers again");
+        assert_eq!(c.gate("p2", &d), Gate::Send, "under a new id");
+        // A phones.json from an earlier build that kept the switch through a removal.
+        let mut old: Choices = serde_json::from_str(&format!(r#"{{"off":["p1"],"off_keys":{{"{}":"p1"}},"removed":{{"p1":{{"name":"iPhone","key":"","at_ms":3}}}}}}"#, key_hash("KEY"))).unwrap();
+        assert!(old.allow("p1"));
+        assert_eq!(old.gate("p2", &d), Gate::Send);
+        // Another phone's switch is left alone.
+        let mut c = Choices::default();
+        c.set_alerts("p3", Some(&device("iPad", "OTHER")), false);
+        c.remove("p1", None, 4);
+        c.allow("p1");
+        assert_eq!(c.gate("p3", &device("iPad", "OTHER")), Gate::Off);
     }
 
     #[test]
