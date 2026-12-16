@@ -59,19 +59,15 @@ pub fn listen(mod_name: &str) -> async_channel::Receiver<String> {
     rx
 }
 
-/// Delivers a click to every listening copy of the mod that posted it, or
-/// holds it until a copy listens. Returns whether a mod posted it.
+/// Delivers a click to one listening copy of the mod that posted it, the one
+/// that started listening last (as a held click goes to the next copy that
+/// listens), so a click runs once however many copies are open. With none, holds
+/// it until a copy listens. Returns whether a mod posted it.
 pub fn clicked(system_tag: &str) -> bool {
     let Some((name, tag)) = parse(system_tag) else { return false };
     let delivered = LISTENERS.with_borrow_mut(|listeners| {
         listeners.retain(|(_, tx)| !tx.is_closed());
-        let mut any = false;
-        for (n, tx) in listeners.iter() {
-            if n == name {
-                any |= tx.try_send(tag.to_owned()).is_ok();
-            }
-        }
-        any
+        listeners.iter().rev().filter(|(n, _)| n == name).any(|(_, tx)| tx.try_send(tag.to_owned()).is_ok())
     });
     if !delivered {
         HELD.with_borrow_mut(|held| {
@@ -106,6 +102,12 @@ mod tests {
             assert!(clicked(&system_tag("toast", "t1")));
             assert_eq!(toast.try_recv().unwrap(), "t1");
             assert!(other.is_empty());
+            // Two copies open: the click goes to one, the newest, not to both.
+            let second = listen("toast");
+            assert!(clicked(&system_tag("toast", "t4")));
+            assert_eq!(second.try_recv().unwrap(), "t4");
+            assert!(toast.is_empty(), "delivered once");
+            drop(second);
             assert!(!clicked("herdr-test"), "not a mod's");
             assert!(toast.is_empty() && other.is_empty());
         })

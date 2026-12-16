@@ -477,6 +477,10 @@ pub fn follow_notification_clicks(cx: &mut App) {
     });
 }
 
+/// Commands that can start a terminal off the UI thread (`prepare_launch`): their reply waits
+/// for the core, so control.rs gives them longer.
+pub(crate) const LAUNCHES: &[&str] = &["space.new", "tab.new", "pane.split", "terminal.open", "window.new"];
+
 enum LaunchTarget {
     Space { name: String, tab_name: String },
     Tab { name: String },
@@ -3066,7 +3070,8 @@ impl AppWindow {
             }).await;
             if let Some(body) = failure {
                 let _ = Self::in_main(&this, cx, |this, window, cx| {
-                    this.open_overlay(mods::new_overlay_id(), json!({"kind":"toast", "notification":{"title":"Terminal failed to start", "body":body, "level":"error"}}), window, cx);
+                    // The body is the terminal's last lines: kept in the corner, never on the lock screen.
+                    this.open_overlay(mods::new_overlay_id(), json!({"kind":"toast", "notification":{"title":"Terminal failed to start", "body":body, "level":"error", "system": false}}), window, cx);
                 });
             }
         }).detach();
@@ -3124,6 +3129,7 @@ impl AppWindow {
         let revision = self.navigation_revision;
         let generation = self.core_generation;
         let core = self.core.clone();
+        let orphan_core = core.clone();
         let display = crate::terminal::initial_display(window);
         let name = name.to_owned();
         // Read from the model here: a mixed tab's terminal names its home space instead.
@@ -3137,8 +3143,9 @@ impl AppWindow {
                 let run = |argv, cwd| core.run(argv, cwd, labels.clone(), on, launch.size, display.clone());
                 match run(argv.to_vec(), cwd.clone()) {
                     // A machine without sh may have PowerShell instead.
+                    // Older or relayed errors may carry no kind: the message alone still counts.
                     Err(e) if on.is_some() && argv.first().map(String::as_str) == Some("sh")
-                        && crate::hc::error_kind(&e) == Some("spawn_failed")
+                        && matches!(crate::hc::error_kind(&e), Some("spawn_failed") | None)
                         && format!("{e:#}").contains("not found") =>
                     {
                         run(Self::powershell_argv(argv), cwd)
@@ -3150,7 +3157,9 @@ impl AppWindow {
         });
         cx.spawn_in(window, async move |this, cx| {
             let (launch, result) = job.await;
-            let result = this.update_in(cx, |this, window, cx| {
+            let started = result.as_ref().ok().map(|(address, _)| address.clone());
+            // The main window, as every async completion here: an extra window draws this entity too.
+            let result = Self::in_main(&this, cx, |this, window, cx| {
                 this.pending_launches.remove(&launch.pane);
                 let result = result.and_then(|(address, cwd)| {
                     let committed = if generation != this.core_generation || this.draining {
@@ -3182,7 +3191,17 @@ impl AppWindow {
                     }
                 }
                 result
-            }).unwrap_or_else(|_| Err("the window closed during launch".into()));
+            }).unwrap_or_else(|_| {
+                // Nobody will place it: end it rather than leave it running nowhere.
+                if let Some(address) = started {
+                    std::thread::spawn(move || {
+                        if let Err(e) = orphan_core.call("terminal.kill", json!({ "terminal": address })) {
+                            tracing::warn!("cannot end {address} after its window closed: {e:#}");
+                        }
+                    });
+                }
+                Err("the window closed during launch".into())
+            });
             if let Some(reply) = reply {
                 let _ = reply.send(result.unwrap_or_else(|error| json!({ "error": error })));
             }
@@ -3191,7 +3210,11 @@ impl AppWindow {
 
     fn commit_launch(&mut self, launch: TerminalLaunch, address: &str, cwd: String, same_view: bool) -> Result<Value, String> {
         let TerminalLaunch { target, machine, space, tab, pane, focus, .. } = launch;
-        self.require_document(machine.as_deref())?;
+        // A new space or tab lands in its machine's layout. A split lands in its space's, checked
+        // below: the terminal's own machine (a mixed tab) needn't hold a layout for it.
+        if !matches!(target, LaunchTarget::Split { .. }) {
+            self.require_document(machine.as_deref())?;
+        }
         if self.model.pane_of(address).is_some() {
             return Err("the terminal was already placed during launch".into());
         }
@@ -3944,6 +3967,7 @@ impl AppWindow {
             }
             _ => return Ok(None),
         };
+        debug_assert!(LAUNCHES.contains(&name), "{name} launches: add it to LAUNCHES");
         Ok(Some(launch))
     }
 
@@ -4899,7 +4923,9 @@ impl AppWindow {
         if kind == OverlayKind::Toast {
             use crate::system_notify::Delivery;
             let note = &spec["notification"];
-            match crate::system_notify::route(note, self.person.notifications, window.is_window_active()) {
+            // Any Herdr window in front counts (an extra window too: `window_active`, kept on render).
+            let herdr_active = self.window_active || window.is_window_active();
+            match crate::system_notify::route(note, self.person.notifications, herdr_active) {
                 Delivery::System => return crate::system_notify::post(note, &id, true, cx),
                 Delivery::ToastAndSystem => crate::system_notify::post(note, &id, false, cx),
                 Delivery::Toast => {}
@@ -9005,6 +9031,11 @@ export default class extends View {
             this.open_overlay("in-app".into(), note.clone(), window, cx);
             assert!(this.overlays.iter().any(|o| o.id == "in-app"));
             this.person.notifications = crate::settings::NotificationDelivery::System;
+            // Not the Mac in use: the corner toast, as in-app shows there.
+            crate::presence::tests::set_in_use(Some(false));
+            this.open_overlay("elsewhere".into(), note.clone(), window, cx);
+            assert!(this.overlays.iter().any(|o| o.id == "elsewhere"));
+            crate::presence::tests::set_in_use(Some(true));
             this.open_overlay("system".into(), note, window, cx);
             assert!(!this.overlays.iter().any(|o| o.id == "system"));
         }));
@@ -9511,6 +9542,48 @@ export default class extends View {
             assert_eq!(this.model.tab("a").unwrap().root.panes().len(), 2);
             assert_eq!(this.model.address_of(&pane).as_deref(), Some("vps/t-mixed"));
         });
+    }
+
+    #[test]
+    fn a_launch_whose_window_closed_ends_its_terminal() {
+        in_own_process("launch_after_window_closed");
+    }
+
+    /// The window closes while a terminal starts: nobody can place it, so it is ended
+    /// rather than left running nowhere, and the caller hears why.
+    #[gpui::test]
+    fn launch_after_window_closed(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("launch_after_window_closed") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({"id":"test","type":"row","children":[]}));
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = killed.clone();
+        let core = crate::hc::with_test_rpc(move |request| {
+            match request["method"].as_str() {
+                Some("terminal.run") => Some(Ok(json!({"address":"t-orphan"}))),
+                Some("terminal.kill") => {
+                    seen.lock().unwrap().push(request["params"]["terminal"].clone());
+                    Some(Ok(json!({})))
+                }
+                _ => Some(Ok(json!({}))),
+            }
+        });
+        let reply = view.update_in(cx, |this, window, cx| {
+            this.core = core;
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model.add_space("s1", "one", "/tmp", crate::model::Tab::new("a", "", "pa", "ta"));
+            let (reply, result) = std::sync::mpsc::channel();
+            this.handle(super::Request::Control { cmd: json!({"do":"pane.split","args":{"pane":"pa","direction":"right"}}), reply }, window, cx);
+            window.remove_window();
+            result
+        });
+        cx.run_until_parked();
+        assert_eq!(reply.try_recv().unwrap()["error"], "the window closed during launch");
+        for _ in 0..200 {
+            if !killed.lock().unwrap().is_empty() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(*killed.lock().unwrap(), [json!("t-orphan")]);
     }
 
     #[test]

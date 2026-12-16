@@ -19,7 +19,7 @@ fn reply_timeout(cmd: &Value) -> Duration {
     if let Some(name) = cmd.get("do").and_then(Value::as_str) {
         let name = crate::keys::current(name);
         let action = name.split_once(':').map_or(name.as_str(), |(action, _)| action);
-        if matches!(action, "space.new" | "tab.new" | "pane.split" | "terminal.open") {
+        if crate::window::LAUNCHES.contains(&action) {
             // Two folders, each with a possible shell fallback, at up to 10s per call.
             return Duration::from_secs(45);
         }
@@ -199,6 +199,14 @@ fn fail(message: &str) -> i32 {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_that_start_a_terminal_wait_for_the_core() {
+        for name in ["space.new", "tab.new", "pane.split", "terminal.open", "window.new", "tab.new:x"] {
+            assert_eq!(reply_timeout(&json!({ "do": name })), Duration::from_secs(45), "{name}");
+        }
+        assert_eq!(reply_timeout(&json!({ "do": "tab.close" })), Duration::from_secs(5));
+    }
 
     #[test]
     fn flag_values_that_parse_as_json_are_json() {

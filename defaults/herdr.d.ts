@@ -374,8 +374,9 @@ export function systemNotify(notification: { tag: string; title: string; body?: 
 /** Takes down this mod's notification with `tag`, if it is still up. */
 export function withdrawSystemNotification(tag: string): null;
 
-/** Waits for a click on a notification this mod posted, after Herdr comes forward. A click on one
- *  from an earlier run waits for a listening copy if the OS opens Herdr.
+/** Waits for a click on a notification this mod posted, after Herdr comes forward. Each click goes
+ *  to one listening copy of the mod, the one that started listening last. A click on one from an
+ *  earlier run waits for a listening copy if the OS opens Herdr.
  *   cx.spawn(async () => { for (;;) { const { tag } = await nextSystemNotificationClick(); ... } }); */
 export function nextSystemNotificationClick(): Promise<{ tag: string }>;
 

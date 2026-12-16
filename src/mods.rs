@@ -1399,6 +1399,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let clicks = std::cell::OnceCell::new();
     let click_mod = inst.name.clone();
     let (notify_as, withdraw_as) = (inst.name.clone(), inst.name.clone());
+    let (toast_as, overlay_as) = (inst.name.clone(), inst.name.clone());
     let module = HostModule::new("herdr")
         .async_function("exec", |a| {
             let command = a.string(0)?.to_owned();
@@ -1614,8 +1615,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
             Ok(to_host(&Value::Array(list)))
         })
-        .function("openOverlay", |a| {
+        .function("openOverlay", move |a| {
             let mut spec = from_host(a.value(0)?);
+            crate::system_notify::scope_mod_tag(&mut spec, &overlay_as);
             if spec.get("mod").is_none()
                 && let Some(old) = spec.get("piece").cloned()
             {
@@ -1632,10 +1634,12 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             request(Request::CloseOverlay { id: a.string(0)?.to_owned() });
             Ok(HostValue::Null)
         })
-        .function("notify", |a| {
+        .function("notify", move |a| {
             let id = new_overlay_id();
             let n = from_host(a.value(0)?);
-            request(Request::OpenOverlay { id: id.clone(), spec: json!({ "kind": "toast", "notification": n }) });
+            let mut spec = json!({ "kind": "toast", "notification": n });
+            crate::system_notify::scope_mod_tag(&mut spec, &toast_as);
+            request(Request::OpenOverlay { id: id.clone(), spec });
             Ok(id.into())
         })
         .function("placement", {

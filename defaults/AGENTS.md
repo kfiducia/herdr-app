@@ -912,10 +912,10 @@ The main ones:
   a toast drawn by the layout's notification mod (the same props as `notify()`),
   the attention sound (`sound`: `"done"` or `"blocked"`; by default `"blocked"` for
   level `error`/`warning`, else `"done"`; `false` for none; silent when settings
-  turn sounds off, in quiet hours and on a Mac not used last, see `sounds`) and, while Herdr is behind other apps and
-  someone is at this computer, a system notification (`system: false`: the toast
-  only). With `notifications: "system"` it goes to the system's notifications
-  instead of a toast (`system: false` keeps it a toast). `level`: `info` (default), `success`, `warning`, `error`; `timeout` in ms;
+  turn sounds off, in quiet hours and on a Mac not used last, see `sounds`) and, while Herdr is behind other apps,
+  a system notification on the Mac in use (`system: false`: the toast only; see
+  `notifications`). With `notifications: "system"` it goes to the system's notifications
+  instead of a toast on that Mac (`system: false` keeps it a toast). `level`: `info` (default), `success`, `warning`, `error`; `timeout` in ms;
   `action: {name, args}` runs when the toast or system notification is clicked
   (checked like any command), e.g. `{"name": "agent.focus", "args": {"terminal": "t7"}}`
   to go to an agent. It replies `{overlay}`, the toast's id for `overlay.close`.
@@ -1029,9 +1029,12 @@ What's about the user, never a look:
 - `notifications`: where app and agent notifications (Herdr's alerts, `notify()`,
   `notification.show`) go. `"in_app"` (default) shows them as toasts; one that asks
   for it (an agent that needs you, `notification.show`) is also posted to the
-  system's notifications while Herdr is behind other apps and someone is at this
-  computer. `"system"` sends every one to the system's notifications instead
-  (`notification.show {system: false}` stays a toast). An alert is posted there
+  system's notifications while no Herdr window is in front. `"system"` sends every
+  one to the system's notifications instead (`notification.show {system: false}`
+  stays a toast). Either way only the Mac the person is using posts there: the one
+  used in the last 10 minutes, and after every other Mac running Herdr (whatever
+  their sounds); the others show the toast in the corner. Linux and Windows can't
+  tell input time, so they always count as in use. An alert is posted there
   once, under its agent: a newer one about that agent replaces it, and going to
   the agent takes it down. Phone pushes don't depend on it. Change this live in
   Settings > Alerts.
@@ -1591,7 +1594,8 @@ All of it is in `herdr.d.ts`. In short:
   (Notification Center on macOS) as Herdr. A newer one from this mod with the same `tag`
   replaces the older one; other mods' tags never clash with yours. `withdrawSystemNotification(tag)`
   takes it down. `nextSystemNotificationClick()` resolves with `{ tag }` when the person clicks
-  one this mod posted, after Herdr comes forward; the mod decides what a click does
+  one this mod posted, after Herdr comes forward (one copy gets each click: the one that
+  started listening last); the mod decides what a click does
   (e.g. `run("agent.focus", { terminal })`). If the OS launches Herdr from a notification,
   the click waits until a copy of the mod calls `nextSystemNotificationClick()`.
   Check `window().active` if a mod's notification should only show while the person is away.
