@@ -923,6 +923,14 @@ The main ones:
   When nobody is at any Mac, it is also pushed to Herdr mobile phones (`system: false`
   doesn't), unless `action.args.terminal` names a muted terminal (or one whose labels
   can't be read). On the desktop it shows either way: muting silences only automatic alerts.
+- Phones (Settings > Alerts > Phones): every phone that gets alerts from this Mac, read from
+  `phones-status.json` here (rewritten by Herdr; `phones[]` with `id`, `name`, `route`
+  `relay|direct|none`, `registered_ms`, `ok_ms`, `error` `refused|failed|no_route`, `alerts`,
+  `status` `getting|paused|cant_reach`; `removed[]`). This Mac's choices live in `phones.json`
+  (`off`, `removed`); change them with `push.phone_alerts {phone, on}`, `push.phone_test {phone}`,
+  `push.phone_remove {phone}` (stops alerts only: the phone can still connect; remove its key
+  from `~/.ssh/authorized_keys` to revoke it), `push.phone_allow {phone}`, and
+  `push.phones_refresh`. Each phone reads its status from the core document `herdr-app-push-status`.
 - Links: `herdr://terminal/<address>` (`open 'herdr://terminal/m2air/t2g'` on macOS;
   a bare `t2g` is this computer's, and `/` may be written `%2F`) brings Herdr forward
   and shows that terminal as `agent.focus` does, starting Herdr if needed;

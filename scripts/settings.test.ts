@@ -88,6 +88,7 @@ let herdEnabled = true;
 const overlayChanges: unknown[][] = [];
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 const commands: string[] = [];
+const commandArgs: [string, unknown][] = [];
 let otherLayouts: Record<string, { title?: string }> = {};
 const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
@@ -115,6 +116,7 @@ mock.module("herdr", () => ({
   layouts: () => ["example", ...Object.keys(otherLayouts)],
   run: (cmd: string, args: { name: string }) => {
     commands.push(cmd);
+    commandArgs.push([cmd, args]);
     if (cmd === "layout.switch") shown.name = args.name;
   },
   layoutOptions: () => ({}),
@@ -140,6 +142,7 @@ mock.module("herdr", () => ({
 }));
 const { default: Settings } = await import("../defaults/frame/settings/main.js");
 const { palette } = await import("../defaults/frame/settings/ui.js");
+const { ago, phoneFacts, testLine, REMOVE_WARNING } = await import("../defaults/frame/settings/pages/alerts.js");
 const { surfaces } = await import("../defaults/mods/machine-add/main.js");
 
 function contrastRatio(a: string, b: string) {
@@ -631,4 +634,62 @@ test("Add a machine closes Settings before opening the settings hand-off", () =>
       })],
     ]);
   } finally { Object.assign(globalThis, { window: previous }); }
+});
+
+test("the Phones list says how each phone's alerts are doing, in plain words", () => {
+  const now = 10 * 86_400_000;
+  expect(ago(null, now)).toBeNull();
+  expect(ago(now - 20_000, now)).toBe("just now");
+  expect(ago(now - 5 * 60_000, now)).toBe("5 min ago");
+  expect(ago(now - 3 * 3_600_000, now)).toBe("3 h ago");
+  expect(ago(now - 3 * 86_400_000, now)).toBe("3 days ago");
+  expect(phoneFacts({ route: "relay", registered_ms: now - 3 * 86_400_000, ok_ms: now - 120_000 }, now))
+    .toBe("Through the relay · registered 3 days ago · last alert 2 min ago");
+  expect(phoneFacts({ route: "none" }, now)).toBe("No way to send yet · no alert sent yet");
+  expect(testLine({ ok: true, at_ms: now }, now)).toBe("Test alert sent just now.");
+  expect(testLine({ ok: false, at_ms: now, error: "the relay answered 401" }, now))
+    .toBe("Test alert didn't go (just now): the relay answered 401");
+});
+
+test("Phones: the switch, Send test, Remove (which warns first) and Allow again run their commands", () => {
+  record = true;
+  commandArgs.length = 0;
+  try {
+    const view = new Settings();
+    view.person = {};
+    view.phones = {
+      phones: [
+        { id: "p1", name: "Kyle's iPhone", route: "relay", alerts: true, status: "getting", detail: "" },
+        { id: "p2", name: "iPad", route: "relay", alerts: false, status: "paused", detail: "Send alerts is off for this phone on this Mac." },
+      ],
+      removed: [{ id: "p3", name: "Old phone", at_ms: Date.now() }],
+    };
+    const cx = { spawn() {}, notify() {} };
+    const words = (tree: unknown) => [...renderedItems(tree as Rendered)].filter((item) => typeof item === "string");
+    const tree = view.alerts(palette({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" }));
+    expect(words(tree)).toContain("Getting alerts");
+    expect(words(tree)).toContain("Alerts paused");
+    expect(words(tree)).toContain("Removed phones");
+    expect(words(tree)).not.toContain(REMOVE_WARNING);
+    expect(control(tree, "st-phone-p2-test")?.click).toBeUndefined();
+    control(tree, "st-phone-p1-alerts")!.click!(null, cx);
+    control(tree, "st-phone-p1-test")!.click!(null, cx);
+    control(tree, "st-phone-allow-p3")!.click!(null, cx);
+    expect(commandArgs).toEqual([
+      ["push.phone_alerts", { phone: "p1", on: false }],
+      ["push.phone_test", { phone: "p1" }],
+      ["push.phone_allow", { phone: "p3" }],
+    ]);
+    // Remove asks first, saying it stops alerts only.
+    commandArgs.length = 0;
+    control(tree, "st-phone-p1-remove")!.click!(null, cx);
+    expect(commandArgs).toEqual([]);
+    const asking = view.alerts(palette({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" }));
+    expect(words(asking)).toContain(REMOVE_WARNING);
+    expect(REMOVE_WARNING).toContain("~/.ssh/authorized_keys");
+    control(asking, "st-phone-p1-remove-confirm")!.click!(null, cx);
+    expect(commandArgs).toEqual([["push.phone_remove", { phone: "p1" }]]);
+  } finally {
+    record = false;
+  }
 });

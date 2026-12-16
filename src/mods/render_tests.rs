@@ -244,6 +244,16 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
             let reply = match name {
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
+                // The Phones list under Settings > Alerts (push.rs writes it).
+                "readTextFile" if first == "/fixture/app/phones-status.json" => Some(json!(json!({
+                    "v": 1, "core": "studio",
+                    "phones": [
+                        { "id": "p1", "name": "Kyle's iPhone", "route": "relay", "registered_ms": 1700000000000u64, "ok_ms": 1700000000000u64, "alerts": true, "status": "getting", "detail": "" },
+                        { "id": "p2", "name": "iPad", "route": "relay", "registered_ms": 1700000000000u64, "alerts": true, "status": "cant_reach", "error": "failed", "detail": "The last alert didn't go through. This Mac tries again with the next one." },
+                    ],
+                    "removed": [{ "id": "p3", "name": "Old phone", "at_ms": 1700000000000u64 }],
+                    "test": { "id": "p1", "ok": true, "at_ms": 1700000000000u64, "error": null },
+                }).to_string())),
                 "writeTextFile" if first == "/fixture/app/settings.json" => Some(Value::Null),
                 "readTextFile" => first
                     .as_str()
@@ -1407,6 +1417,22 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
         let mut p = props();
         p["section"] = json!(section);
         describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();
+    }
+    // The Phones list, as read from phones-status.json (the read itself lands after describing).
+    let mut p = props();
+    p["section"] = json!("alerts");
+    let phones = json!({
+        "phones": [
+            { "id": "p1", "name": "Kyle's iPhone", "route": "relay", "registered_ms": 1700000000000u64, "ok_ms": 1700000000000u64, "alerts": true, "status": "getting", "detail": "" },
+            { "id": "p2", "name": "iPad", "route": "direct", "alerts": false, "status": "paused", "detail": "Send alerts is off for this phone on this Mac." },
+        ],
+        "removed": [{ "id": "p3", "name": "Old phone", "at_ms": 1700000000000u64 }],
+        "test": { "id": "p1", "ok": true, "at_ms": 1700000000000u64 },
+    });
+    let setup = format!("this.phones = {phones}; this.removingPhone = 'p1';");
+    let tree = describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), Some(&setup)).unwrap();
+    for shown in ["Kyle's iPhone", "Getting alerts", "Alerts paused", "Removed phones", "Allow again", "Test alert sent", "st-phone-p2-alerts", "st-phone-p2-test", "st-phone-p1-remove-confirm", "authorized_keys"] {
+        assert!(tree.contains(shown), "Phones list misses {shown}: {tree}");
     }
     for app in ["source", "current", "ready"] {
         for core in ["current", "ready", "error", "managed", "updating"] {

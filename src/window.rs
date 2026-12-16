@@ -4691,6 +4691,11 @@ impl AppWindow {
                 }
             }
             "app.test_notification" => cx.show_system_notification(crate::alert::test_notification()),
+            "push.phones_refresh" | "push.phone_alerts" | "push.phone_test" | "push.phone_remove" | "push.phone_allow" => {
+                if let Err(e) = crate::push::phone_command(name, a) {
+                    return self.fail(e);
+                }
+            }
             "app.update_core" => {
                 if crate::update::disabled_by_env() {
                     return self.fail("updates are disabled by HERDR_APP_NO_UPDATE");
