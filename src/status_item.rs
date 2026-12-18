@@ -98,6 +98,16 @@ pub(crate) fn asking(t: &Value) -> bool {
     word != Some("working") && ask(t.get("labels").unwrap_or(&Value::Null), turn).is_some()
 }
 
+/// What the agent asked, while it stands by it (`asking`): the push carries it, so the phone's
+/// widgets keep the agent as needing you though its word is "done".
+pub(crate) fn standing_ask(t: &Value) -> Option<String> {
+    if !asking(t) {
+        return None;
+    }
+    let turn = t.get("turn").and_then(Value::as_u64).unwrap_or(0);
+    ask(t.get("labels").unwrap_or(&Value::Null), turn).map(|a| a.text)
+}
+
 /// `fleet.ask=<turn>|<epoch ms>|<kind>|<text>` while the terminal is still on that turn
 /// (fleet-spaces/ask.js `activeAsk`).
 fn ask(labels: &Value, turn: u64) -> Option<Ask> {
@@ -391,6 +401,17 @@ mod tests {
 
     fn list(terminals: Value) -> Value {
         json!({ "terminals": terminals })
+    }
+
+    #[test]
+    fn a_standing_ask_gives_its_text_for_the_push() {
+        let at = |status: &str, turn: u64, ask: &str| {
+            json!({ "address": "t1", "state": "live", "status": { "state": status }, "turn": turn, "labels": { "fleet.ask": ask } })
+        };
+        assert_eq!(standing_ask(&at("done", 3, "3|1|decide|Run it on a | b?")).as_deref(), Some("Run it on a | b?"));
+        assert_eq!(standing_ask(&at("done", 4, "3|1|decide|hi")), None, "the turn moved: answered");
+        assert_eq!(standing_ask(&at("working", 3, "3|1|decide|hi")), None, "at work again");
+        assert_eq!(standing_ask(&json!({ "address": "t1", "status": { "state": "done" }, "turn": 3 })), None);
     }
 
     #[test]

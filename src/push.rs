@@ -79,6 +79,8 @@ pub(crate) const PRESENT_MS: u64 = 10 * 60 * 1000;
 const TOKEN_FOR: Duration = Duration::from_secs(40 * 60);
 /// A done push's final answer, in characters ("…" included when cut).
 const ANSWER_MAX: usize = 400;
+/// A push's standing ask (`ask`), in characters: the phone shows its first line as the widget's top.
+const ASK_MAX: usize = 120;
 /// How much of a transcript's end is read for the final answer: files grow to tens of MB.
 const TRANSCRIPT_TAIL: u64 = 1024 * 1024;
 /// A transcript found by folder alone (no session record) must have been written this recently.
@@ -459,6 +461,41 @@ mod note_tests {
     }
 
     #[test]
+    fn a_done_push_with_an_ask_is_no_bigger_than_one_without() {
+        let seed: [u8; 64] = std::array::from_fn(|i| i as u8);
+        let dk = DecapsulationKey::<MlKem1024>::from_seed(seed.into());
+        let ek = dk.encapsulation_key().to_bytes();
+        let size = |m: &Value| {
+            let (ct, sealed) = seal(&serde_json::to_vec(m).unwrap(), ek.as_slice()).unwrap();
+            note_payload(m, &ct, &sealed).to_string().len()
+        };
+        let done = |body: &str, ask: Option<String>| {
+            let mut m = json!({ "core": "studio", "terminal": "t7", "title": "fix-auth", "body": body,
+                                "state": "done", "turn": 3, "status_ms": 1_797_625_250_000u64 });
+            if let Some(ask) = ask {
+                m["ask"] = json!(ask);
+            }
+            fit_ask(&mut m);
+            m
+        };
+        for ch in ["x", "答"] {
+            let before = done(&ch.repeat(ANSWER_MAX), None);
+            let after = done(&ch.repeat(ANSWER_MAX), Some(cut(&ch.repeat(500), ASK_MAX)));
+            let shared = after["body"].as_str().unwrap().chars().count() + after["ask"].as_str().unwrap().chars().count();
+            assert_eq!(shared, ANSWER_MAX, "they share the answer's room");
+            // The `"ask":""` key is all the ask adds, sealed and base64'd.
+            assert!(size(&after) <= size(&before) + 24, "{ch}: {} vs {}", size(&after), size(&before));
+        }
+        // A plain-text one fits APNs, with room for the category `send` adds.
+        let ascii = done(&"x".repeat(ANSWER_MAX), Some("y".repeat(ASK_MAX)));
+        assert!(size(&ascii) + 64 <= APNS_MAX, "{} bytes", size(&ascii));
+        // Without an ask the body is left alone.
+        let mut plain = json!({ "body": "x".repeat(ANSWER_MAX) });
+        fit_ask(&mut plain);
+        assert_eq!(plain["body"].as_str().unwrap().len(), ANSWER_MAX);
+    }
+
+    #[test]
     fn a_long_note_is_cut_to_fit_apns_with_no_buttons() {
         let body = "x".repeat(5000);
         let title = "t".repeat(500);
@@ -492,7 +529,7 @@ fn push(core: &Arc<Core>, config: Option<&Config>, terminal: &str, title: &str, 
     let t = core.call("terminal.get", json!({ "terminal": terminal })).map_err(|e| e.to_string())?;
     let mut message = message(core, &t, terminal, title, body)?;
     let state = message["state"].as_str().unwrap_or_default().to_owned();
-    if let Some(why) = held_back(t.get("labels").unwrap_or(&Value::Null), &state, now_ms()) {
+    if let Some(why) = held_back(t.get("labels").unwrap_or(&Value::Null), held_state(&message), now_ms()) {
         tracing::info!("push {terminal}: skipped, {why}");
         return Ok(());
     }
@@ -513,6 +550,7 @@ fn push(core: &Arc<Core>, config: Option<&Config>, terminal: &str, title: &str, 
     {
         message["body"] = json!(answer);
     }
+    fit_ask(&mut message);
     let devices = core.call("doc.get", json!({ "name": DEVICES_DOC })).map_err(|e| e.to_string())?;
     let Some(devices) = devices.get("value").and_then(Value::as_object) else { return Ok(()) };
     let plain = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
@@ -553,6 +591,23 @@ fn held_back(labels: &Value, state: &str, now: u64) -> Option<&'static str> {
         return Some("snoozed");
     }
     None
+}
+
+/// The state the snooze rule sees: an agent standing by a herdr-ask is never hidden by a snooze,
+/// as a blocked one isn't (`counts` counts it as needing you either way).
+fn held_state(message: &Value) -> &str {
+    if message.get("ask").is_some() { "blocked" } else { message["state"].as_str().unwrap_or_default() }
+}
+
+/// A push with an ask: the body and the ask share what the body alone had (`ANSWER_MAX`), so the
+/// sealed payload is no bigger than a done push was before and stays under APNs' limit.
+fn fit_ask(message: &mut Value) {
+    if message.get("ask").is_none() {
+        return;
+    }
+    if let Some(body) = message["body"].as_str() {
+        message["body"] = json!(cut(body, ANSWER_MAX - ASK_MAX));
+    }
 }
 
 pub(crate) fn muted(labels: &Value) -> bool {
@@ -598,6 +653,15 @@ fn message(core: &Core, t: &Value, terminal: &str, title: &str, body: &str) -> R
     }
     if let Some((Some(record), _)) = blocked {
         message["record"] = json!(record);
+    }
+    // An agent standing by a herdr-ask: its word is "done", but it needs you, as the Live
+    // Activity's counts already say (`counts`). The phone's widgets keep it as needing you.
+    // Only on done: a blocked push is the dialog itself, and an older ask must not ride along.
+    // An ask made after the turn's done push isn't pushed (nothing pushes on a label change).
+    if message["state"] == "done"
+        && let Some(text) = crate::status_item::standing_ask(t)
+    {
+        message["ask"] = json!(cut(&text, ASK_MAX));
     }
     Ok(message)
 }
@@ -2423,6 +2487,11 @@ mod tests {
         assert_eq!(held_back(&over, "done", now), None, "the snooze ended");
         assert_eq!(held_back(&json!({ "fleet.snooze": "soon" }), "done", now), None);
         assert_eq!(held_back(&Value::Null, "done", now), None);
+        // An agent standing by a herdr-ask pushes "done" with `ask`: never hidden by a snooze.
+        let asking = json!({ "state": "done", "ask": "Where does it run?" });
+        assert_eq!(held_back(&snoozed, held_state(&asking), now), None, "an ask is never hidden");
+        assert_eq!(held_back(&muted, held_state(&asking), now), Some("muted"), "a mute still is");
+        assert_eq!(held_back(&snoozed, held_state(&json!({ "state": "done" })), now), Some("snoozed"));
     }
 
     fn line(v: Value) -> String {
