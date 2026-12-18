@@ -116,7 +116,18 @@ pub fn listing() -> Vec<(String, String, String)> {
                         out.push((s.clone(), k, a));
                     }
                 }
-                Binding::Object(a) => out.push((s.clone(), k, serde_json::Value::Object(a).to_string())),
+                Binding::Object(a) => {
+                    // Mods match bindings by the command a key runs (`herdr.d.ts` says
+                    // `action` is a string), so an object goes out as the command it
+                    // names: its hint and args are the file's business, read by the
+                    // parsed keys and the menu bar, not by a list of chords.
+                    if let Some(name) = a.get("command").and_then(serde_json::Value::as_str) {
+                        let name = current(name);
+                        if !gone_mod(&name) {
+                            out.push((s.clone(), k, name));
+                        }
+                    }
+                }
             }
         }
     }
@@ -514,6 +525,31 @@ pub fn mint(hints: &[Hint], shown: Option<&str>, cx: &App) -> Vec<KeyBinding> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_key_list_names_the_command_an_object_binding_runs() {
+        // What `keys()` hands mods and what the keybind help shows: the command the
+        // key runs, whatever the file writes beside it — never a JSON object's text,
+        // which no `action === command` match could ever meet.
+        let home = |keys: &str| {
+            let dir = std::env::temp_dir().join(format!("herdr-keys-listing-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("keys.json"), keys).unwrap();
+            dir
+        };
+        // SAFETY: tests here run before any thread spawns; nothing else reads this env mid-run.
+        unsafe { std::env::set_var("HERDR_APP_HOME", home(r#"{"global":{"f6":"app.help","f7":{"command":"app.help","args":{},"hint":"tab.close"}}}"#)) };
+        let listed = super::listing();
+        let action = |key: &str| listed.iter().find(|(s, k, _)| s == "global" && k == key).map(|(_, _, a)| a.as_str());
+        assert_eq!(action("f6"), Some("app.help"));
+        assert_eq!(action("f7"), Some("app.help"), "the object's command, not its JSON");
+        unsafe {
+            std::env::set_var("HERDR_APP_HOME", &home(r#"{"global":{"f8":{"command":"ribbon.next"}}}"#));
+        }
+        let listed = super::listing();
+        unsafe { std::env::remove_var("HERDR_APP_HOME") };
+        assert!(listed.iter().all(|(_, k, _)| k != "f8"), "a gone mod's command is bound to nothing, as a string's would be");
+    }
+
     #[test]
     fn shortcut_labels_follow_the_key_grammar() {
         use super::shortcut_label;
