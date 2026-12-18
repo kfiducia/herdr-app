@@ -419,8 +419,8 @@ fn reserved() -> [KeyBinding; 2] {
 }
 
 /// Restores kit bindings, keeps the person's keys and the hints they carry,
-/// and binds everything through `rebind`, which is where the menu bar's own
-/// bindings come in ahead of theirs.
+/// and binds everything through `rebind`, which puts the menu bar's own bindings
+/// first — ahead of the shipped pairing it exists to correct.
 pub fn install(bindings: Vec<KeyBinding>, cx: &mut App) {
     if !cx.has_global::<KitKeys>() {
         let kit = cx.key_bindings().borrow().bindings().cloned().collect();
@@ -446,8 +446,15 @@ pub fn rebind(cx: &mut App) {
     let kit = cx.try_global::<KitKeys>().map(|k| k.0.clone()).unwrap_or_default();
     let menu = menu_keys(cx);
     cx.clear_key_bindings();
-    cx.bind_keys(kit);
+    // The bar's own, ahead of even the app's shipped pairing. The menu reads the
+    // earliest binding it can see for a verb, and the shipped keys name these very
+    // verbs: as long as `cmd-shift-w` was registered first, it out-voted the
+    // layout's `cmd-w` for `pane.close` and the bar kept advertising the old key.
+    // Nothing is taken by the order. A hint belongs to a keystroke the person
+    // bound, and their own binding follows with the very same predicate, so a tie
+    // goes to the later binding: the key still reaches the mod that asked for it.
     cx.bind_keys(menu);
+    cx.bind_keys(kit);
     cx.bind_keys(people);
     cx.bind_keys(reserved());
 }
@@ -750,6 +757,28 @@ mod tests {
     fn installing_a_layouts_keys_leads_the_keymap(cx: &mut gpui::TestAppContext) {
         use herdr_shell::action::ShellAction;
         let keymap = cx.update(|cx| {
+            // A window with a layout shown: without one, none of these hints is
+            // the layout's own and there is nothing to install, which is the
+            // quiet way for this test to prove nothing.
+            crate::mods::set_shared("layout".into(), serde_json::json!("fleet"));
+            // What a real window looks like when keys.json is read: the app's
+            // shipped pairing is already bound, so it is part of the kit `install`
+            // restores, and it is what the bar's own bindings have to lead.
+            let shipped = |keys: &str, command: &str| {
+                gpui::KeyBinding::load_with_dummy_mapper(
+                    keys,
+                    Box::new(ShellAction::new(command)),
+                    None,
+                    false,
+                    None,
+                    cx.platform_info().os,
+                )
+                .unwrap()
+            };
+            cx.bind_keys(vec![
+                shipped("cmd-w", "tab.close"),
+                shipped("cmd-shift-w", "pane.close"),
+            ]);
             let (people, hints) = super::parse_hints(HINTED, cx).unwrap();
             cx.set_global(super::Hints(hints));
             super::install(people, cx);
@@ -776,10 +805,12 @@ mod tests {
                 .filter(|binding| binding.match_keystrokes(&[stroke.clone()]) == Some(false))
                 .count()
         };
-        // Three for each key: the window's own, the layout's, and the menu
-        // bar's copy. All three are bound; the layout's is the one that fires.
-        assert_eq!(bound("cmd-w"), 3, "the person's ⌘W still fires, and ⌘W is what the bar now says");
-        assert_eq!(bound("cmd-shift-w"), 3);
+        // Four for each key: the shipped pairing, the window's own verb, the
+        // layout's key, and the menu bar's copy of it. All four stay bound; the
+        // layout's is the one that fires, the bar's copy is the one it names.
+        assert_eq!(bound("cmd-w"), 4, "the person's ⌘W still fires, and ⌘W is what the bar now says");
+        assert_eq!(bound("cmd-shift-w"), 4);
+        cx.update(|_cx| crate::mods::set_shared("layout".into(), serde_json::Value::Null));
     }
 
     #[cfg(target_os = "macos")]
