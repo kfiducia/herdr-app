@@ -521,13 +521,11 @@ fn push(core: &Arc<Core>, config: Option<&Config>, terminal: &str, title: &str, 
         tracing::info!("push {terminal}: skipped, {why}");
         return Ok(());
     }
-    // The ask is part of it: an ask made after this turn's done push still reaches the phone.
     let key = format!(
-        "{terminal}|{}|{}|{}|{}",
+        "{terminal}|{}|{}|{}",
         message["turn"],
         message.get("status_ms").unwrap_or(&Value::Null),
-        message.get("record").unwrap_or(&Value::Null),
-        message.get("ask").unwrap_or(&Value::Null)
+        message.get("record").unwrap_or(&Value::Null)
     );
     {
         let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -646,7 +644,11 @@ fn message(core: &Core, t: &Value, terminal: &str, title: &str, body: &str) -> R
     }
     // An agent standing by a herdr-ask: its word is "done", but it needs you, as the Live
     // Activity's counts already say (`counts`). The phone's widgets keep it as needing you.
-    if let Some(text) = crate::status_item::standing_ask(t) {
+    // Only on done: a blocked push is the dialog itself, and an older ask must not ride along.
+    // An ask made after the turn's done push isn't pushed (nothing pushes on a label change).
+    if message["state"] == "done"
+        && let Some(text) = crate::status_item::standing_ask(t)
+    {
         message["ask"] = json!(cut(&text, ASK_MAX));
     }
     Ok(message)
