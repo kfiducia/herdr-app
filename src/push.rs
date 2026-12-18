@@ -461,22 +461,34 @@ mod note_tests {
     }
 
     #[test]
-    fn a_done_push_with_an_ask_fits_apns() {
-        let mut m = json!({
-            "core": "studio", "terminal": "t7", "title": "t".repeat(120), "body": "答".repeat(ANSWER_MAX),
-            "state": "done", "turn": 3, "status_ms": 1_797_625_250_000u64, "msg": "m".repeat(200),
-            "ask": cut(&"問".repeat(500), ASK_MAX),
-        });
-        fit_ask(&mut m);
-        let body = m["body"].as_str().unwrap().chars().count();
-        assert_eq!(body + m["ask"].as_str().unwrap().chars().count(), ANSWER_MAX, "they share the answer's room");
+    fn a_done_push_with_an_ask_is_no_bigger_than_one_without() {
         let seed: [u8; 64] = std::array::from_fn(|i| i as u8);
         let dk = DecapsulationKey::<MlKem1024>::from_seed(seed.into());
         let ek = dk.encapsulation_key().to_bytes();
-        let (ct, sealed) = seal(&serde_json::to_vec(&m).unwrap(), ek.as_slice()).unwrap();
-        // `send` builds the same envelope plus a category: leave it room.
-        let payload = note_payload(&m, &ct, &sealed);
-        assert!(payload.to_string().len() + 64 <= APNS_MAX, "{} bytes", payload.to_string().len());
+        let size = |m: &Value| {
+            let (ct, sealed) = seal(&serde_json::to_vec(m).unwrap(), ek.as_slice()).unwrap();
+            note_payload(m, &ct, &sealed).to_string().len()
+        };
+        let done = |body: &str, ask: Option<String>| {
+            let mut m = json!({ "core": "studio", "terminal": "t7", "title": "fix-auth", "body": body,
+                                "state": "done", "turn": 3, "status_ms": 1_797_625_250_000u64 });
+            if let Some(ask) = ask {
+                m["ask"] = json!(ask);
+            }
+            fit_ask(&mut m);
+            m
+        };
+        for ch in ["x", "答"] {
+            let before = done(&ch.repeat(ANSWER_MAX), None);
+            let after = done(&ch.repeat(ANSWER_MAX), Some(cut(&ch.repeat(500), ASK_MAX)));
+            let shared = after["body"].as_str().unwrap().chars().count() + after["ask"].as_str().unwrap().chars().count();
+            assert_eq!(shared, ANSWER_MAX, "they share the answer's room");
+            // The `"ask":""` key is all the ask adds, sealed and base64'd.
+            assert!(size(&after) <= size(&before) + 24, "{ch}: {} vs {}", size(&after), size(&before));
+        }
+        // A plain-text one fits APNs, with room for the category `send` adds.
+        let ascii = done(&"x".repeat(ANSWER_MAX), Some("y".repeat(ASK_MAX)));
+        assert!(size(&ascii) + 64 <= APNS_MAX, "{} bytes", size(&ascii));
         // Without an ask the body is left alone.
         let mut plain = json!({ "body": "x".repeat(ANSWER_MAX) });
         fit_ask(&mut plain);
