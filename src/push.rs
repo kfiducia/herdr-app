@@ -79,6 +79,8 @@ pub(crate) const PRESENT_MS: u64 = 10 * 60 * 1000;
 const TOKEN_FOR: Duration = Duration::from_secs(40 * 60);
 /// A done push's final answer, in characters ("…" included when cut).
 const ANSWER_MAX: usize = 400;
+/// A push's standing ask (`ask`), in characters: the phone shows its first line as the widget's top.
+const ASK_MAX: usize = 120;
 /// How much of a transcript's end is read for the final answer: files grow to tens of MB.
 const TRANSCRIPT_TAIL: u64 = 1024 * 1024;
 /// A transcript found by folder alone (no session record) must have been written this recently.
@@ -598,6 +600,11 @@ fn message(core: &Core, t: &Value, terminal: &str, title: &str, body: &str) -> R
     }
     if let Some((Some(record), _)) = blocked {
         message["record"] = json!(record);
+    }
+    // An agent standing by a herdr-ask: its word is "done", but it needs you, as the Live
+    // Activity's counts already say (`counts`). The phone's widgets keep it as needing you.
+    if let Some(text) = crate::status_item::standing_ask(t) {
+        message["ask"] = json!(cut(&text, ASK_MAX));
     }
     Ok(message)
 }
