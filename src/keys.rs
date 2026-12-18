@@ -636,8 +636,8 @@ mod tests {
     const HINTED: &str = r#"{
         "global": { "cmd-w": "tab.close", "cmd-shift-w": "pane.close" },
         "layout:fleet": {
-            "cmd-w": { "command": "fleet-split.close", "hint": "pane.close" },
-            "cmd-shift-w": { "command": "fleet-split.close-tab", "hint": "tab.close" }
+            "cmd-w": { "command": "fleet-strip.close", "hint": "pane.close" },
+            "cmd-shift-w": { "command": "fleet-strip.close-tab", "hint": "tab.close" }
         }
     }"#;
 
@@ -695,8 +695,8 @@ mod tests {
         // equal bindings goes to the later one, which is theirs.
         let here = shown("fleet");
         let fired = |keys: &'static str| keymap.bindings_for_input(&[gpui::Keystroke::parse(keys).unwrap()], &here).0.first().cloned().unwrap();
-        assert_eq!(runs(&fired("cmd-w")).as_deref(), Some("fleet-split.close"));
-        assert_eq!(runs(&fired("cmd-shift-w")).as_deref(), Some("fleet-split.close-tab"));
+        assert_eq!(runs(&fired("cmd-w")).as_deref(), Some("fleet-strip.close"));
+        assert_eq!(runs(&fired("cmd-shift-w")).as_deref(), Some("fleet-strip.close-tab"));
 
         // Another layout, and its hints aren't bound at all: the menu bar is
         // built again on the switch, and says nothing it can't keep.
@@ -730,14 +730,14 @@ mod tests {
     #[gpui::test]
     fn object_bindings_reach_a_mod_command(cx: &mut gpui::TestAppContext) {
         use serde_json::json;
-        let text: &'static str = r#"{"global":{"f6":{"command":"fleet-split.close","hint":"pane.close"}}}"#;
+        let text: &'static str = r#"{"global":{"f6":{"command":"fleet-strip.close","hint":"pane.close"}}}"#;
         let (bindings, hints) = bound(text, None, cx);
         assert_eq!(bindings.len(), 2, "the mod's key, and the menu's own for it");
         assert_eq!(hints.len(), 1);
         let action = bindings[1].action().as_any().downcast_ref::<super::CommandBinding>().unwrap();
-        assert_eq!(action.command().unwrap(), ("fleet-split.close".into(), json!({})));
+        assert_eq!(action.command().unwrap(), ("fleet-strip.close".into(), json!({})));
 
-        let text: &'static str = r#"{"global":{"f6":{"command":"fleet-split.close","args":{"pane":"p2"}}}}"#;
+        let text: &'static str = r#"{"global":{"f6":{"command":"fleet-strip.close","args":{"pane":"p2"}}}}"#;
         let bindings = cx.read(|cx| super::parse(text, cx)).unwrap();
         let action = bindings[0].action().as_any().downcast_ref::<super::CommandBinding>().unwrap();
         assert!(action.command().is_err(), "a mod's command with args says so, and doesn't drop them");

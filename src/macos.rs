@@ -218,8 +218,8 @@ mod tests {
         // The same pairing a fleet layout writes: ⌘W to the mod's close, ⌘⇧W to
         // its close-tab, each saying in `hint` which app command it now runs.
         let keys: &'static str = r#"{"global":{"cmd-w":"tab.close","cmd-shift-w":"pane.close"},
-            "layout:fleet":{"cmd-w":{"command":"fleet-split.close","hint":"pane.close"},
-            "cmd-shift-w":{"command":"fleet-split.close-tab","hint":"tab.close"}}}"#;
+            "layout:fleet":{"cmd-w":{"command":"fleet-strip.close","hint":"pane.close"},
+            "cmd-shift-w":{"command":"fleet-strip.close-tab","hint":"tab.close"}}}"#;
         let bindings = cx.read(|cx| {
             let (people, hints) = crate::keys::parse_hints(keys, cx).unwrap();
             let mut bound = crate::keys::mint(&hints, Some("fleet"), cx);
@@ -247,7 +247,7 @@ mod tests {
     fn a_rebound_verb_keeps_its_old_key_until_hinted(cx: &mut gpui::TestAppContext) {
         use gpui::{KeyBinding, Keymap};
         let keys: &'static str = r#"{"global":{"cmd-w":"tab.close"},
-            "layout:fleet":{"cmd-w":{"command":"fleet-split.close"}}}"#;
+            "layout:fleet":{"cmd-w":{"command":"fleet-strip.close"}}}"#;
         let named = |shown: Option<&str>| {
             let bindings = cx.read(|cx| {
                 let (people, hints) = crate::keys::parse_hints(keys, cx).unwrap();

@@ -750,7 +750,7 @@ shortcuts must then be added by hand.
   the key does not go to the terminal program.
 - Such an object may add `hint`: the app command this key stands in for, so the
   macOS menu bar names the key that actually fires:
-  `"cmd-w": {"command": "fleet-split.close", "hint": "pane.close"}` says "Close
+  `"cmd-w": {"command": "fleet-strip.close", "hint": "pane.close"}` says "Close
   Pane ⌘W" instead of advertising a command ⌘W no longer runs. A hint changes
   nothing about what the key does, and it can never take a keystroke from the
   binding it came from. Only `global` and the shown `layout:<name>` are read —
