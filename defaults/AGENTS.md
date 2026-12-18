@@ -739,13 +739,24 @@ shortcuts must then be added by hand.
   (the program gets the key).
 - Named, typed command arguments use an object instead of a string:
   `"ctrl-shift-r": {"command": "layout.resize", "args": {"id": "sidebar", "px": 240}}`.
-  `command` names an app command; `args` is an object (optional, defaults to `{}`).
+  `command` names an app command, or one mod's (`<mod>.<command>`, which takes
+  the key alone: a mod has no arguments to be handed); `args` is an object
+  (optional, defaults to `{}`).
   It can pass several arguments, numbers, booleans, arrays or nested objects.
   String actions keep their literal first-argument shorthand, including numeric
   indexes. `agent.select:2` selects the second agent in navigation order.
   `space.new:{work}` names a space `{work}`, and `space.new:{}` names it `{}`.
   Invalid binding objects or rejected arguments show an error toast when pressed;
   the key does not go to the terminal program.
+- Such an object may add `hint`: the app command this key stands in for, so the
+  macOS menu bar names the key that actually fires:
+  `"cmd-w": {"command": "fleet-split.close", "hint": "pane.close"}` says "Close
+  Pane ⌘W" instead of advertising a command ⌘W no longer runs. A hint changes
+  nothing about what the key does, and it can never take a keystroke from the
+  binding it came from. Only `global` and the shown `layout:<name>` are read —
+  the bar is built again on every layout switch, so it never promises a key that
+  doesn't apply — and an unhinted verb keeps the shortcut its command shipped
+  with. `hint` must name one app command, not a mod's.
 - Plain ctrl+letters go to the program unless bound. Programs rely on
   ctrl+c, ctrl+d, ctrl+l, ctrl+r, ctrl+w, ctrl+a, ctrl+e, ctrl+u, ctrl+k,
   ctrl+z and ctrl+[ (Escape); ctrl+alt is AltGr on Windows; option+digits
