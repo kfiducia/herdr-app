@@ -1061,8 +1061,9 @@ enum Next {
 }
 
 /// Whether an activity gets `counts` now: on change only, at most every 30 s, except at once
-/// when more agents need you. Only news goes at priority 10 (more agents need you, or more are
-/// done and not looked at), so a locked phone shows it now; every other change (working coming
+/// when more agents need you, or when none do any more (so the lock screen doesn't keep calling
+/// for someone nobody waits on). Only news goes at priority 10 (more agents need you, none do
+/// any more, or more are done and not looked at), so a locked phone shows it now; every other change (working coming
 /// and going, fewer waiting) goes at priority 5, when iOS gets round to it. Apple budgets
 /// priority-10 Live Activity pushes and throttles silently, the reply still 200: spending it on
 /// working churn left a needs-you update unshown (2026-12-14). Once the counts have all been zero since
@@ -1091,7 +1092,8 @@ fn next_every(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<
         return Next::End;
     }
     let before = last.map_or(0, |s| s.counts.needs_you);
-    let news = counts.needs_you > before || counts.done > last.map_or(0, |s| s.counts.done);
+    let urgent = counts.needs_you > before || (before > 0 && counts.needs_you == 0);
+    let news = urgent || counts.done > last.map_or(0, |s| s.counts.done);
     let priority = if news { 10 } else { 5 };
     let update = if let Some(s) = last.filter(|s| s.counts == counts) {
         match counts == Counts::default() {
@@ -1099,7 +1101,7 @@ fn next_every(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<
             false if now >= s.at_ms + refresh_ms => Next::Send { priority: 5 },
             false => Next::At(s.at_ms + refresh_ms),
         }
-    } else if counts.needs_you > before {
+    } else if urgent {
         Next::Send { priority: 10 }
     } else {
         match last {
@@ -2781,8 +2783,10 @@ mod tests {
         assert_eq!(next(Some(&last), c(1, 1, 1), at + 30_000, None), Next::Send { priority: 10 }, "one more done is news");
         assert_eq!(next(Some(&last), c(1, 3, 0), at + 30_000, None), Next::Send { priority: 5 }, "working churn isn't");
         assert_eq!(next(Some(&last), c(2, 1, 0), at + 5_000, None), Next::Send { priority: 10 }, "more need you: at once");
-        assert_eq!(next(Some(&last), c(0, 3, 0), at + 5_000, None), Next::At(at + 30_000), "fewer need you waits");
-        assert_eq!(next(Some(&last), c(0, 3, 0), at + 30_000, None), Next::Send { priority: 5 }, "and isn't news");
+        assert_eq!(next(Some(&last), c(0, 3, 0), at + 5_000, None), Next::Send { priority: 10 }, "nobody needs you any more: at once");
+        let two = Sent { counts: c(2, 1, 0), at_ms: at, ended: false };
+        assert_eq!(next(Some(&two), c(1, 2, 0), at + 5_000, None), Next::At(at + 30_000), "fewer, but someone still does: waits");
+        assert_eq!(next(Some(&two), c(1, 2, 0), at + 30_000, None), Next::Send { priority: 5 }, "and isn't news");
     }
 
     #[test]
@@ -2903,6 +2907,8 @@ mod tests {
         assert_eq!(next_summed(Some(&last), c(1, 2, 0), at + ACTIVITY_HEARTBEAT_MS), Next::Send { priority: 5 }, "the heartbeat");
         assert_eq!(next_summed(Some(&last), c(2, 2, 0), at + 5), Next::Send { priority: 10 }, "more need you: at once");
         assert_eq!(next_summed(Some(&last), c(1, 3, 0), at + 5), Next::At(at + ACTIVITY_GAP_MS), "other changes wait the gap");
+        assert_eq!(next_summed(Some(&last), c(0, 3, 0), at + 5), Next::Send { priority: 10 }, "nobody needs you any more: at once");
+        assert_eq!(next(Some(&last), c(0, 0, 0), at + 5, Some(at + 5)), Next::Send { priority: 10 }, "all quiet too, before the end");
         let zeros = Sent { counts: zero, at_ms: at, ended: false };
         for later in [at + 5, at + ACTIVITY_END_MS, at + 3_600_000] {
             assert_eq!(next_try(Some(&zeros), None, zero, later, Some(at), true), Next::Nothing, "zeros: no heartbeat and no end (the relay ends it)");
