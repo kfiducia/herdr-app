@@ -27,6 +27,10 @@ Package-managed cores are checked but updated through their package manager.
 Dismiss a core update error with its × or `overlay.close {id:"core-update-error"}`;
 it stays dismissed until the error changes or the update recovers.
 
+On macOS, `app.pair_phone` opens Pair a Phone, where the person pairs Kelpie on
+their phone with this Mac (a QR code, then the code the phone shows, typed in).
+Open it only when asked: the person answers in that window, not you.
+
 ## Show something when asked
 
 New spaces and tabs are shown immediately unless the person moves elsewhere
