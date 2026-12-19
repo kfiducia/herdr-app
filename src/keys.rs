@@ -15,6 +15,10 @@
 //! `<mod>.<command>` (delivered to that mod's `nextCommand()`), or `terminal`
 //! (the program gets the key: the binding is switched off where this section
 //! applies).
+//!
+//! An object may add `hint`: the app command the key stands in for. It changes
+//! nothing about what the key does; it lets the macOS menu bar name the key that
+//! will actually fire when a layout gives a menu verb to a mod (`menu_keys`).
 
 use gpui::{App, KeyBinding, KeyBindingContextPredicate, NoAction};
 use std::rc::Rc;
@@ -65,15 +69,26 @@ pub struct CommandBinding {
 }
 
 impl CommandBinding {
+    /// The command to run and its arguments. `hint` is read while parsing and
+    /// never dispatched: a mod's `nextCommand()` takes the command alone.
     pub fn command(&self) -> Result<(String, serde_json::Value), String> {
         use serde_json::{Value, json};
-        if let Some(key) = self.value.keys().find(|k| !matches!(k.as_str(), "command" | "args")) {
-            return Err(format!("unknown key binding field {key:?}; use command and args"));
+        if let Some(key) = self.value.keys().find(|k| !matches!(k.as_str(), "command" | "args" | "hint")) {
+            return Err(format!("unknown key binding field {key:?}; use command, args and hint"));
         }
         let name = self.value.get("command").and_then(Value::as_str)
             .ok_or("key binding command must be a string")?;
         let name = current(name);
-        let command = crate::commands::find(&name).ok_or_else(|| format!("unknown key binding command {name:?}"))?;
+        let command = match crate::commands::find(&name) {
+            Some(c) => c,
+            None if mod_command(&name) => {
+                if self.value.contains_key("args") {
+                    return Err(format!("{name}: a mod's command takes no args: the mod reads the key, not the app"));
+                }
+                return Ok((name, json!({})));
+            }
+            None => return Err(format!("unknown key binding command {name:?}")),
+        };
         let args = self.value.get("args").cloned().unwrap_or_else(|| json!({}));
         if !args.is_object() {
             return Err(format!("{name}: key binding args must be an object"));
@@ -101,7 +116,18 @@ pub fn listing() -> Vec<(String, String, String)> {
                         out.push((s.clone(), k, a));
                     }
                 }
-                Binding::Object(a) => out.push((s.clone(), k, serde_json::Value::Object(a).to_string())),
+                Binding::Object(a) => {
+                    // Mods match bindings by the command a key runs (`herdr.d.ts` says
+                    // `action` is a string), so an object goes out as the command it
+                    // names: its hint and args are the file's business, read by the
+                    // parsed keys and the menu bar, not by a list of chords.
+                    if let Some(name) = a.get("command").and_then(serde_json::Value::as_str) {
+                        let name = current(name);
+                        if !gone_mod(&name) {
+                            out.push((s.clone(), k, name));
+                        }
+                    }
+                }
             }
         }
     }
@@ -210,13 +236,38 @@ fn valid_action(action: &str) -> bool {
         || name.split_once('.').is_some_and(|(m, c)| !m.is_empty() && !c.is_empty())
 }
 
+/// A mod's command: `<mod>.<command>`, each half a name. Whether the mod is
+/// loaded is not checked here: `run` says so when the key is pressed, which is
+/// when the person can hear about it, so the key stays bound and warns.
+fn mod_command(action: &str) -> bool {
+    action.split_once('.').is_some_and(|(m, c)| {
+        !m.is_empty()
+            && !c.is_empty()
+            && m.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+            && c.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    })
+}
+
+/// The layout the window shows, named as its keys section is (`layout:<name>`).
+pub fn shown_layout() -> Option<String> {
+    crate::mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned))
+}
+
 /// Reads keys.json, installing or updating untouched defaults, or says what's wrong.
-pub fn load(cx: &App) -> Result<Vec<KeyBinding>, String> {
+///
+/// The hints it finds are kept for the menu bar (`Hints`): the bar is built
+/// again when the shown layout changes, and rebinding then reads them back
+/// rather than reading the file again.
+pub fn load(cx: &mut App) -> Result<Vec<KeyBinding>, String> {
     #[cfg(not(target_os = "macos"))]
     let originals = SHIPPED_KEYS;
     #[cfg(target_os = "macos")]
     let originals = SHIPPED_MACOS_KEYS;
-    parse(&load_text(&path(), DEFAULTS, originals)?, cx)
+    let (bindings, hints) = parse_hints(&load_text(&path(), DEFAULTS, originals)?, cx)?;
+    // Only a file that parsed replaces the hints: an invalid keys.json leaves
+    // the keys, and what the menu bar says about them, as they were.
+    cx.set_global(Hints(hints));
+    Ok(bindings)
 }
 
 fn load_text(path: &std::path::Path, defaults: &str, originals: &[&str]) -> Result<String, String> {
@@ -235,9 +286,21 @@ fn load_text(path: &std::path::Path, defaults: &str, originals: &[&str]) -> Resu
     Ok(text)
 }
 
+/// The keys as the person bound them, without the hints beside them.
+/// Production wants both, so it reads them through `load`; this is what the
+/// tests of one key's binding want to see.
+#[cfg(test)]
 pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
+    Ok(parse_hints(text, cx)?.0)
+}
+
+/// Every hint in these keys, whoever wrote it, beside the bindings they came
+/// from. Which of them apply is `mint`'s question, asked again each time the
+/// menu bar is built: a layout's hint belongs to the day it shows.
+pub fn parse_hints(text: &str, cx: &App) -> Result<(Vec<KeyBinding>, Vec<Hint>), String> {
     let sections: Sections = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
+    let mut hints = Vec::new();
     let mut problems = Vec::new();
     for (section, keys) in &sections {
         let predicate = match tab(section) {
@@ -265,6 +328,41 @@ pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
                 problems.push(format!("{ESCAPE_HATCH} is reserved for resetting Herdr"));
                 continue;
             }
+            // A hint says which app command this key stands in for, so the menu
+            // bar can name the key that actually fires. Checked whether or not
+            // its layout shows, so a typo in a saved layout is still reported.
+            if let Binding::Object(value) = action {
+                let hint = match value.get("hint") {
+                    None => None,
+                    Some(serde_json::Value::String(hint)) => {
+                        let hint = current(hint);
+                        if crate::commands::find(&hint).is_none() {
+                            problems.push(format!("{section}.{keys}: hint must name one app command, not {hint:?}"));
+                            None
+                        } else if value.get("command").and_then(serde_json::Value::as_str).map(current).as_deref() == Some(hint.as_str()) {
+                            None // the key already runs that command: the hint says nothing
+                        } else {
+                            Some(hint)
+                        }
+                    }
+                    Some(other) => {
+                        problems.push(format!("{section}.{keys}: hint must name one app command, not {other}"));
+                        None
+                    }
+                };
+                // Collected whatever shows now: `mint` decides per keystroke
+                // each time the menu bar is built, and a layout switch rebuilds
+                // it without reading keys.json again.
+                if let Some(command) = hint {
+                    hints.push(Hint {
+                        keys: keys.clone(),
+                        section: section.clone(),
+                        predicate: predicate.clone(),
+                        command,
+                        rank: u8::from(section != "global"),
+                    });
+                }
+            }
             let action: Box<dyn gpui::Action> = if let Binding::Object(value) = action {
                 Box::new(CommandBinding { value: value.clone() })
             } else if string.as_deref() == Some("terminal") {
@@ -288,7 +386,7 @@ pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
             }
         }
     }
-    if problems.is_empty() { Ok(out) } else { Err(problems.join("; ")) }
+    if problems.is_empty() { Ok((out, hints)) } else { Err(problems.join("; ")) }
 }
 
 /// The UI kit's own keys (text editing in inputs, lists): bound at its init,
@@ -296,27 +394,162 @@ pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
 struct KitKeys(Vec<KeyBinding>);
 impl gpui::Global for KitKeys {}
 
-/// Restores kit bindings, installs user bindings, then adds reserved bindings.
+/// One key that stands in for an app command, as keys.json says with `hint`.
+#[derive(Clone)]
+pub struct Hint {
+    /// The keys, as keys.json writes them.
+    keys: String,
+    /// The section they came from: `global`, or `layout:<name>`.
+    section: String,
+    /// Copied from that binding, so the two are eligible together (`mint`).
+    predicate: Option<Rc<KeyBindingContextPredicate>>,
+    /// The app command the menu bar should name these keys for.
+    command: String,
+    /// Whose word wins for these keys: 1 the layout's own, 0 the window's.
+    rank: u8,
+}
+
+/// Every hint in the keys.json that is bound now. The menu bar is built again
+/// whenever the shown layout changes, and it names a verb by whatever key is
+/// bound to it then, so the hints are read back from here each time instead of
+/// from the file.
+struct Hints(Vec<Hint>);
+impl gpui::Global for Hints {}
+
+/// The person's keys as installed, so a layout switch can bind them again
+/// without reading keys.json again.
+struct Installed(Vec<KeyBinding>);
+impl gpui::Global for Installed {}
+
+/// The keys that hold however the keyboard is held.
+fn reserved() -> [KeyBinding; 2] {
+    [
+        KeyBinding::new(ESCAPE_HATCH, ShellAction::new("app.reset"), None),
+        KeyBinding::new("escape", ShellAction::new("overlay.close"), Some("Overlay")),
+    ]
+}
+
+/// Restores kit bindings, keeps the person's keys and the hints they carry,
+/// and binds everything through `rebind`, which puts the menu bar's own bindings
+/// first — ahead of the shipped pairing it exists to correct.
 pub fn install(bindings: Vec<KeyBinding>, cx: &mut App) {
     if !cx.has_global::<KitKeys>() {
         let kit = cx.key_bindings().borrow().bindings().cloned().collect();
         cx.set_global(KitKeys(kit));
     }
-    let kit = cx.global::<KitKeys>().0.clone();
-    cx.clear_key_bindings();
-    cx.bind_keys(kit);
-    cx.bind_keys(bindings);
-    cx.bind_keys([
-        KeyBinding::new(ESCAPE_HATCH, ShellAction::new("app.reset"), None),
-        KeyBinding::new("escape", ShellAction::new("overlay.close"), Some("Overlay")),
-    ]);
+    cx.set_global(Installed(bindings));
+    rebind(cx);
     // The menu bar shows the keys it finds when it's built.
     #[cfg(target_os = "macos")]
     crate::macos::refresh_menus(cx);
 }
 
+/// Binds everything the window should answer to: the kit's editing keys, the
+/// menu bar's view of the person's keys, the person's keys, the reserved two.
+///
+/// Called on every reload of keys.json and on every layout switch: a hint
+/// belongs to the layout it was written for, and the menu bar names each verb
+/// by the key that fires now, so a switch has to rebuild both.
+pub fn rebind(cx: &mut App) {
+    // Nothing installed yet (the menu bar is built before keys.json is read):
+    // the kit's editing keys keep binding the window until then.
+    let Some(people) = cx.try_global::<Installed>().map(|i| i.0.clone()) else { return };
+    let kit = cx.try_global::<KitKeys>().map(|k| k.0.clone()).unwrap_or_default();
+    let menu = menu_keys(cx);
+    cx.clear_key_bindings();
+    // The bar's own, ahead of even the app's shipped pairing. The menu reads the
+    // earliest binding it can see for a verb, and the shipped keys name these very
+    // verbs: as long as `cmd-shift-w` was registered first, it out-voted the
+    // layout's `cmd-w` for `pane.close` and the bar kept advertising the old key.
+    // Nothing is taken by the order. A hint belongs to a keystroke the person
+    // bound, and their own binding follows with the very same predicate, so a tie
+    // goes to the later binding: the key still reaches the mod that asked for it.
+    cx.bind_keys(menu);
+    cx.bind_keys(kit);
+    cx.bind_keys(people);
+    cx.bind_keys(reserved());
+}
+
+/// The menu bar's own bindings for the layout shown now: bound ahead of the
+/// person's, by `rebind`, and again on every layout switch.
+fn menu_keys(cx: &App) -> Vec<KeyBinding> {
+    let Some(hints) = cx.try_global::<Hints>().map(|h| h.0.clone()) else { return vec![] };
+    mint(&hints, shown_layout().as_deref(), cx)
+}
+
+/// The hinted keys, as bindings the menu bar can read. One word per keystroke:
+/// the shown layout's own before the window's, and nothing at all from a layout
+/// that isn't showing.
+///
+/// macOS takes a menu item's shortcut from the earliest binding registered for
+/// its action, not from the one that would fire (`create_menu_item` in
+/// `gpui-pre-macos`, with zed#23621 for why). So these are bound ahead of every
+/// other binding, where a person's rebind of a menu verb would else leave the
+/// item advertising the command it no longer runs.
+///
+/// They never fire. Each one carries the very predicate of the binding it came
+/// from, so the two are eligible in exactly the same contexts, and a tie in
+/// precedence goes to the later binding: the person's own. Nothing here can
+/// take a keystroke away from them.
+pub fn mint(hints: &[Hint], shown: Option<&str>, cx: &App) -> Vec<KeyBinding> {
+    let mut best: BTreeMap<String, &Hint> = BTreeMap::new();
+    for hint in hints {
+        let here = hint.section == "global"
+            || shown.is_some_and(|l| *hint.section == format!("layout:{l}"));
+        if !here {
+            continue;
+        }
+        if best.get(&hint.keys).is_some_and(|stronger| stronger.rank >= hint.rank) {
+            continue;
+        }
+        best.insert(hint.keys.clone(), hint);
+    }
+
+    let mut out = Vec::with_capacity(best.len());
+    for hint in best.into_values() {
+        #[cfg(target_os = "macos")]
+        let native = crate::macos::action(&hint.command);
+        #[cfg(not(target_os = "macos"))]
+        let native: Option<Box<dyn gpui::Action>> = None;
+        let action = native.unwrap_or_else(|| Box::new(ShellAction::new(hint.command.clone())));
+        match KeyBinding::load_with_dummy_mapper(&hint.keys, action, hint.predicate.clone(), false, None, cx.platform_info().os) {
+            Ok(binding) => out.push(binding),
+            // A keystroke the menu can't name is the person's problem, and
+            // `parse_hints` already reported it: their own binding carries the
+            // key, and this one only ever echoes it.
+            Err(_) => continue,
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_key_list_names_the_command_an_object_binding_runs() {
+        // What `keys()` hands mods and what the keybind help shows: the command the
+        // key runs, whatever the file writes beside it — never a JSON object's text,
+        // which no `action === command` match could ever meet.
+        let home = |keys: &str| {
+            let dir = std::env::temp_dir().join(format!("herdr-keys-listing-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("keys.json"), keys).unwrap();
+            dir
+        };
+        // SAFETY: tests here run before any thread spawns; nothing else reads this env mid-run.
+        unsafe { std::env::set_var("HERDR_APP_HOME", home(r#"{"global":{"f6":"app.help","f7":{"command":"app.help","args":{},"hint":"tab.close"}}}"#)) };
+        let listed = super::listing();
+        let action = |key: &str| listed.iter().find(|(s, k, _)| s == "global" && k == key).map(|(_, _, a)| a.as_str());
+        assert_eq!(action("f6"), Some("app.help"));
+        assert_eq!(action("f7"), Some("app.help"), "the object's command, not its JSON");
+        unsafe {
+            std::env::set_var("HERDR_APP_HOME", &home(r#"{"global":{"f8":{"command":"ribbon.next"}}}"#));
+        }
+        let listed = super::listing();
+        unsafe { std::env::remove_var("HERDR_APP_HOME") };
+        assert!(listed.iter().all(|(_, k, _)| k != "f8"), "a gone mod's command is bound to nothing, as a string's would be");
+    }
+
     #[test]
     fn shortcut_labels_follow_the_key_grammar() {
         use super::shortcut_label;
@@ -438,6 +671,182 @@ mod tests {
         let bindings = cx.read(|cx| super::parse(r#"{"global":{"f6":{"command":"app.help"}}}"#, cx)).unwrap();
         let action = bindings[0].action().as_any().downcast_ref::<super::CommandBinding>().unwrap();
         assert_eq!(action.command().unwrap(), ("app.help".into(), json!({})));
+    }
+
+    /// What the person writes when a layout gives a menu verb to one of its
+    /// mods: the hint says what that key means now, so the menu bar can name
+    /// the key that fires instead of the one it replaced.
+    const HINTED: &str = r#"{
+        "global": { "cmd-w": "tab.close", "cmd-shift-w": "pane.close" },
+        "layout:fleet": {
+            "cmd-w": { "command": "fleet-strip.close", "hint": "pane.close" },
+            "cmd-shift-w": { "command": "fleet-strip.close-tab", "hint": "tab.close" }
+        }
+    }"#;
+
+    /// A context with the window and one layout shown, as `AppWindow` builds it.
+    fn shown(layout: &str) -> [gpui::KeyContext; 1] {
+        let mut context = gpui::KeyContext::default();
+        context.add("Herdr");
+        context.set("layout", String::from(layout));
+        [context]
+    }
+
+    /// What the window binds: the menu bar's own keys, then the person's, in
+    /// the order `rebind` puts them in the keymap.
+    fn bound(
+        text: &'static str,
+        shown: Option<&str>,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Vec<gpui::KeyBinding>, Vec<super::Hint>) {
+        cx.read(|cx| {
+            let (people, hints) = super::parse_hints(text, cx).unwrap();
+            let mut bound = super::mint(&hints, shown, cx);
+            bound.extend(people);
+            (bound, hints)
+        })
+    }
+
+    #[gpui::test]
+    fn a_layouts_hint_leads_the_default_it_replaces(cx: &mut gpui::TestAppContext) {
+        use gpui::{KeyBinding, Keymap};
+        use herdr_shell::action::ShellAction;
+        let stroke = |keys: &'static str| KeyBinding::new(keys, gpui::NoAction, None).keystrokes()[0].clone();
+        // What a binding would run, however the person wrote it: the menu bar
+        // looks up by the app command, the person's key may name a mod's.
+        let runs = |binding: &KeyBinding| match binding.action().as_any().downcast_ref::<ShellAction>() {
+            Some(shell) => Some(shell.id().to_string()),
+            None => binding
+                .action()
+                .as_any()
+                .downcast_ref::<super::CommandBinding>()
+                .and_then(|command| command.command().ok().map(|(name, _)| name)),
+        };
+
+        let (bindings, hints) = bound(HINTED, Some("fleet"), cx);
+        assert_eq!(hints.len(), 2, "the shown layout's two hints");
+        assert_eq!(bindings.len(), 6, "the person's four keys, then the menu bar's two");
+
+        // The menu bar takes an item's shortcut from the earliest binding of its
+        // action, so the hint has to lead: that is what makes it say ⌘W.
+        let keymap = Keymap::new(bindings.clone());
+        let named = |verb: &str| keymap.bindings_for_action(&ShellAction::new(verb)).next().map(|b| b.keystrokes()[0].clone());
+        assert_eq!(named("pane.close").as_ref(), Some(&stroke("cmd-w")), "Close Pane names the key that closes a pane");
+        assert_eq!(named("tab.close").as_ref(), Some(&stroke("cmd-shift-w")), "and Close Tab the key that closes the tab");
+
+        // The person's own key still fires: the same context, and a tie between
+        // equal bindings goes to the later one, which is theirs.
+        let here = shown("fleet");
+        let fired = |keys: &'static str| keymap.bindings_for_input(&[gpui::Keystroke::parse(keys).unwrap()], &here).0.first().cloned().unwrap();
+        assert_eq!(runs(&fired("cmd-w")).as_deref(), Some("fleet-strip.close"));
+        assert_eq!(runs(&fired("cmd-shift-w")).as_deref(), Some("fleet-strip.close-tab"));
+
+        // Another layout, and its hints aren't bound at all: the menu bar is
+        // built again on the switch, and says nothing it can't keep.
+        let (bindings, hints) = bound(HINTED, Some("main"), cx);
+        assert_eq!(bindings.len(), 4, "the hints are read, but no layout's keys are bound here");
+        assert_eq!(hints.len(), 2);
+    }
+
+    /// A hint is a claim about a key, so a bad one is reported rather than
+    /// quietly ignored, and one that repeats the command is dropped.
+    #[gpui::test]
+    fn a_bad_hint_is_reported_and_a_silent_one_dropped(cx: &mut gpui::TestAppContext) {
+        for text in [
+            r#"{"global":{"f6":{"command":"space.new","hint":"not.a.command"}}}"#,
+            r#"{"global":{"f6":{"command":"space.new","hint":"nope.close"}}}"#,
+            r#"{"global":{"f6":{"command":"space.new","hint":3}}}"#,
+            r#"{"global":{"f6":{"command":"space.new","hint":null}}}"#,
+            r#"{"global":{"f6":{"command":"space.new","hint":["pane.close"]}}}"#,
+        ] {
+            assert!(cx.read(|cx| super::parse(text, cx)).is_err(), "{text} should say what's wrong");
+        }
+        let text: &'static str = r#"{"global":{"f6":{"command":"space.new","hint":"space.new"}}}"#;
+        let (bindings, hints) = bound(text, None, cx);
+        assert_eq!(bindings.len(), 1);
+        assert!(hints.is_empty(), "the key already runs that command");
+    }
+
+    /// An object binding may name one of the person's mods, which is the case
+    /// the hint is for. The mod takes the command alone: the app has no way to
+    /// hand a mod arguments.
+    #[gpui::test]
+    fn object_bindings_reach_a_mod_command(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let text: &'static str = r#"{"global":{"f6":{"command":"fleet-strip.close","hint":"pane.close"}}}"#;
+        let (bindings, hints) = bound(text, None, cx);
+        assert_eq!(bindings.len(), 2, "the mod's key, and the menu's own for it");
+        assert_eq!(hints.len(), 1);
+        let action = bindings[1].action().as_any().downcast_ref::<super::CommandBinding>().unwrap();
+        assert_eq!(action.command().unwrap(), ("fleet-strip.close".into(), json!({})));
+
+        let text: &'static str = r#"{"global":{"f6":{"command":"fleet-strip.close","args":{"pane":"p2"}}}}"#;
+        let bindings = cx.read(|cx| super::parse(text, cx)).unwrap();
+        let action = bindings[0].action().as_any().downcast_ref::<super::CommandBinding>().unwrap();
+        assert!(action.command().is_err(), "a mod's command with args says so, and doesn't drop them");
+    }
+
+    /// The wiring, not just the parts: installing a layout's keys puts the
+    /// menu bar's own ahead of the person's in the keymap the window reads,
+    /// which is where the macOS menu bar looks.
+    #[gpui::test]
+    fn installing_a_layouts_keys_leads_the_keymap(cx: &mut gpui::TestAppContext) {
+        use herdr_shell::action::ShellAction;
+        let keymap = cx.update(|cx| {
+            // A window with a layout shown: without one, none of these hints is
+            // the layout's own and there is nothing to install, which is the
+            // quiet way for this test to prove nothing.
+            crate::mods::set_shared("layout".into(), serde_json::json!("fleet"));
+            // What a real window looks like when keys.json is read: the app's
+            // shipped pairing is already bound, so it is part of the kit `install`
+            // restores, and it is what the bar's own bindings have to lead.
+            let shipped = |keys: &str, command: &str| {
+                gpui::KeyBinding::load_with_dummy_mapper(
+                    keys,
+                    Box::new(ShellAction::new(command)),
+                    None,
+                    false,
+                    None,
+                    cx.platform_info().os,
+                )
+                .unwrap()
+            };
+            cx.bind_keys(vec![
+                shipped("cmd-w", "tab.close"),
+                shipped("cmd-shift-w", "pane.close"),
+            ]);
+            let (people, hints) = super::parse_hints(HINTED, cx).unwrap();
+            cx.set_global(super::Hints(hints));
+            super::install(people, cx);
+            cx.key_bindings().clone()
+        });
+        let first = |verb: &str| {
+            keymap
+                .borrow()
+                .bindings_for_action(&ShellAction::new(verb))
+                .next()
+                .map(|binding| binding.keystrokes()[0].clone())
+        };
+        let stroke = |keys: &'static str| gpui::KeyBinding::new(keys, gpui::NoAction, None).keystrokes()[0].clone();
+        assert_eq!(first("pane.close").as_ref(), Some(&stroke("cmd-w")));
+        assert_eq!(first("tab.close").as_ref(), Some(&stroke("cmd-shift-w")));
+
+        // And the keys themselves are all still bound: the person's own, and
+        // the menu bar's copy of each.
+        let bound = |keys: &'static str| {
+            let stroke = gpui::Keystroke::parse(keys).unwrap();
+            keymap
+                .borrow()
+                .bindings()
+                .filter(|binding| binding.match_keystrokes(&[stroke.clone()]) == Some(false))
+                .count()
+        };
+        // Four for each key: the shipped pairing, the window's own verb, the
+        // layout's key, and the menu bar's copy of it. All four stay bound; the
+        // layout's is the one that fires, the bar's copy is the one it names.
+        assert_eq!(bound("cmd-w"), 4, "the person's ⌘W still fires, and ⌘W is what the bar now says");
+        assert_eq!(bound("cmd-shift-w"), 4);
+        cx.update(|_cx| crate::mods::set_shared("layout".into(), serde_json::Value::Null));
     }
 
     #[cfg(target_os = "macos")]

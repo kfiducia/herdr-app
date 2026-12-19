@@ -27,7 +27,10 @@ pub fn action(name: &str) -> Option<Box<dyn Action>> {
 /// when the bar is built, so this runs after keys.json loads, and when the
 /// layouts or the shown layout change.
 pub fn refresh_menus(cx: &mut App) {
-    let shown = crate::mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned));
+    // A hint belongs to the layout that shows, so the menu bar's own bindings
+    // are minted again here, before the bar reads its keys from the keymap.
+    crate::keys::rebind(cx);
+    let shown = crate::keys::shown_layout();
     cx.set_menus(menus(&crate::window::layout_names(), shown.as_deref()));
 }
 
@@ -205,6 +208,61 @@ mod tests {
             let (_, action) = items.iter().find(|(name, _)| name == title).unwrap();
             assert_eq!(keymap.bindings_for_action(action.as_ref()).next().unwrap().keystrokes()[0], gpui::KeyBinding::new(shortcut, gpui::NoAction, None).keystrokes()[0]);
         }
+    }
+
+    /// A layout that gives a menu verb to one of its mods: the bar names the
+    /// verb by the key that fires under that layout, not the one it replaced.
+    #[gpui::test]
+    fn menu_items_show_a_layouts_hinted_keys(cx: &mut gpui::TestAppContext) {
+        use gpui::{KeyBinding, Keymap};
+        // The same pairing a fleet layout writes: ⌘W to the mod's close, ⌘⇧W to
+        // its close-tab, each saying in `hint` which app command it now runs.
+        let keys: &'static str = r#"{"global":{"cmd-w":"tab.close","cmd-shift-w":"pane.close"},
+            "layout:fleet":{"cmd-w":{"command":"fleet-strip.close","hint":"pane.close"},
+            "cmd-shift-w":{"command":"fleet-strip.close-tab","hint":"tab.close"}}}"#;
+        let bindings = cx.read(|cx| {
+            let (people, hints) = crate::keys::parse_hints(keys, cx).unwrap();
+            let mut bound = crate::keys::mint(&hints, Some("fleet"), cx);
+            bound.extend(people);
+            bound
+        });
+        let keymap = Keymap::new(bindings);
+        let items = all(&menus(&["main".into(), "fleet".into()], Some("fleet")));
+        let stroke = |title: &str, keys: &'static str| {
+            let (_, action) = items.iter().find(|(name, _)| name == title).unwrap();
+            keymap
+                .bindings_for_action(action.as_ref())
+                .next()
+                .unwrap_or_else(|| panic!("{title} shows no key"))
+                .keystrokes()[0]
+                == KeyBinding::new(keys, gpui::NoAction, None).keystrokes()[0]
+        };
+        assert!(stroke("Close Pane", "cmd-w"), "⌘W now closes a pane, so that is what the item says");
+        assert!(stroke("Close Tab", "cmd-shift-w"), "and the tab took ⌘⇧W with it");
+    }
+
+    /// Until the person hints a mod's key, the bar keeps advertising the
+    /// command that key no longer runs. Never a guess of ours.
+    #[gpui::test]
+    fn a_rebound_verb_keeps_its_old_key_until_hinted(cx: &mut gpui::TestAppContext) {
+        use gpui::{KeyBinding, Keymap};
+        let keys: &'static str = r#"{"global":{"cmd-w":"tab.close"},
+            "layout:fleet":{"cmd-w":{"command":"fleet-strip.close"}}}"#;
+        let named = |shown: Option<&str>| {
+            let bindings = cx.read(|cx| {
+                let (people, hints) = crate::keys::parse_hints(keys, cx).unwrap();
+                let mut bound = crate::keys::mint(&hints, shown, cx);
+                bound.extend(people);
+                bound
+            });
+            Keymap::new(bindings)
+                .bindings_for_action(&herdr_shell::action::ShellAction::new("tab.close"))
+                .next()
+                .map(|binding| binding.keystrokes()[0]
+                    == KeyBinding::new("cmd-w", gpui::NoAction, None).keystrokes()[0])
+        };
+        assert_eq!(named(Some("main")), Some(true), "the shipped pairing");
+        assert_eq!(named(Some("fleet")), Some(true), "and the same old key while the layout says nothing");
     }
 
     #[test]
