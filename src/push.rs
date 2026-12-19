@@ -47,7 +47,7 @@ use ml_kem::{Encapsulate, EncapsulationKey1024, Key};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use p256::pkcs8::DecodePrivateKey;
 use serde_json::{Value, json};
-use sha2_11::Sha256;
+use sha2_11::{Digest as _, Sha256};
 
 use crate::hc::Core;
 
@@ -85,8 +85,13 @@ const ASK_MAX: usize = 120;
 const TRANSCRIPT_TAIL: u64 = 1024 * 1024;
 /// A transcript found by folder alone (no session record) must have been written this recently.
 const TRANSCRIPT_FRESH: Duration = Duration::from_secs(10 * 60);
-/// A Live Activity update at most this often per phone, unless more agents need you.
-const ACTIVITY_GAP_MS: u64 = 30_000;
+/// A Live Activity update at most this often per phone, unless more agents need you (or nobody
+/// does any more).
+const ACTIVITY_GAP_MS: u64 = 120_000;
+/// A Live Activity push that failed is tried again after this.
+const ACTIVITY_RETRY_MS: u64 = 30_000;
+/// The most machines one report names apart (`Split::others`; the relay's cap).
+const OTHERS_MAX: usize = 64;
 /// The phone dims an activity not updated for this long.
 const ACTIVITY_STALE_S: u64 = 15 * 60;
 /// Nothing to show (every count zero) this long: the activity is ended...
@@ -944,6 +949,54 @@ fn summed_duty(own: &str, phone: &str, markers: &[(String, Reading)]) -> Duty {
     duty
 }
 
+/// How the relay names a machine in a report: a hash of its core's id, so two Macs that report
+/// the same machine count it once, and its own report supersedes theirs.
+fn owner_id(core_id: &str) -> String {
+    let digest = Sha256::new().chain_update(b"kelpie.owner.v1").chain_update(core_id.as_bytes()).finalize();
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// `report_counts`, taken apart by whose agents they are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Split {
+    /// This Mac's owner id.
+    owner: String,
+    /// This Mac's agents, and those of linked machines it can't name.
+    own: Counts,
+    /// The other machines this Mac reports, by owner id.
+    others: Vec<(String, Counts)>,
+}
+
+/// The `Split` of what this Mac reports (`report_counts`), by the core ids of this core (`me`)
+/// and of each linked machine (`ids`, by name). `None` without this core's id: the report then
+/// goes as one sum, as before.
+fn split_counts(tally: &Tally, duty: &Duty, me: Option<&str>, ids: &HashMap<String, String>) -> Option<Split> {
+    let me = me.filter(|id| !id.is_empty())?;
+    let mut split = Split { owner: owner_id(me), own: tally.own, others: Vec::new() };
+    if !duty.others {
+        return Some(split);
+    }
+    let mut named = HashSet::from([me]);
+    for (machine, counts) in tally.machines.iter().filter(|(m, _)| !duty.reporting.contains(m)) {
+        match ids.get(machine) {
+            // This core, or one already named, seen under another name: counted already.
+            Some(id) if named.contains(id.as_str()) => {}
+            Some(id) if split.others.len() < OTHERS_MAX => {
+                named.insert(id);
+                split.others.push((owner_id(id), *counts));
+            }
+            _ => split.own = plus(split.own, *counts),
+        }
+    }
+    Some(split)
+}
+
+/// Each machine's core id in `machine.list`'s answer, by name.
+fn machine_ids(list: &Value) -> HashMap<String, String> {
+    let text = |m: &Value, k: &str| m.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    list.get("machines").and_then(Value::as_array).into_iter().flatten().filter_map(|m| Some((text(m, "name")?, text(m, "id")?))).collect()
+}
+
 /// The machines `machine.list` (its answer) shows as connected.
 fn connected_machines(list: &Value) -> BTreeSet<String> {
     list.get("machines")
@@ -1111,9 +1164,11 @@ pub(crate) fn finished_unseen(t: &Value, word: Option<&str>) -> bool {
 }
 
 /// The last update sent to one activity.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Sent {
     counts: Counts,
+    /// How they were taken apart, when reported so.
+    split: Option<Split>,
     at_ms: u64,
     /// The activity was ended: nothing more goes to this token.
     ended: bool,
@@ -1129,7 +1184,7 @@ enum Next {
     End,
 }
 
-/// Whether an activity gets `counts` now: on change only, at most every 30 s, except at once
+/// Whether an activity gets `counts` now: on change only, at most every 2 minutes, except at once
 /// when more agents need you, or when none do any more (so the lock screen doesn't keep calling
 /// for someone nobody waits on). Only news goes at priority 10 (more agents need you, none do
 /// any more, or more are done and not looked at), so a locked phone shows it now; every other change (working coming
@@ -1182,6 +1237,23 @@ fn next_every(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<
         (Next::Nothing, Some(end)) => Next::At(end),
         (Next::At(at), Some(end)) => Next::At(at.min(end)),
         (update, _) => update,
+    }
+}
+
+/// `plain` (`next_summed`, by the total), with the split counted as part of what changed: more
+/// needing you on this Mac or on any machine it names goes at once, whatever the total does, and
+/// any other change in the split waits the gap.
+fn next_split(plain: Next, last: Option<&Sent>, split: Option<&Split>, now: u64) -> Next {
+    let Some((sent, before, split)) = last.and_then(|s| Some((s, s.split.as_ref()?, split?))) else { return plain };
+    let needed = |owner: &str| before.others.iter().find(|(o, _)| o == owner).map_or(0, |(_, c)| c.needs_you);
+    if split.own.needs_you > before.own.needs_you || split.others.iter().any(|(o, c)| c.needs_you > needed(o)) {
+        return Next::Send { priority: 10 };
+    }
+    match plain {
+        Next::Send { .. } => plain,
+        _ if split == before => plain,
+        _ if now < sent.at_ms + ACTIVITY_GAP_MS => Next::At(sent.at_ms + ACTIVITY_GAP_MS),
+        _ => Next::Send { priority: 5 },
     }
 }
 
@@ -1284,7 +1356,7 @@ enum Outcome {
     /// topic was the phone's own (a token from another app): not again until the phone gives a
     /// new token (or this Mac restarts; the list is kept in memory).
     Dead,
-    /// No answer, a timeout or a server error: try again after `ms` (the gap).
+    /// No answer, a timeout or a server error: try again after `ms`.
     /// 400 BadTopic / TopicDisallowed: this Mac's APNs setup is wrong, not the token, so it isn't
     /// retired, but it's tried only every `ACTIVITY_SETUP_RETRY_MS` until the setup is fixed.
     Retry { ms: u64 },
@@ -1317,18 +1389,18 @@ fn outcome(answer: &Result<(u16, String), String>, phone_topic: bool) -> Outcome
             Some("BadDeviceToken") => Outcome::Dead,
             Some("DeviceTokenNotForTopic") if phone_topic => Outcome::Dead,
             Some("BadTopic" | "TopicDisallowed" | "DeviceTokenNotForTopic") => Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS },
-            _ => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+            _ => Outcome::Retry { ms: ACTIVITY_RETRY_MS },
         },
-        _ => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+        _ => Outcome::Retry { ms: ACTIVITY_RETRY_MS },
     }
 }
 
 /// `next` (or `next_summed`, through the relay), but a token whose last push failed waits until
 /// `retry_at` first.
-fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>, summed: bool) -> Next {
+fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, split: Option<&Split>, now: u64, zero_since: Option<u64>, summed: bool) -> Next {
     match retry_at {
         Some(at) if now < at => Next::At(at),
-        _ if summed => next_summed(last, counts, now),
+        _ if summed => next_split(next_summed(last, counts, now), last, split, now),
         _ => next(last, counts, now, zero_since),
     }
 }
@@ -1357,6 +1429,9 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
     // Phones whose relay won't add this Mac's counts up (it answered 400 to `scope`), and until
     // when they get unsummed totals from the election instead.
     let mut unsummed: HashMap<String, u64> = HashMap::new();
+    // Phones whose relay doesn't know owner ids (from before them), and until when their reports
+    // go as one sum.
+    let mut ownerless: HashMap<String, u64> = HashMap::new();
     // Phones whose relay refused this Mac's unsummed totals because other Macs sum for them
     // (409 `summed_elsewhere`), until when they're left alone; and those already logged.
     let mut held: HashMap<String, u64> = HashMap::new();
@@ -1372,7 +1447,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
     let mut records: HashMap<String, Value> = HashMap::new();
     let mut due: Option<u64> = None;
     loop {
-        // Woken by a change, by an update held back for the 30 s gap, or each minute (a phone
+        // Woken by a change, by an update held back for the gap, or each minute (a phone
         // that started an activity since gets the counts, and the markers below stay fresh).
         let wait = due.map_or(60_000, |at| at.saturating_sub(now_ms()).clamp(250, 60_000));
         match rx.recv_timeout(Duration::from_millis(wait)) {
@@ -1405,17 +1480,17 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
         let Ok(devices) = core.call("doc.get", json!({ "name": DEVICES_DOC })) else { continue };
         let Some(devices) = devices.get("value").and_then(Value::as_object) else { continue };
         let own = core_name(&core);
-        let connected = if tally.machines.is_empty() {
-            BTreeSet::new()
-        } else {
-            core.call("machine.list", json!({})).map(|m| connected_machines(&m)).unwrap_or_default()
-        };
+        let listed = if tally.machines.is_empty() { Value::Null } else { core.call("machine.list", json!({})).unwrap_or_default() };
+        let connected = connected_machines(&listed);
+        let ids = machine_ids(&listed);
+        let me = core.hello.get("core").and_then(|c| c.get("id")).and_then(Value::as_str);
         let tally = reachable(tally, &connected);
         zero_since = (tally.seen == Counts::default()).then(|| zero_since.unwrap_or_else(now_ms));
         let mut running = HashSet::new();
         electing.clear();
         summing.clear();
         unsummed.retain(|_, until| *until > now_ms());
+        ownerless.retain(|_, until| *until > now_ms());
         held.retain(|_, until| *until > now_ms());
         let choices = send_choices().0;
         // A phone removed since last round: its record is gone already, so what was sent with it
@@ -1476,6 +1551,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                     continue;
                 }
             }
+            let mut split = None;
             let counts = if summed {
                 // A machine without the document answers with a null value.
                 let markers = summed_docs.read(&own, &connected, now_ms(), |name| {
@@ -1483,7 +1559,11 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                         .map(|d| d.get("value").cloned().unwrap_or(Value::Null))
                         .map_err(|e| format!("{e:#}"))
                 });
-                report_counts(&tally, &summed_duty(&own, &phone, &markers))
+                let duty = summed_duty(&own, &phone, &markers);
+                if !ownerless.contains_key(&base) {
+                    split = split_counts(&tally, &duty, me, &ids);
+                }
+                report_counts(&tally, &duty)
             } else {
                 tally.seen
             };
@@ -1494,7 +1574,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                 continue;
             }
             let now = now_ms();
-            let (priority, end) = match next_try(sent.get(token), failed.get(token).copied(), counts, now, zero_since, summed) {
+            let (priority, end) = match next_try(sent.get(token), failed.get(token).copied(), counts, split.as_ref(), now, zero_since, summed) {
                 Next::Nothing => continue,
                 Next::At(at) => {
                     due = Some(due.map_or(at, |d| d.min(at)));
@@ -1504,7 +1584,16 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                 Next::End => (5, true),
             };
             let (outcome, answer) = match &route {
-                Route::Relay { url, send_token } => relay_activity(url, send_token, counts, now, priority, end, summed),
+                Route::Relay { url, send_token } => {
+                    let mut answered = relay_activity(url, send_token, counts, now, priority, end, summed, split.as_ref());
+                    // A relay from before owner ids refuses them: the same report as one sum.
+                    if split.is_some() && lacks_owners(&answered.1) {
+                        ownerless.insert(base.clone(), now + ACTIVITY_SETUP_RETRY_MS);
+                        split = None;
+                        answered = relay_activity(url, send_token, counts, now, priority, end, summed, None);
+                    }
+                    (answered.0, format!("{:?}", answered.1))
+                }
                 Route::Direct(config) => {
                     let answer = send_activity(config, device, token, counts, now, priority, end);
                     let phone_topic = device.get("topic").and_then(Value::as_str).is_some();
@@ -1514,7 +1603,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
             match outcome {
                 Outcome::Delivered => {
                     failed.remove(token);
-                    sent.insert(token.to_owned(), Sent { counts, at_ms: now, ended: end });
+                    sent.insert(token.to_owned(), Sent { counts, split, at_ms: now, ended: end });
                     if end {
                         tracing::info!("live activity to {id} ended: nothing to show");
                     } else if summed {
@@ -1618,7 +1707,8 @@ fn take_back_sent(id: &str, device: &Value, route: &Route, why: &str, sent: &mut
         let now = now_ms();
         let (end, summed) = take_back(&key, matches!(route, Route::Relay { .. }));
         let answer = match route {
-            Route::Relay { url, send_token } => relay_activity(url, send_token, Counts::default(), now, 5, end, summed).1,
+            // No owner id: these zeros mustn't supersede what other Macs now say about this one.
+            Route::Relay { url, send_token } => format!("{:?}", relay_activity(url, send_token, Counts::default(), now, 5, end, summed, None).1),
             Route::Direct(config) => format!("{:?}", send_activity(config, device, token, Counts::default(), now, 5, end)),
         };
         tracing::info!("live activity to {id}: taken back, {why} ({answer})");
@@ -1783,9 +1873,11 @@ fn relay_thread(thread: &str) -> String {
 /// `summed`: this Mac's own counts (`"scope": "mac"`), which the relay adds to the phone's other
 /// Macs' and sends itself, so always an update (the relay ends the activity); their `stale_date`
 /// and `priority` are ignored by the relay, which sets its own for the total.
-fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool, summed: bool) -> Value {
+fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool, summed: bool, split: Option<&Split>) -> Value {
     let max = if summed { SUMMED_COUNT_MAX } else { 10_000 };
     let count = |n: u32| n.min(max);
+    let split = split.filter(|_| summed);
+    let counts = split.map_or(counts, |s| s.own);
     let now = now_ms / 1000;
     let end = end && !summed;
     let mut body = json!({
@@ -1807,6 +1899,10 @@ fn relay_activity_body(counts: Counts, now_ms: u64, priority: u8, end: bool, sum
     if summed {
         body["scope"] = json!("mac");
     }
+    if let Some(split) = split {
+        body["owner"] = json!(split.owner);
+        body["others"] = split.others.iter().map(|(owner, c)| json!({ "owner": owner, "needsYou": count(c.needs_you), "working": count(c.working), "done": count(c.done) })).collect();
+    }
     body
 }
 
@@ -1827,12 +1923,18 @@ fn relay_post(url: &str, send_token: &str, body: &Value) -> Result<(), SendFail>
     }
 }
 
-/// Sends one Live Activity push through the relay (this Mac's own counts when `summed`): what the
-/// answer means, and the answer to log.
-fn relay_activity(url: &str, send_token: &str, counts: Counts, now: u64, priority: u8, end: bool, summed: bool) -> (Outcome, String) {
-    let answer = relay_answer(url, send_token, &relay_activity_body(counts, now, priority, end, summed).to_string());
+/// Sends one Live Activity push through the relay (this Mac's own counts when `summed`, taken
+/// apart by `split` when given): what the answer means, and the answer.
+#[allow(clippy::too_many_arguments)]
+fn relay_activity(url: &str, send_token: &str, counts: Counts, now: u64, priority: u8, end: bool, summed: bool, split: Option<&Split>) -> (Outcome, Result<RelayAnswer, String>) {
+    let answer = relay_answer(url, send_token, &relay_activity_body(counts, now, priority, end, summed, split).to_string());
     let outcome = if summed { summed_outcome(&answer) } else { relay_outcome(&answer) };
-    (outcome, format!("{answer:?}"))
+    (outcome, answer)
+}
+
+/// The relay refused the report's owner fields as unknown: it's from before them.
+fn lacks_owners(answer: &Result<RelayAnswer, String>) -> bool {
+    answer.as_ref().is_ok_and(|a| a.status == 400 && ["unexpected field owner", "unexpected field others"].iter().any(|m| a.body.contains(m)))
 }
 
 /// `relay_outcome`, for this Mac's own counts: a 400 that isn't `gone` is `Unsummed` (the relay
@@ -1845,7 +1947,7 @@ fn summed_outcome(answer: &Result<RelayAnswer, String>) -> Outcome {
         (400, _) => Outcome::Unsummed,
         (429, Outcome::Retry { ms }) => Outcome::Retry { ms: ms.min(ACTIVITY_SUMMED_RETRY_MAX_MS) },
         // Only unsummed totals are refused so; to this Mac's own counts it's just an odd answer.
-        (_, Outcome::SummedElsewhere) => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+        (_, Outcome::SummedElsewhere) => Outcome::Retry { ms: ACTIVITY_RETRY_MS },
         (_, outcome) => outcome,
     }
 }
@@ -1856,7 +1958,7 @@ fn summed_outcome(answer: &Result<RelayAnswer, String>) -> Outcome {
 /// phone already summed) as `SummedElsewhere`; an APNs refusal passed on (`{"apns": …}`) as
 /// APNs's own would be (the relay's topic, not the phone's); anything else after the gap.
 fn relay_outcome(answer: &Result<RelayAnswer, String>) -> Outcome {
-    let Ok(answer) = answer else { return Outcome::Retry { ms: ACTIVITY_GAP_MS } };
+    let Ok(answer) = answer else { return Outcome::Retry { ms: ACTIVITY_RETRY_MS } };
     let body = serde_json::from_str::<Value>(&answer.body).unwrap_or(Value::Null);
     let error = body.get("error").and_then(Value::as_str);
     match (answer.status, error) {
@@ -1867,7 +1969,7 @@ fn relay_outcome(answer: &Result<RelayAnswer, String>) -> Outcome {
         (409, Some("summed_elsewhere")) => Outcome::SummedElsewhere,
         _ => match body.get("apns").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok()).filter(|&s| s != 200) {
             Some(apns) => outcome(&Ok((apns, answer.body.clone())), false),
-            None => Outcome::Retry { ms: ACTIVITY_GAP_MS },
+            None => Outcome::Retry { ms: ACTIVITY_RETRY_MS },
         },
     }
 }
@@ -2779,6 +2881,25 @@ mod tests {
     }
 
     #[test]
+    fn a_report_names_each_machine_it_covers_by_a_hash_of_its_core_id() {
+        let c = |needs_you| Counts { needs_you, working: 0, done: 0 };
+        assert_eq!(owner_id("deadbeef"), "592473926b74d55fd76c772198a9b53a");
+        let tally = Tally { own: c(1), seen: c(31), machines: vec![("again".into(), c(2)), ("air".into(), c(4)), ("nameless".into(), c(8)), ("vps".into(), c(16))] };
+        let list = json!({ "machines": [{ "name": "again", "id": "me" }, { "name": "air", "id": "a" }, { "name": "nameless" }, { "name": "vps", "id": "v" }] });
+        let duty = Duty { reporting: HashSet::from(["air".to_owned()]), others: true };
+        let split = split_counts(&tally, &duty, Some("me"), &machine_ids(&list)).unwrap();
+        assert_eq!(split, Split { owner: owner_id("me"), own: c(9), others: vec![(owner_id("v"), c(16))] }, "itself under another name is counted once; air reports itself");
+        let later = split_counts(&tally, &Duty { others: false, ..duty.clone() }, Some("me"), &machine_ids(&list)).unwrap();
+        assert_eq!((later.own, later.others), (c(1), vec![]));
+        assert_eq!(split_counts(&tally, &duty, None, &machine_ids(&list)), None, "no id of its own: one sum, as before");
+        let body = relay_activity_body(c(25), 0, 5, false, true, Some(&split));
+        assert_eq!(body["content_state"]["needsYou"], 9);
+        assert_eq!(body["owner"], json!(owner_id("me")));
+        assert_eq!(body["others"], json!([{ "owner": owner_id("v"), "needsYou": 16, "working": 0, "done": 0 }]));
+        assert_eq!(relay_activity_body(c(25), 0, 5, false, false, Some(&split))["owner"], Value::Null, "unsummed: no owners");
+    }
+
+    #[test]
     fn a_mac_reports_another_s_agents_for_the_phones_that_mac_doesn_t_report_for() {
         let now = 10_000_000u64;
         let marker = |core: &str, phones: &[&str]| json!({ "core": core, "alive_ms": now - 60_000, "phones": phones });
@@ -2907,32 +3028,32 @@ mod tests {
     }
 
     #[test]
-    fn activity_updates_go_on_change_at_most_every_30_seconds_unless_more_need_you() {
+    fn activity_updates_go_on_change_at_most_every_2_minutes_unless_more_need_you() {
         let c = |needs_you, working, done| Counts { needs_you, working, done };
         let at = 1_000_000u64;
         assert_eq!(next(None, c(0, 1, 0), at, None), Next::Send { priority: 5 }, "a new activity gets the counts; only working is no news");
         assert_eq!(next(None, c(1, 0, 0), at, None), Next::Send { priority: 10 });
-        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
-        assert_eq!(next(Some(&last), c(1, 1, 1), at + 5_000, None), Next::At(at + 30_000), "too soon");
-        assert_eq!(next(Some(&last), c(1, 1, 1), at + 30_000, None), Next::Send { priority: 10 }, "one more done is news");
-        assert_eq!(next(Some(&last), c(1, 3, 0), at + 30_000, None), Next::Send { priority: 5 }, "working churn isn't");
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false, split: None };
+        assert_eq!(next(Some(&last), c(1, 1, 1), at + 5_000, None), Next::At(at + 120_000), "too soon");
+        assert_eq!(next(Some(&last), c(1, 1, 1), at + 120_000, None), Next::Send { priority: 10 }, "one more done is news");
+        assert_eq!(next(Some(&last), c(1, 3, 0), at + 120_000, None), Next::Send { priority: 5 }, "working churn isn't");
         assert_eq!(next(Some(&last), c(2, 1, 0), at + 5_000, None), Next::Send { priority: 10 }, "more need you: at once");
         assert_eq!(next(Some(&last), c(0, 3, 0), at + 5_000, None), Next::Send { priority: 10 }, "nobody needs you any more: at once");
-        let two = Sent { counts: c(2, 1, 0), at_ms: at, ended: false };
-        assert_eq!(next(Some(&two), c(1, 2, 0), at + 5_000, None), Next::At(at + 30_000), "fewer, but someone still does: waits");
-        assert_eq!(next(Some(&two), c(1, 2, 0), at + 30_000, None), Next::Send { priority: 5 }, "and isn't news");
+        let two = Sent { counts: c(2, 1, 0), at_ms: at, ended: false, split: None };
+        assert_eq!(next(Some(&two), c(1, 2, 0), at + 5_000, None), Next::At(at + 120_000), "fewer, but someone still does: waits");
+        assert_eq!(next(Some(&two), c(1, 2, 0), at + 120_000, None), Next::Send { priority: 5 }, "and isn't news");
     }
 
     #[test]
     fn unchanged_counts_are_sent_again_every_10_minutes_unless_zero() {
         let c = |needs_you, working, done| Counts { needs_you, working, done };
         let at = 1_000_000u64;
-        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false, split: None };
         assert_eq!(next(Some(&last), c(1, 2, 0), at + 5, None), Next::At(at + 600_000), "unchanged: wake for the refresh");
         assert_eq!(next(Some(&last), c(1, 2, 0), at + 599_999, None), Next::At(at + 600_000));
         assert_eq!(next(Some(&last), c(1, 2, 0), at + 600_000, None), Next::Send { priority: 5 }, "refreshed at priority 5");
         assert_eq!(next(Some(&last), c(1, 2, 0), at + 3_600_000, None), Next::Send { priority: 5 }, "however late");
-        let zeros = Sent { counts: c(0, 0, 0), at_ms: at, ended: false };
+        let zeros = Sent { counts: c(0, 0, 0), at_ms: at, ended: false, split: None };
         assert_eq!(next(Some(&zeros), c(0, 0, 0), at + 600_000, None), Next::Nothing, "zeros aren't refreshed: they end");
         let (_, body) = activity_request("x", c(1, 2, 0), at + 600_000, 5, false);
         assert_eq!(body["aps"]["stale-date"], json!((at + 600_000) / 1000 + ACTIVITY_STALE_S), "a fresh stale-date");
@@ -2942,19 +3063,19 @@ mod tests {
     fn an_activity_with_nothing_to_show_for_two_minutes_is_ended_once() {
         let zero = Counts::default();
         let at = 1_000_000u64;
-        let last = Sent { counts: Counts { needs_you: 0, working: 1, done: 0 }, at_ms: at, ended: false };
+        let last = Sent { counts: Counts { needs_you: 0, working: 1, done: 0 }, at_ms: at, ended: false, split: None };
         let since = Some(at + 10_000);
         // The zeros go out as an update first (after the gap), then the end is due 2 min on.
-        assert_eq!(next(Some(&last), zero, at + 10_000, since), Next::At(at + 30_000));
-        assert_eq!(next(Some(&last), zero, at + 30_000, since), Next::Send { priority: 5 });
-        let zeros = Sent { counts: zero, at_ms: at + 30_000, ended: false };
-        assert_eq!(next(Some(&zeros), zero, at + 60_000, since), Next::At(at + 130_000), "wake when it's due");
+        assert_eq!(next(Some(&last), zero, at + 10_000, since), Next::At(at + 120_000));
+        assert_eq!(next(Some(&last), zero, at + 120_000, since), Next::Send { priority: 5 });
+        let zeros = Sent { counts: zero, at_ms: at + 120_000, ended: false, split: None };
+        assert_eq!(next(Some(&zeros), zero, at + 125_000, since), Next::At(at + 130_000), "wake when it's due");
         assert_eq!(next(Some(&zeros), zero, at + 130_000, since), Next::End);
         assert_eq!(next(None, zero, at + 130_000, since), Next::End, "a new token with nothing to show");
-        let ended = Sent { counts: zero, at_ms: at + 130_000, ended: true };
+        let ended = Sent { counts: zero, at_ms: at + 130_000, ended: true, split: None };
         assert_eq!(next(Some(&ended), zero, at + 900_000, since), Next::Nothing, "nothing more to that token");
         assert_eq!(next(Some(&ended), Counts { needs_you: 1, working: 0, done: 0 }, at + 900_000, None), Next::Nothing, "not even when agents come back");
-        assert_eq!(next(Some(&zeros), Counts { needs_you: 0, working: 0, done: 1 }, at + 200_000, None), Next::Send { priority: 10 }, "something to show again: no end");
+        assert_eq!(next(Some(&zeros), Counts { needs_you: 0, working: 0, done: 1 }, at + 240_000, None), Next::Send { priority: 10 }, "something to show again: no end");
     }
 
     #[test]
@@ -2999,7 +3120,7 @@ mod tests {
         assert_eq!(outcome(&not_for_topic, false), setup, "this Mac's push.json topic: maybe its typo, so every token is kept");
         assert_eq!(outcome(&Ok((400, r#"{"reason":"BadTopic"}"#.into())), true), setup, "this Mac's setup, not the token: slowly");
         assert_eq!(outcome(&Ok((400, r#"{"reason":"TopicDisallowed"}"#.into())), true), setup);
-        let gap = Outcome::Retry { ms: ACTIVITY_GAP_MS };
+        let gap = Outcome::Retry { ms: ACTIVITY_RETRY_MS };
         assert_eq!(outcome(&Ok((400, r#"{"reason":"BadPriority"}"#.into())), true), gap, "our mistake, not the token's");
         assert_eq!(outcome(&Ok((400, "not json".into())), true), gap);
         assert_eq!(outcome(&Ok((503, String::new())), true), gap);
@@ -3013,21 +3134,21 @@ mod tests {
         let at = 1_000_000u64;
         let since = Some(at);
         // The end push failed at +130 s: not ended, tried again 30 s later.
-        let zeros = Sent { counts: zero, at_ms: at, ended: false };
-        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 140_000, since, false), Next::At(at + 160_000));
-        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 160_000, since, false), Next::End);
+        let zeros = Sent { counts: zero, at_ms: at, ended: false, split: None };
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, None, at + 140_000, since, false), Next::At(at + 160_000));
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, None, at + 160_000, since, false), Next::End);
         // An update that failed goes again after the gap, even when more agents need you.
         let one = Counts { needs_you: 1, working: 0, done: 0 };
-        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None, false), Next::At(at + 30_000));
-        assert_eq!(next_try(None, Some(at + 30_000), one, at + 30_000, None, false), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, Some(at + 30_000), one, None, at + 1_000, None, false), Next::At(at + 30_000));
+        assert_eq!(next_try(None, Some(at + 30_000), one, None, at + 30_000, None, false), Next::Send { priority: 10 });
         // A setup problem waits its longer time, not the 30 s gap.
         let later = at + ACTIVITY_SETUP_RETRY_MS;
-        assert_eq!(next_try(None, Some(later), one, at + 30_000, None, false), Next::At(later));
+        assert_eq!(next_try(None, Some(later), one, None, at + 30_000, None, false), Next::At(later));
         // Once it's past, it sends again (urgently, as someone needs you).
-        assert_eq!(next_try(None, Some(later), one, later + 1, None, false), Next::Send { priority: 10 });
-        assert_eq!(next_try(None, None, one, at, None, false), Next::Send { priority: 10 }, "no failure: as before");
+        assert_eq!(next_try(None, Some(later), one, None, later + 1, None, false), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, None, one, None, at, None, false), Next::Send { priority: 10 }, "no failure: as before");
         // Through the relay the same wait applies.
-        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None, true), Next::At(at + 30_000));
+        assert_eq!(next_try(None, Some(at + 30_000), one, None, at + 1_000, None, true), Next::At(at + 30_000));
     }
 
     #[test]
@@ -3035,19 +3156,35 @@ mod tests {
         let c = |needs_you, working, done| Counts { needs_you, working, done };
         let at = 1_000_000u64;
         let zero = Counts::default();
-        assert_eq!(next_try(None, None, zero, at, Some(at), true), Next::Send { priority: 5 }, "a first report, even of zeros (the relay may hold older counts)");
-        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        assert_eq!(next_try(None, None, zero, None, at, Some(at), true), Next::Send { priority: 5 }, "a first report, even of zeros (the relay may hold older counts)");
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false, split: None };
         assert_eq!(next_summed(Some(&last), c(1, 2, 0), at + 5), Next::At(at + ACTIVITY_HEARTBEAT_MS), "unchanged: wake for the heartbeat");
         assert_eq!(next_summed(Some(&last), c(1, 2, 0), at + ACTIVITY_HEARTBEAT_MS), Next::Send { priority: 5 }, "the heartbeat");
         assert_eq!(next_summed(Some(&last), c(2, 2, 0), at + 5), Next::Send { priority: 10 }, "more need you: at once");
         assert_eq!(next_summed(Some(&last), c(1, 3, 0), at + 5), Next::At(at + ACTIVITY_GAP_MS), "other changes wait the gap");
         assert_eq!(next_summed(Some(&last), c(0, 3, 0), at + 5), Next::Send { priority: 10 }, "nobody needs you any more: at once");
         assert_eq!(next(Some(&last), c(0, 0, 0), at + 5, Some(at + 5)), Next::Send { priority: 10 }, "all quiet too, before the end");
-        let zeros = Sent { counts: zero, at_ms: at, ended: false };
+        let zeros = Sent { counts: zero, at_ms: at, ended: false, split: None };
         for later in [at + 5, at + ACTIVITY_END_MS, at + 3_600_000] {
-            assert_eq!(next_try(Some(&zeros), None, zero, later, Some(at), true), Next::Nothing, "zeros: no heartbeat and no end (the relay ends it)");
+            assert_eq!(next_try(Some(&zeros), None, zero, None, later, Some(at), true), Next::Nothing, "zeros: no heartbeat and no end (the relay ends it)");
         }
         assert!(ACTIVITY_HEARTBEAT_MS * 3 < 10 * 60 * 1000, "three heartbeats fit in the relay's 10 minutes");
+    }
+
+    #[test]
+    fn a_split_that_changes_under_an_unchanged_total_is_reported_too() {
+        let c = |needs_you, working| Counts { needs_you, working, done: 0 };
+        let at = 1_000_000u64;
+        let split = |own: Counts, other: Counts| Split { owner: "me".into(), own, others: vec![("vps".into(), other)] };
+        let last = Sent { counts: c(1, 1), split: Some(split(c(0, 1), c(1, 0))), at_ms: at, ended: false };
+        let go = |now: Split, later: u64| next_try(Some(&last), None, c(1, 1), Some(&now), at + later, None, true);
+        assert_eq!(go(split(c(0, 1), c(1, 0)), 5), Next::At(at + ACTIVITY_HEARTBEAT_MS), "nothing changed");
+        assert_eq!(go(split(c(1, 0), c(0, 1)), 5), Next::Send { priority: 10 }, "this Mac's agent needs you now");
+        // Working moved from this Mac to the machine it names.
+        assert_eq!(go(split(c(0, 0), c(1, 1)), 5), Next::At(at + ACTIVITY_GAP_MS), "other changes wait the gap");
+        assert_eq!(go(split(c(0, 0), c(1, 1)), ACTIVITY_GAP_MS), Next::Send { priority: 5 });
+        let mine = Sent { split: Some(split(c(1, 0), c(0, 1))), ..last.clone() };
+        assert_eq!(next_split(Next::Nothing, Some(&mine), Some(&split(c(0, 1), c(1, 0))), at + 5), Next::Send { priority: 10 }, "a named machine's agent needs you now");
     }
 
     #[test]
@@ -3140,26 +3277,26 @@ mod tests {
 
     #[test]
     fn a_relay_activity_body_is_built_in_the_relay_s_words() {
-        let update = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false, true);
+        let update = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false, true, None);
         assert_eq!(update.to_string(), r#"{"kind":"activity","event":"update","content_state":{"needsYou":2,"working":5,"done":1,"top":null,"updatedMs":1797000000123},"stale_date":1797000900,"priority":10,"scope":"mac"}"#);
-        let zeros = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true, true);
+        let zeros = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true, true, None);
         assert_eq!(zeros, json!({
             "kind": "activity", "event": "update",
             "content_state": { "needsYou": 0, "working": 0, "done": 0, "top": null, "updatedMs": 1_797_000_000_123u64 },
             "stale_date": 1_797_000_900u64, "priority": 5, "scope": "mac",
         }), "zeros are a report too, never an end: the relay ends the activity");
-        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false, true);
+        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false, true, None);
         assert_eq!(many["content_state"]["needsYou"], json!(SUMMED_COUNT_MAX), "one Mac's counts, capped as the relay caps them");
         // Unsummed (the election's totals), as before summing: no scope, and it can end.
-        let unsummed = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false, false);
+        let unsummed = relay_activity_body(Counts { needs_you: 2, working: 5, done: 1 }, 1_797_000_000_123, 10, false, false, None);
         assert_eq!(unsummed.to_string(), r#"{"kind":"activity","event":"update","content_state":{"needsYou":2,"working":5,"done":1,"top":null,"updatedMs":1797000000123},"stale_date":1797000900,"priority":10}"#);
-        let end = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true, false);
+        let end = relay_activity_body(Counts::default(), 1_797_000_000_123, 5, true, false, None);
         assert_eq!(end, json!({
             "kind": "activity", "event": "end",
             "content_state": { "needsYou": 0, "working": 0, "done": 0, "top": null, "updatedMs": 1_797_000_000_123u64 },
             "stale_date": 1_797_000_900u64, "dismissal_date": 1_797_000_060u64, "priority": 5,
         }));
-        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false, false);
+        let many = relay_activity_body(Counts { needs_you: 20_000, working: 0, done: 0 }, 0, 5, false, false, None);
         assert_eq!(many["content_state"]["needsYou"], json!(10_000), "within the relay's range");
     }
 
@@ -3344,7 +3481,7 @@ mod tests {
         assert_eq!(relay_outcome(&a(429, Some("Wed, 21 Oct 2026 07:28:00 GMT"), "")), Outcome::Retry { ms: RELAY_RETRY_DEFAULT_MS });
         assert_eq!(relay_outcome(&a(409, None, r#"{"error":"no_activity"}"#)), Outcome::NoActivity);
         assert_eq!(relay_outcome(&a(409, None, r#"{"error":"summed_elsewhere"}"#)), Outcome::SummedElsewhere, "unsummed totals to a phone other Macs sum: not dead, not a failure");
-        let gap = Outcome::Retry { ms: ACTIVITY_GAP_MS };
+        let gap = Outcome::Retry { ms: ACTIVITY_RETRY_MS };
         assert_eq!(relay_outcome(&a(503, None, "")), gap);
         assert_eq!(relay_outcome(&a(502, None, r#"{"apns":503,"reason":"ServiceUnavailable"}"#)), gap);
         assert_eq!(relay_outcome(&a(400, None, r#"{"apns":400,"reason":"BadTopic"}"#)), Outcome::Retry { ms: ACTIVITY_SETUP_RETRY_MS }, "the relay's setup");
@@ -3367,9 +3504,11 @@ mod tests {
         assert_eq!(summed_outcome(&a(429, Some("3600"), "")), Outcome::Retry { ms: ACTIVITY_SUMMED_RETRY_MAX_MS }, "never past the relay's 10 minutes");
         assert!(ACTIVITY_SUMMED_RETRY_MAX_MS + ACTIVITY_HEARTBEAT_MS < 10 * 60 * 1000, "a heartbeat late by the longest wait still lands in time");
         assert_eq!(summed_outcome(&a(409, None, r#"{"error":"no_activity"}"#)), Outcome::NoActivity);
-        assert_eq!(summed_outcome(&a(409, None, r#"{"error":"summed_elsewhere"}"#)), Outcome::Retry { ms: ACTIVITY_GAP_MS }, "only unsummed totals are refused so");
-        assert_eq!(summed_outcome(&a(503, None, "")), Outcome::Retry { ms: ACTIVITY_GAP_MS });
-        assert_eq!(summed_outcome(&Err("curl: (28) timed out".into())), Outcome::Retry { ms: ACTIVITY_GAP_MS });
+        assert_eq!(summed_outcome(&a(409, None, r#"{"error":"summed_elsewhere"}"#)), Outcome::Retry { ms: ACTIVITY_RETRY_MS }, "only unsummed totals are refused so");
+        assert_eq!(summed_outcome(&a(503, None, "")), Outcome::Retry { ms: ACTIVITY_RETRY_MS });
+        assert_eq!(summed_outcome(&Err("curl: (28) timed out".into())), Outcome::Retry { ms: ACTIVITY_RETRY_MS });
+        assert!(lacks_owners(&a(400, None, r#"{"error":"bad_request","message":"unexpected field owner"}"#)), "a relay from before owner ids");
+        assert!(!lacks_owners(&a(400, None, r#"{"error":"bad_request","message":"scope mac needs a per-Mac send token, not the original one"}"#)));
     }
 
     #[test]

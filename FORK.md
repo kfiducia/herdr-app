@@ -76,14 +76,15 @@ the phone pairing and to running many Macs.
   Open, and its final answer. Muted agents stay quiet; snoozed ones hold back their done and error
   pushes but still push when they need you.
 - A Live Activity on the phone with how many agents need you, are working, or are done, across
-  every Mac. Through the relay each Mac sends only its own agents' counts (on change, and every 3
-  minutes while it has any), and the relay adds every Mac's up and sends the phone the total, so
+  every Mac. Through the relay each Mac sends only its own agents' counts (on change, at most every
+  2 minutes unless more need you or none do any more, and every 3 minutes while it has any), and the relay adds every Mac's up and sends the phone the total, so
   Macs that don't link to each other still add up instead of taking turns on the lock screen. A
   Mac that stops reporting drops out of the total after 10 minutes. Machines that don't report
   their own for a phone (a Linux box with only a core, or a Mac whose app is off, doesn't push,
   or has that phone switched off) are counted for it by the first-named Mac linked to them that
-  reports for that phone; one linked to two groups of Macs that don't link to each other counts
-  twice. Phones without the relay get the counts straight from APNs, from one Mac elected per
+  reports for that phone. Those go apart from its own, each under a hash of that machine's core
+  id, so one linked to two groups of Macs that don't link to each other counts once, and its own
+  report supersedes theirs (older builds and relays can't tell, and may count it twice). Phones without the relay get the counts straight from APNs, from one Mac elected per
   phone among those linked (it can't see Macs it isn't linked to); so does a phone whose relay
   won't sum (a relay from before this, or a Mac still on the phone's original send token), for
   10 minutes at a time. While other Macs sum a phone, a relay that knows it refuses such a Mac's
