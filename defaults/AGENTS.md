@@ -1596,7 +1596,8 @@ All of it is in `herdr.d.ts`. In short:
 - Menu bar status (macOS): while Herdr runs, its menu bar item is the ram from the app icon
   followed by each count that isn't 0, in the phone's Live Activity colours: agents that need you
   in orange (blocked, or asking with a `fleet.ask` label on their current turn; muted ones
-  never), working in blue, finished turns nobody has looked at in green. All quiet, the ram shows
+  never; an ask on a terminal with no status, such as a plain shell, doesn't count),
+  working in blue, finished turns nobody has looked at in green. All quiet, the ram shows
   alone, dimmed. Its menu lists the agents that need you, then the finished ones; choosing one
   brings Herdr forward on that agent (`agent.focus`). It counts what this window's event feed
   sees. While the core is away the ram is dimmed with a dash and the menu says "Reconnecting".

@@ -2770,6 +2770,8 @@ mod tests {
         assert_eq!(at("done", 8, "7|100|decide|Merge it?", false), Counts { needs_you: 0, working: 0, done: 1 }, "a reply moved the turn: the ask is over");
         assert_eq!(at("working", 7, "7|100|decide|Merge it?", false), Counts { needs_you: 0, working: 1, done: 0 }, "at work again");
         assert_eq!(at("done", 7, "7|100|decide|Merge it?", true).needs_you, 0, "muted never needs you");
+        let shell = json!({ "address": "t1", "state": "live", "status": null, "reported": false, "turn": 0, "labels": { "fleet.ask": "0|100|action|Run it" } });
+        assert_eq!(counts(&json!({ "terminals": [shell] })), Counts::default(), "no status: the ask could never end");
     }
 
     #[test]
