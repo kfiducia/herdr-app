@@ -31,8 +31,9 @@ class DistributionTests(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
 
-    def run_script(self, script, os_name, arch, *args):
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_OS=os_name, TEST_ARCH=arch)
+    def run_script(self, script, os_name, arch, *args, env=None):
+        base = {k: v for k, v in os.environ.items() if k != "KELPIE_PAIR_BIN"}
+        env = dict(base, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_OS=os_name, TEST_ARCH=arch, **(env or {}))
         return subprocess.run(
             [str(ROOT / script), *args], cwd=ROOT, env=env,
             capture_output=True, text=True, check=False,
@@ -220,10 +221,16 @@ printf 'dev PATH added' >> "$3"''')
         self.assertEqual(len(calls), 2)
         self.assertTrue(calls[1].startswith("--verify --deep --strict "))
 
+    def fake_helper(self):
+        helper = self.bin / "fake-kelpie-pair"
+        helper.write_bytes(b"#!/bin/sh\necho fake kelpie-pair\n")
+        helper.chmod(0o755)
+        return {"KELPIE_PAIR_BIN": str(helper)}
+
     def test_intel_mac_package_builds_x86_64(self):
         for args in ((), ("x86_64-apple-darwin",)):
             with self.subTest(args=args):
-                result = self.run_script("scripts/package", "Darwin", "x86_64", *args)
+                result = self.run_script("scripts/package", "Darwin", "x86_64", *args, env=self.fake_helper())
                 self.assertEqual(result.returncode, 97)
                 self.assertIn("unexpected build", result.stderr)
 
@@ -239,6 +246,7 @@ printf 'dev PATH added' >> "$3"''')
         checkout = self.bin / "checkout"
         for path in [
             "Cargo.toml", "LICENSE", "THIRD-PARTY-NOTICES", "scripts/package",
+            "scripts/kelpie-pair", "distribution/kelpie-pair-commit",
             "assets/icons/herdr-ui-icon-clean.svg", "assets/icons/Herdr.icns",
             "distribution/uninstall.ps1",
         ]:
@@ -259,9 +267,11 @@ printf 'dev PATH added' >> "$3"''')
             ("MINGW64_NT", "x86_64", "windows-x86_64", "herdr-app"),
         ):
             with self.subTest(target=target):
-                result = self.run_script(checkout / "scripts/package", os_name, arch)
+                result = self.run_script(checkout / "scripts/package", os_name, arch, env=self.fake_helper())
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 with tarfile.open(checkout / f"dist/herdr-app-{target}.tar.gz") as archive:
+                    # A package never takes KELPIE_PAIR_BIN; with no pin it has no helper.
+                    self.assertFalse(any("kelpie-pair" in n for n in archive.getnames()))
                     for name in ("LICENSE", "THIRD-PARTY-NOTICES"):
                         self.assertEqual(
                             archive.extractfile(f"{prefix}/{name}").read(),
@@ -272,6 +282,9 @@ printf 'dev PATH added' >> "$3"''')
                             archive.extractfile(f"{prefix}/uninstall.ps1").read(),
                             (ROOT / "distribution/uninstall.ps1").read_bytes(),
                         )
+                if target.startswith("macos"):
+                    self.assertIn("ignoring KELPIE_PAIR_BIN", result.stderr)
+                    self.assertIn("does NOT carry kelpie-pair", result.stderr)
         self.stub("cargo", 'echo "unexpected build" >&2; exit 97')
         for name in ("LICENSE", "THIRD-PARTY-NOTICES"):
             notice = checkout / name
@@ -291,11 +304,92 @@ printf 'dev PATH added' >> "$3"''')
     def test_supported_packages_still_try_build(self):
         for os_name, arch in (("Darwin", "arm64"), ("Darwin", "x86_64"), ("Linux", "x86_64"), ("Linux", "aarch64")):
             with self.subTest(os=os_name, arch=arch):
-                result = self.run_script("scripts/package", os_name, arch)
+                result = self.run_script("scripts/package", os_name, arch, env=self.fake_helper())
                 self.assertEqual(result.returncode, 97)
                 self.assertIn("unexpected build", result.stderr)
                 self.assertNotIn("Intel Macs", result.stderr)
 
+    def test_mac_packages_without_a_pin_build_without_kelpie_pair(self):
+        """While the pin is unpublished, releases go on without the helper, loudly."""
+        pin = (ROOT / "distribution/kelpie-pair-commit").read_text()
+        if any(len(l.strip()) == 40 for l in pin.splitlines() if not l.startswith("#")):
+            self.skipTest("a commit is pinned")
+        result = self.run_script("scripts/package", "Darwin", "arm64")
+        self.assertEqual(result.returncode, 97)
+        self.assertIn("unexpected build", result.stderr)
+        self.assertIn("does NOT carry kelpie-pair", result.stderr)
+
+    def test_kelpie_pair_comes_only_from_the_pinned_public_main(self):
+        checkout = self.bin / "checkout"
+        (checkout / "scripts").mkdir(parents=True)
+        (checkout / "distribution").mkdir()
+        shutil.copy2(ROOT / "scripts/kelpie-pair", checkout / "scripts/kelpie-pair")
+        pin_file = checkout / "distribution/kelpie-pair-commit"
+        out = self.bin / "out-kelpie-pair"
+        script = checkout / "scripts/kelpie-pair"
+
+        # Unpublished: nothing written, a loud warning, not a failure.
+        pin_file.write_text("# comment\nunpublished\n")
+        result = self.run_script(script, "Darwin", "arm64", str(out))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(out.exists())
+        self.assertIn("WARNING: this Herdr.app does NOT carry kelpie-pair", result.stderr)
+        pin_file.write_text("abc123\n")
+        result = self.run_script(script, "Darwin", "arm64", str(out))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("full 40-character commit SHA", result.stderr)
+
+        # KELPIE_PAIR_BIN only with --dev (local installs), never for a package.
+        pin_file.write_text("unpublished\n")
+        result = self.run_script(script, "Darwin", "arm64", str(out), env=self.fake_helper())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ignoring KELPIE_PAIR_BIN", result.stderr)
+        self.assertFalse(out.exists())
+        result = self.run_script(script, "Darwin", "arm64", str(out), "--dev", env={"KELPIE_PAIR_BIN": str(self.bin / "missing")})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not an executable file", result.stderr)
+        result = self.run_script(script, "Darwin", "arm64", str(out), "--dev", env=self.fake_helper())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(out.read_bytes(), (self.bin / "fake-kelpie-pair").read_bytes())
+        out.unlink()
+
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        pin_file.write_text(f"# comment\n{sha}\n")
+        calls = self.bin / "git-calls"
+        swift_calls = self.bin / "swift-calls"
+        self.stub("swift", f'echo "$@" >> "{swift_calls}"; echo "unexpected build" >&2; exit 97')
+
+        def git(fetch_pin, on_main):
+            self.stub("git", f"""echo "$@" >> "{calls}"
+case "$*" in
+  *"fetch -q --depth 1"*) exit {0 if fetch_pin else 1};;
+  *rev-parse*) echo {sha};;
+  *merge-base*) exit {0 if on_main else 1};;
+esac
+exit 0""")
+
+        git(fetch_pin=False, on_main=False)
+        result = self.run_script(script, "Darwin", "arm64", str(out))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"cannot fetch {sha} from https://github.com/kfiducia/kelpie", result.stderr)
+        self.assertIn(f"fetch -q --depth 1 https://github.com/kfiducia/kelpie {sha}", calls.read_text())
+
+        # A commit the URL serves but main doesn't hold (a pull request's) is refused.
+        git(fetch_pin=True, on_main=False)
+        result = self.run_script(script, "Darwin", "arm64", str(out))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{sha} is not on https://github.com/kfiducia/kelpie main", result.stderr)
+        self.assertIn("fetch -q https://github.com/kfiducia/kelpie main", calls.read_text())
+        self.assertIn(f"merge-base --is-ancestor {sha} FETCH_HEAD", calls.read_text())
+        self.assertFalse(swift_calls.exists())
+
+        # On main: built with the committed Package.resolved, nothing newer.
+        git(fetch_pin=True, on_main=True)
+        result = self.run_script(script, "Darwin", "arm64", str(out))
+        self.assertEqual(result.returncode, 97)
+        self.assertIn("--force-resolved-versions", swift_calls.read_text())
+        self.assertIn("--product kelpie-pair", swift_calls.read_text())
+        self.assertFalse(out.exists())
 
 if __name__ == "__main__":
     unittest.main()

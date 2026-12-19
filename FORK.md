@@ -103,6 +103,19 @@ the phone pairing and to running many Macs.
 - Sounds only on the Mac used last, optional quiet hours (off by default; 22:00 to 09:00 once turned
   on), and per-terminal mute
   (`terminal.mute`, the `herdr.mute` label).
+- **Pair a Phone…** (Herdr menu, `app.pair_phone`, macOS): a window that runs `kelpie-pair`,
+  Kelpie's pairing helper, and draws its QR code. Kelpie scans it, the person types the code
+  the phone then shows, and the helper adds the phone's keys to `~/.ssh/authorized_keys`
+  (Revoke on "Device paired" takes them off again). The window only shows what the helper
+  says and passes the person's answers back (`src/pair.rs`; the contract is Kelpie's
+  `Sources/kelpie-pair/JSON.md`): every check stays in the helper. Herdr.app carries it as
+  `Contents/MacOS/kelpie-pair`, built by `scripts/kelpie-pair` from the public
+  [kfiducia/kelpie](https://github.com/kfiducia/kelpie) at the commit in
+  `distribution/kelpie-pair-commit` (it must be on that repo's main) and signed with the app.
+  While that file says `unpublished`, releases are built without the helper (with a loud
+  warning) and the window says "kelpie-pair is not bundled in this build"; once a commit is
+  pinned, the helper is required. Local installs and debug builds can use
+  `KELPIE_PAIR_BIN=<path>` instead; packages never do.
 - A Phones list in Settings > Alerts: each phone this Mac alerts, how it's reached, and whether it's
   getting alerts, with a per-phone Send alerts switch, Send test, and Remove (stops alerts only; the
   phone can't re-add itself until allowed again). Each Mac tells each phone how its alerts are doing

@@ -1,0 +1,6 @@
+# The commit of the public github.com/kfiducia/kelpie that Herdr.app's
+# kelpie-pair is built from (scripts/kelpie-pair): the full 40-character SHA of
+# a commit on its main branch, on the line below. "unpublished" until that
+# source is public: releases then ship without the helper (with a warning),
+# and Pair a Phone says "kelpie-pair is not bundled in this build".
+unpublished

@@ -1,0 +1,86 @@
+#!/bin/bash
+# Puts kelpie-pair, the helper behind "Pair a Phone…" (src/pair.rs), at <out>:
+# Herdr.app carries it as Contents/MacOS/kelpie-pair. That path must hold no
+# spaces or quotes: the helper writes its own path into authorized_keys.
+#
+#   scripts/kelpie-pair <out> [--arch aarch64|x86_64] [--dev]
+#
+# It is built from the PUBLIC github.com/kfiducia/kelpie at the commit pinned in
+# distribution/kelpie-pair-commit, and only when that commit is on the repo's
+# main branch (a pull request's commit fetches from the same URL, unreviewed):
+# a fresh checkout each time, `swift build -c release --product kelpie-pair`
+# with the committed Package.resolved and nothing newer.
+#
+# While the pin says "unpublished" it writes nothing and warns: the app is
+# built without the helper and its window says so. Once a commit is pinned the
+# helper is required. --dev (local installs only, never releases) uses
+# KELPIE_PAIR_BIN=<path> instead when it is set.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+die() { echo "kelpie-pair: $*" >&2; exit 1; }
+out="" arch="" dev=""
+while (($#)); do
+  case $1 in
+    --arch) arch=${2:-}; shift 2 ;;
+    --dev) dev=1; shift ;;
+    -*) die "unknown option $1" ;;
+    *) out=$1; shift ;;
+  esac
+done
+[[ -n $out ]] || die "usage: scripts/kelpie-pair <out> [--arch aarch64|x86_64] [--dev]"
+repo=https://github.com/kfiducia/kelpie
+
+if [[ -n ${KELPIE_PAIR_BIN:-} ]]; then
+  if [[ -z $dev ]]; then
+    echo "kelpie-pair: ignoring KELPIE_PAIR_BIN: a package carries only the pinned public build" >&2
+  else
+    [[ -f $KELPIE_PAIR_BIN && -x $KELPIE_PAIR_BIN ]] || die "KELPIE_PAIR_BIN ($KELPIE_PAIR_BIN) is not an executable file"
+    cp "$KELPIE_PAIR_BIN" "$out"
+    chmod 755 "$out"
+    echo "kelpie-pair: using KELPIE_PAIR_BIN, a development build (releases build it from the pinned public source)" >&2
+    exit 0
+  fi
+fi
+
+pin=$( (grep -v '^#' distribution/kelpie-pair-commit 2>/dev/null || true) | tr -d '[:space:]')
+if [[ $pin == unpublished ]]; then
+  cat >&2 <<'EOF'
+kelpie-pair: ################################################################
+kelpie-pair: WARNING: this Herdr.app does NOT carry kelpie-pair.
+kelpie-pair: distribution/kelpie-pair-commit says "unpublished", so Pair a
+kelpie-pair: Phone will say "kelpie-pair is not bundled in this build".
+kelpie-pair: Pin the public kfiducia/kelpie commit to bundle it.
+kelpie-pair: ################################################################
+EOF
+  exit 0
+fi
+[[ $pin =~ ^[0-9a-f]{40}$ ]] || die "distribution/kelpie-pair-commit must hold a full 40-character commit SHA or \"unpublished\", not \"${pin:-nothing}\""
+
+command -v swift >/dev/null || die "swift is needed to build kelpie-pair (Xcode or its command line tools)"
+case "${arch:-$(uname -m)}" in
+  aarch64 | arm64) swift_arch=arm64 ;;
+  x86_64) swift_arch=x86_64 ;;
+  *) die "unsupported CPU ${arch:-$(uname -m)}" ;;
+esac
+
+# A fresh checkout every time: nothing from an earlier build is reused.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+src="$work/kelpie"
+mkdir -p "$src"
+git -C "$src" init -q
+git -C "$src" fetch -q --depth 1 "$repo" "$pin" || die "cannot fetch $pin from $repo (is it published?)"
+git -C "$src" checkout -q --detach FETCH_HEAD
+[[ $(git -C "$src" rev-parse HEAD) == "$pin" ]] || die "the checkout is not at $pin"
+# Reviewed code only: the pin must be on main, not just any commit the URL serves.
+git -C "$src" fetch -q "$repo" main || die "cannot fetch main from $repo"
+git -C "$src" merge-base --is-ancestor "$pin" FETCH_HEAD || die "$pin is not on $repo main: pin a commit from main"
+
+build=(swift build -c release --product kelpie-pair --arch "$swift_arch" --force-resolved-versions --package-path "$src")
+"${build[@]}"
+bin="$("${build[@]}" --show-bin-path)/kelpie-pair"
+[[ -x $bin ]] || die "the build made no $bin"
+cp "$bin" "$out"
+chmod 755 "$out"
+echo "kelpie-pair: built from $repo at $pin ($(shasum -a 256 "$out" | cut -d' ' -f1))" >&2

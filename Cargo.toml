@@ -44,6 +44,8 @@ hkdf = "0.13"
 sha2_11 = { package = "sha2", version = "0.11" }
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 getrandom = "0.4"
+# "Pair a phone" (src/pair.rs): draws kelpie-pair's code as a QR code.
+qrcodegen = "1.8"
 
 [[test]]
 name = "shot_pixels"
@@ -70,6 +72,8 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos = { package = "gpui-pre-macos", version = "=0.3.14", features = ["render-to-image"] }
 objc2 = "0.6"
+# The pair window's NSWindow (src/pair/view.rs): kept out of screen capture.
+raw-window-handle = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSDockTile", "NSImage", "NSMenu", "NSMenuItem", "NSAttributedString", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSAttributedString", "NSData", "NSDictionary", "NSGeometry", "NSString"] }
 

@@ -4691,6 +4691,8 @@ impl AppWindow {
                 }
             }
             "app.test_notification" => cx.show_system_notification(crate::alert::test_notification()),
+            #[cfg(target_os = "macos")]
+            "app.pair_phone" => crate::pair::open(cx),
             "push.phones_refresh" | "push.phone_alerts" | "push.phone_test" | "push.phone_remove" | "push.phone_allow" => {
                 if let Err(e) = crate::push::phone_command(name, a) {
                     return self.fail(e);

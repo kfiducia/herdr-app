@@ -109,6 +109,9 @@ pub const COMMANDS: &[Command] = &[
     cmd("push.phone_test", &[req("phone")], "Send one phone a harmless test alert from this Mac now (at most once per 5 s per phone); the result shows under it in Settings > Alerts."),
     cmd("push.phone_remove", &[req("phone")], "Stop alerts to a phone from this Mac: deletes its push record here and ignores it if it registers again, until push.phone_allow. Its relay token isn't revoked (this Mac just stops sending), and it doesn't stop the phone connecting; remove its key from ~/.ssh/authorized_keys for that."),
     cmd("push.phone_allow", &[req("phone")], "Let a phone removed with push.phone_remove get alerts again; it registers again when it next connects."),
+    // Only on macOS, where Herdr.app bundles kelpie-pair.
+    #[cfg(target_os = "macos")]
+    cmd("app.pair_phone", &[], "Open the Pair a Phone window (macOS): it runs the kelpie-pair bundled in Herdr.app and shows its QR code for Kelpie on a phone to scan, then asks the person to type the code the phone shows before its keys are added to this Mac's ~/.ssh/authorized_keys. The person answers in the window; nothing is paired without them. One window at a time: running it again brings that window forward."),
     cmd("app.update_core", &[], "Update herdr-core to its latest release of this generation; terminals keep running."),
     cmd("app.reset", &[], "The escape hatch: set the shown layout and keys aside, back to the default screen."),
     cmd("app.theme", &[req("name")], "Use a theme (a preset or themes/<name>.json)."),
