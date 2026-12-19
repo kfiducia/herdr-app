@@ -1164,9 +1164,11 @@ pub(crate) fn finished_unseen(t: &Value, word: Option<&str>) -> bool {
 }
 
 /// The last update sent to one activity.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Sent {
     counts: Counts,
+    /// How they were taken apart, when reported so.
+    split: Option<Split>,
     at_ms: u64,
     /// The activity was ended: nothing more goes to this token.
     ended: bool,
@@ -1235,6 +1237,23 @@ fn next_every(last: Option<&Sent>, counts: Counts, now: u64, zero_since: Option<
         (Next::Nothing, Some(end)) => Next::At(end),
         (Next::At(at), Some(end)) => Next::At(at.min(end)),
         (update, _) => update,
+    }
+}
+
+/// `plain` (`next_summed`, by the total), with the split counted as part of what changed: more
+/// needing you on this Mac or on any machine it names goes at once, whatever the total does, and
+/// any other change in the split waits the gap.
+fn next_split(plain: Next, last: Option<&Sent>, split: Option<&Split>, now: u64) -> Next {
+    let Some((sent, before, split)) = last.and_then(|s| Some((s, s.split.as_ref()?, split?))) else { return plain };
+    let needed = |owner: &str| before.others.iter().find(|(o, _)| o == owner).map_or(0, |(_, c)| c.needs_you);
+    if split.own.needs_you > before.own.needs_you || split.others.iter().any(|(o, c)| c.needs_you > needed(o)) {
+        return Next::Send { priority: 10 };
+    }
+    match plain {
+        Next::Send { .. } => plain,
+        _ if split == before => plain,
+        _ if now < sent.at_ms + ACTIVITY_GAP_MS => Next::At(sent.at_ms + ACTIVITY_GAP_MS),
+        _ => Next::Send { priority: 5 },
     }
 }
 
@@ -1378,10 +1397,10 @@ fn outcome(answer: &Result<(u16, String), String>, phone_topic: bool) -> Outcome
 
 /// `next` (or `next_summed`, through the relay), but a token whose last push failed waits until
 /// `retry_at` first.
-fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, now: u64, zero_since: Option<u64>, summed: bool) -> Next {
+fn next_try(last: Option<&Sent>, retry_at: Option<u64>, counts: Counts, split: Option<&Split>, now: u64, zero_since: Option<u64>, summed: bool) -> Next {
     match retry_at {
         Some(at) if now < at => Next::At(at),
-        _ if summed => next_summed(last, counts, now),
+        _ if summed => next_split(next_summed(last, counts, now), last, split, now),
         _ => next(last, counts, now, zero_since),
     }
 }
@@ -1555,7 +1574,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                 continue;
             }
             let now = now_ms();
-            let (priority, end) = match next_try(sent.get(token), failed.get(token).copied(), counts, now, zero_since, summed) {
+            let (priority, end) = match next_try(sent.get(token), failed.get(token).copied(), counts, split.as_ref(), now, zero_since, summed) {
                 Next::Nothing => continue,
                 Next::At(at) => {
                     due = Some(due.map_or(at, |d| d.min(at)));
@@ -1570,6 +1589,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                     // A relay from before owner ids refuses them: the same report as one sum.
                     if split.is_some() && lacks_owners(&answered.1) {
                         ownerless.insert(base.clone(), now + ACTIVITY_SETUP_RETRY_MS);
+                        split = None;
                         answered = relay_activity(url, send_token, counts, now, priority, end, summed, None);
                     }
                     (answered.0, format!("{:?}", answered.1))
@@ -1583,7 +1603,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
             match outcome {
                 Outcome::Delivered => {
                     failed.remove(token);
-                    sent.insert(token.to_owned(), Sent { counts, at_ms: now, ended: end });
+                    sent.insert(token.to_owned(), Sent { counts, split, at_ms: now, ended: end });
                     if end {
                         tracing::info!("live activity to {id} ended: nothing to show");
                     } else if summed {
@@ -3013,13 +3033,13 @@ mod tests {
         let at = 1_000_000u64;
         assert_eq!(next(None, c(0, 1, 0), at, None), Next::Send { priority: 5 }, "a new activity gets the counts; only working is no news");
         assert_eq!(next(None, c(1, 0, 0), at, None), Next::Send { priority: 10 });
-        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false, split: None };
         assert_eq!(next(Some(&last), c(1, 1, 1), at + 5_000, None), Next::At(at + 120_000), "too soon");
         assert_eq!(next(Some(&last), c(1, 1, 1), at + 120_000, None), Next::Send { priority: 10 }, "one more done is news");
         assert_eq!(next(Some(&last), c(1, 3, 0), at + 120_000, None), Next::Send { priority: 5 }, "working churn isn't");
         assert_eq!(next(Some(&last), c(2, 1, 0), at + 5_000, None), Next::Send { priority: 10 }, "more need you: at once");
         assert_eq!(next(Some(&last), c(0, 3, 0), at + 5_000, None), Next::Send { priority: 10 }, "nobody needs you any more: at once");
-        let two = Sent { counts: c(2, 1, 0), at_ms: at, ended: false };
+        let two = Sent { counts: c(2, 1, 0), at_ms: at, ended: false, split: None };
         assert_eq!(next(Some(&two), c(1, 2, 0), at + 5_000, None), Next::At(at + 120_000), "fewer, but someone still does: waits");
         assert_eq!(next(Some(&two), c(1, 2, 0), at + 120_000, None), Next::Send { priority: 5 }, "and isn't news");
     }
@@ -3028,12 +3048,12 @@ mod tests {
     fn unchanged_counts_are_sent_again_every_10_minutes_unless_zero() {
         let c = |needs_you, working, done| Counts { needs_you, working, done };
         let at = 1_000_000u64;
-        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false, split: None };
         assert_eq!(next(Some(&last), c(1, 2, 0), at + 5, None), Next::At(at + 600_000), "unchanged: wake for the refresh");
         assert_eq!(next(Some(&last), c(1, 2, 0), at + 599_999, None), Next::At(at + 600_000));
         assert_eq!(next(Some(&last), c(1, 2, 0), at + 600_000, None), Next::Send { priority: 5 }, "refreshed at priority 5");
         assert_eq!(next(Some(&last), c(1, 2, 0), at + 3_600_000, None), Next::Send { priority: 5 }, "however late");
-        let zeros = Sent { counts: c(0, 0, 0), at_ms: at, ended: false };
+        let zeros = Sent { counts: c(0, 0, 0), at_ms: at, ended: false, split: None };
         assert_eq!(next(Some(&zeros), c(0, 0, 0), at + 600_000, None), Next::Nothing, "zeros aren't refreshed: they end");
         let (_, body) = activity_request("x", c(1, 2, 0), at + 600_000, 5, false);
         assert_eq!(body["aps"]["stale-date"], json!((at + 600_000) / 1000 + ACTIVITY_STALE_S), "a fresh stale-date");
@@ -3043,16 +3063,16 @@ mod tests {
     fn an_activity_with_nothing_to_show_for_two_minutes_is_ended_once() {
         let zero = Counts::default();
         let at = 1_000_000u64;
-        let last = Sent { counts: Counts { needs_you: 0, working: 1, done: 0 }, at_ms: at, ended: false };
+        let last = Sent { counts: Counts { needs_you: 0, working: 1, done: 0 }, at_ms: at, ended: false, split: None };
         let since = Some(at + 10_000);
         // The zeros go out as an update first (after the gap), then the end is due 2 min on.
         assert_eq!(next(Some(&last), zero, at + 10_000, since), Next::At(at + 120_000));
         assert_eq!(next(Some(&last), zero, at + 120_000, since), Next::Send { priority: 5 });
-        let zeros = Sent { counts: zero, at_ms: at + 120_000, ended: false };
+        let zeros = Sent { counts: zero, at_ms: at + 120_000, ended: false, split: None };
         assert_eq!(next(Some(&zeros), zero, at + 125_000, since), Next::At(at + 130_000), "wake when it's due");
         assert_eq!(next(Some(&zeros), zero, at + 130_000, since), Next::End);
         assert_eq!(next(None, zero, at + 130_000, since), Next::End, "a new token with nothing to show");
-        let ended = Sent { counts: zero, at_ms: at + 130_000, ended: true };
+        let ended = Sent { counts: zero, at_ms: at + 130_000, ended: true, split: None };
         assert_eq!(next(Some(&ended), zero, at + 900_000, since), Next::Nothing, "nothing more to that token");
         assert_eq!(next(Some(&ended), Counts { needs_you: 1, working: 0, done: 0 }, at + 900_000, None), Next::Nothing, "not even when agents come back");
         assert_eq!(next(Some(&zeros), Counts { needs_you: 0, working: 0, done: 1 }, at + 240_000, None), Next::Send { priority: 10 }, "something to show again: no end");
@@ -3114,21 +3134,21 @@ mod tests {
         let at = 1_000_000u64;
         let since = Some(at);
         // The end push failed at +130 s: not ended, tried again 30 s later.
-        let zeros = Sent { counts: zero, at_ms: at, ended: false };
-        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 140_000, since, false), Next::At(at + 160_000));
-        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, at + 160_000, since, false), Next::End);
+        let zeros = Sent { counts: zero, at_ms: at, ended: false, split: None };
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, None, at + 140_000, since, false), Next::At(at + 160_000));
+        assert_eq!(next_try(Some(&zeros), Some(at + 160_000), zero, None, at + 160_000, since, false), Next::End);
         // An update that failed goes again after the gap, even when more agents need you.
         let one = Counts { needs_you: 1, working: 0, done: 0 };
-        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None, false), Next::At(at + 30_000));
-        assert_eq!(next_try(None, Some(at + 30_000), one, at + 30_000, None, false), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, Some(at + 30_000), one, None, at + 1_000, None, false), Next::At(at + 30_000));
+        assert_eq!(next_try(None, Some(at + 30_000), one, None, at + 30_000, None, false), Next::Send { priority: 10 });
         // A setup problem waits its longer time, not the 30 s gap.
         let later = at + ACTIVITY_SETUP_RETRY_MS;
-        assert_eq!(next_try(None, Some(later), one, at + 30_000, None, false), Next::At(later));
+        assert_eq!(next_try(None, Some(later), one, None, at + 30_000, None, false), Next::At(later));
         // Once it's past, it sends again (urgently, as someone needs you).
-        assert_eq!(next_try(None, Some(later), one, later + 1, None, false), Next::Send { priority: 10 });
-        assert_eq!(next_try(None, None, one, at, None, false), Next::Send { priority: 10 }, "no failure: as before");
+        assert_eq!(next_try(None, Some(later), one, None, later + 1, None, false), Next::Send { priority: 10 });
+        assert_eq!(next_try(None, None, one, None, at, None, false), Next::Send { priority: 10 }, "no failure: as before");
         // Through the relay the same wait applies.
-        assert_eq!(next_try(None, Some(at + 30_000), one, at + 1_000, None, true), Next::At(at + 30_000));
+        assert_eq!(next_try(None, Some(at + 30_000), one, None, at + 1_000, None, true), Next::At(at + 30_000));
     }
 
     #[test]
@@ -3136,19 +3156,35 @@ mod tests {
         let c = |needs_you, working, done| Counts { needs_you, working, done };
         let at = 1_000_000u64;
         let zero = Counts::default();
-        assert_eq!(next_try(None, None, zero, at, Some(at), true), Next::Send { priority: 5 }, "a first report, even of zeros (the relay may hold older counts)");
-        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false };
+        assert_eq!(next_try(None, None, zero, None, at, Some(at), true), Next::Send { priority: 5 }, "a first report, even of zeros (the relay may hold older counts)");
+        let last = Sent { counts: c(1, 2, 0), at_ms: at, ended: false, split: None };
         assert_eq!(next_summed(Some(&last), c(1, 2, 0), at + 5), Next::At(at + ACTIVITY_HEARTBEAT_MS), "unchanged: wake for the heartbeat");
         assert_eq!(next_summed(Some(&last), c(1, 2, 0), at + ACTIVITY_HEARTBEAT_MS), Next::Send { priority: 5 }, "the heartbeat");
         assert_eq!(next_summed(Some(&last), c(2, 2, 0), at + 5), Next::Send { priority: 10 }, "more need you: at once");
         assert_eq!(next_summed(Some(&last), c(1, 3, 0), at + 5), Next::At(at + ACTIVITY_GAP_MS), "other changes wait the gap");
         assert_eq!(next_summed(Some(&last), c(0, 3, 0), at + 5), Next::Send { priority: 10 }, "nobody needs you any more: at once");
         assert_eq!(next(Some(&last), c(0, 0, 0), at + 5, Some(at + 5)), Next::Send { priority: 10 }, "all quiet too, before the end");
-        let zeros = Sent { counts: zero, at_ms: at, ended: false };
+        let zeros = Sent { counts: zero, at_ms: at, ended: false, split: None };
         for later in [at + 5, at + ACTIVITY_END_MS, at + 3_600_000] {
-            assert_eq!(next_try(Some(&zeros), None, zero, later, Some(at), true), Next::Nothing, "zeros: no heartbeat and no end (the relay ends it)");
+            assert_eq!(next_try(Some(&zeros), None, zero, None, later, Some(at), true), Next::Nothing, "zeros: no heartbeat and no end (the relay ends it)");
         }
         assert!(ACTIVITY_HEARTBEAT_MS * 3 < 10 * 60 * 1000, "three heartbeats fit in the relay's 10 minutes");
+    }
+
+    #[test]
+    fn a_split_that_changes_under_an_unchanged_total_is_reported_too() {
+        let c = |needs_you, working| Counts { needs_you, working, done: 0 };
+        let at = 1_000_000u64;
+        let split = |own: Counts, other: Counts| Split { owner: "me".into(), own, others: vec![("vps".into(), other)] };
+        let last = Sent { counts: c(1, 1), split: Some(split(c(0, 1), c(1, 0))), at_ms: at, ended: false };
+        let go = |now: Split, later: u64| next_try(Some(&last), None, c(1, 1), Some(&now), at + later, None, true);
+        assert_eq!(go(split(c(0, 1), c(1, 0)), 5), Next::At(at + ACTIVITY_HEARTBEAT_MS), "nothing changed");
+        assert_eq!(go(split(c(1, 0), c(0, 1)), 5), Next::Send { priority: 10 }, "this Mac's agent needs you now");
+        // Working moved from this Mac to the machine it names.
+        assert_eq!(go(split(c(0, 0), c(1, 1)), 5), Next::At(at + ACTIVITY_GAP_MS), "other changes wait the gap");
+        assert_eq!(go(split(c(0, 0), c(1, 1)), ACTIVITY_GAP_MS), Next::Send { priority: 5 });
+        let mine = Sent { split: Some(split(c(1, 0), c(0, 1))), ..last.clone() };
+        assert_eq!(next_split(Next::Nothing, Some(&mine), Some(&split(c(0, 1), c(1, 0))), at + 5), Next::Send { priority: 10 }, "a named machine's agent needs you now");
     }
 
     #[test]
