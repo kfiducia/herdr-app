@@ -951,6 +951,11 @@ The main ones:
   `app.update` (restart into a downloaded update),
   `app.restart` (save layout documents and restart without requiring an update;
   terminals keep running).
+  `app.pair_phone` (macOS only; Herdr > Pair a Phone…) opens a window that runs the
+  `kelpie-pair` inside Herdr.app and shows its QR code for Kelpie on a phone to scan; the
+  person then types the code the phone shows, and only then are its keys added to
+  `~/.ssh/authorized_keys` (Revoke takes them off again). Only the person answers in it: an
+  agent can open it when asked, never pair. A build without the helper says so.
   Add a machine opens Your herd by default. Sign in to start a herd, paste an
   invite to join one, or create a one-time QR and join command for another
   device. Closing an open invite cancels its code. The Over SSH tab lists all

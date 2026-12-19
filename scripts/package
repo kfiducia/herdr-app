@@ -49,12 +49,17 @@ echo "package: herdr-app $version for $target"
 for notice in LICENSE THIRD-PARTY-NOTICES; do
   [[ -s $notice ]] || { echo "package: $notice is missing or empty" >&2; exit 1; }
 done
-# Only release builds update themselves (src/update.rs).
-HERDR_APP_RELEASE=1 cargo build --release --locked ${triple:+--target "$triple"}
-
 if [[ $os == linux ]]; then export TMPDIR=${TMPDIR:-/var/tmp}; fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# Herdr.app carries kelpie-pair ("Pair a Phone…") once a public commit is pinned:
+# made before the long build, so a bad pin stops this in seconds. Never KELPIE_PAIR_BIN.
+if [[ $os == macos ]]; then
+  scripts/kelpie-pair "$work/kelpie-pair" --arch "$arch"
+fi
+# Only release builds update themselves (src/update.rs).
+HERDR_APP_RELEASE=1 cargo build --release --locked ${triple:+--target "$triple"}
+
 mkdir -p dist
 out="dist/herdr-app-$target.tar.gz"
 if [[ $os == linux || $os == windows ]]; then
@@ -73,6 +78,7 @@ else
   app="$work/Herdr.app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$bin/herdr-app" "$app/Contents/MacOS/Herdr"
+  if [[ -f $work/kelpie-pair ]]; then cp "$work/kelpie-pair" "$app/Contents/MacOS/kelpie-pair"; fi
   cp assets/icons/Herdr.icns "$app/Contents/Resources/Herdr.icns"
   cp LICENSE THIRD-PARTY-NOTICES "$app/Contents/Resources/"
   notices_path=Herdr.app/Contents/Resources/THIRD-PARTY-NOTICES

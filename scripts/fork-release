@@ -92,15 +92,21 @@ if command -v nix >/dev/null; then
 fi
 command -v create-dmg >/dev/null || die "create-dmg missing: install nix, or brew install create-dmg"
 
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# "Pair a Phone…" runs the kelpie-pair inside Herdr.app, built from the public
+# Kelpie source at distribution/kelpie-pair-commit (scripts/kelpie-pair); while
+# that says "unpublished" the release goes out without it, with a warning.
+env -u KELPIE_PAIR_BIN scripts/kelpie-pair "$work/kelpie-pair" --arch "$arch"
+
 env -u HERDR_APP_RELEASE HERDR_FORK_FEED="$feed" HERDR_FORK_VERSION="$version" cargo build --release --locked
 bin="${CARGO_TARGET_DIR:-target}/release/herdr-app"
 [[ $("$bin" --version) == "herdr-app $version" ]] || die "the build doesn't say it is $version"
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 app="$work/Herdr.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
 cp "$bin" "$app/Contents/MacOS/Herdr"
+if [[ -f $work/kelpie-pair ]]; then cp "$work/kelpie-pair" "$app/Contents/MacOS/kelpie-pair"; fi
 cp assets/icons/Herdr.icns "$app/Contents/Resources/Herdr.icns"
 cp LICENSE THIRD-PARTY-NOTICES "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -132,6 +138,12 @@ signed scripts/mac-sign "$app"
 signature=$(codesign -dvv "$app" 2>&1)
 [[ $signature == *$'\nAuthority=Developer ID Application:'* ]] || die "not signed with a Developer ID"
 [[ $signature == *$'\nTeamIdentifier='"$team"$'\n'* ]] || die "signed, but not by team $team"
+if [[ -f $app/Contents/MacOS/kelpie-pair ]]; then
+  helper=$(codesign -dvv "$app/Contents/MacOS/kelpie-pair" 2>&1)
+  [[ $helper == *$'\nTeamIdentifier='"$team"$'\n'* && $helper == *"(runtime)"* ]] || die "kelpie-pair isn't signed by team $team with the hardened runtime"
+else
+  echo "fork-release: WARNING: v$version ships WITHOUT kelpie-pair (distribution/kelpie-pair-commit is unpublished)" >&2
+fi
 # The hardened runtime can stop an app that ran fine unsigned: never publish one that won't start.
 [[ $("$app/Contents/MacOS/Herdr" --version) == "herdr-app $version" ]] || die "the signed app doesn't run"
 # The DMG wraps this same signed app, so notarizing it also covers the update archive.

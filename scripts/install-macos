@@ -11,6 +11,11 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$HOME/.local/bin"
 cp target/release/herdr-app "$app/Contents/MacOS/Herdr.new"
 mv -f "$app/Contents/MacOS/Herdr.new" "$app/Contents/MacOS/Herdr"
 chmod +x "$app/Contents/MacOS/Herdr"
+# "Pair a Phone…" (src/pair.rs): KELPIE_PAIR_BIN or the pinned public source; else left as it was.
+rm -f "$app/Contents/MacOS/kelpie-pair.new"  # never a leftover from an interrupted run
+if scripts/kelpie-pair "$app/Contents/MacOS/kelpie-pair.new" --dev && [[ -f $app/Contents/MacOS/kelpie-pair.new ]]; then
+  mv -f "$app/Contents/MacOS/kelpie-pair.new" "$app/Contents/MacOS/kelpie-pair"
+fi
 cp assets/icons/Herdr.icns "$app/Contents/Resources/Herdr.icns"
 
 cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -34,6 +39,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 PLIST
 # Finder does not inherit a login shell's PATH; hc must still be discoverable.
 /usr/libexec/PlistBuddy -c "Add :LSEnvironment:PATH string $HOME/.local/bin:/opt/homebrew/bin:$PATH" "$app/Contents/Info.plist"
+if [[ -f $app/Contents/MacOS/kelpie-pair ]]; then codesign --force --sign - "$app/Contents/MacOS/kelpie-pair"; fi
 codesign --force --sign - "$app"
 ln -sfn "$app/Contents/MacOS/Herdr" "$HOME/.local/bin/herdr-app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
