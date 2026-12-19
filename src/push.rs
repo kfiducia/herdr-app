@@ -110,6 +110,10 @@ const ALIVE_EVERY_MS: u64 = 5 * 60 * 1000;
 const ALIVE_FOR_MS: u64 = 8 * 60 * 1000;
 /// Which Mac sends Live Activity updates straight to APNs is worked out again after this long.
 const ELECTED_FOR: Duration = Duration::from_secs(60);
+/// A linked machine's marker that couldn't be read isn't asked for again sooner than this.
+const MARKER_RETRY_MS: u64 = 15_000;
+/// How long a marker read waits, on the sender's own thread.
+const MARKER_WAIT: Duration = Duration::from_millis(1_500);
 
 /// The core in use (replaced when the window reconnects to a restarted core).
 static CORE: Mutex<Option<Arc<Core>>> = Mutex::new(None);
@@ -959,48 +963,53 @@ fn reachable(tally: &Tally, connected: &BTreeSet<String>) -> Tally {
     Tally { own: tally.own, seen, machines }
 }
 
-/// One machine's `Reading`, from this read (`None`: it failed) or the last good one in `good`,
-/// which holds for `ALIVE_FOR_MS`.
-fn reading(good: &mut HashMap<String, (Value, u64)>, machine: &str, read: Option<Value>, now: u64) -> Reading {
-    match read {
-        Some(doc) => {
-            good.insert(machine.to_owned(), (doc.clone(), now));
-            Some((doc, now))
-        }
-        None => good.get(machine).filter(|(_, at)| now.saturating_sub(*at) < ALIVE_FOR_MS).cloned(),
-    }
-}
-
-/// The connected machines' `SUMMED_DOC`s, as read for one round or more.
-struct SummedRead {
-    at: Instant,
-    connected: BTreeSet<String>,
-    markers: Vec<(String, Reading)>,
+/// What's known of one machine's `SUMMED_DOC`.
+#[derive(Default)]
+struct Marked {
+    good: Option<(Value, u64)>,
+    tried_at: u64,
     failed: bool,
 }
 
-impl SummedRead {
-    /// Whether it's read again: after `ELECTED_FOR`, when the connected machines changed, and
-    /// next round when a read failed.
-    fn stale(&self, connected: &BTreeSet<String>) -> bool {
-        self.failed || self.connected != *connected || self.at.elapsed() >= ELECTED_FOR
-    }
+/// The linked machines' `SUMMED_DOC`s, each read again after `ELECTED_FOR`, or after
+/// `MARKER_RETRY_MS` when its read failed.
+#[derive(Default)]
+struct Markers {
+    machines: HashMap<String, Marked>,
+    /// Machines whose failed read was logged.
+    warned: HashSet<String>,
 }
 
-fn summed_markers(core: &Core, connected: &BTreeSet<String>, good: &mut HashMap<String, (Value, u64)>) -> SummedRead {
-    let own = core_name(core);
-    let mut failed = false;
-    let markers = connected
-        .iter()
-        .filter(|name| **name != own)
-        .map(|name| {
-            // A machine without the document answers with a null value.
-            let read = core.call("doc.get", json!({ "name": SUMMED_DOC, "on": name })).ok().map(|d| d.get("value").cloned().unwrap_or(Value::Null));
-            failed |= read.is_none();
-            (name.clone(), reading(good, name, read, now_ms()))
-        })
-        .collect();
-    SummedRead { at: Instant::now(), connected: connected.clone(), markers, failed }
+impl Markers {
+    /// The `Reading` of each connected machine but `own`, reading with `get` those that are due.
+    /// A failed one holds its last good reading for `ALIVE_FOR_MS`.
+    fn read(&mut self, own: &str, connected: &BTreeSet<String>, now: u64, mut get: impl FnMut(&str) -> Result<Value, String>) -> Vec<(String, Reading)> {
+        connected
+            .iter()
+            .filter(|name| *name != own)
+            .map(|name| {
+                let marked = self.machines.entry(name.clone()).or_default();
+                let wait = if marked.failed { MARKER_RETRY_MS } else { ELECTED_FOR.as_millis() as u64 };
+                if marked.tried_at == 0 || now.saturating_sub(marked.tried_at) >= wait {
+                    marked.tried_at = now;
+                    match get(name) {
+                        Ok(doc) => {
+                            marked.good = Some((doc, now));
+                            marked.failed = false;
+                        }
+                        Err(e) => {
+                            marked.failed = true;
+                            if self.warned.insert(name.clone()) {
+                                tracing::warn!("push: can't read {name}'s Live Activity marker ({e}); going by its last one for a while, then taking it to report for itself");
+                            }
+                        }
+                    }
+                }
+                let reading = marked.good.clone().filter(|(_, at)| !marked.failed || now.saturating_sub(*at) < ALIVE_FOR_MS);
+                (name.clone(), reading)
+            })
+            .collect()
+    }
 }
 
 /// What this Mac reports to the relay: its own agents, plus those of linked machines that don't
@@ -1356,8 +1365,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
     // `summed_duty`), read again every `ELECTED_FOR`; and whether this Mac won each phone's
     // election last time (to log a change).
     let mut sender_docs: Option<(Vec<Value>, Instant)> = None;
-    let mut summed_docs: Option<SummedRead> = None;
-    let mut good_markers: HashMap<String, (Value, u64)> = HashMap::new();
+    let mut summed_docs = Markers::default();
     let mut elected: HashMap<String, bool> = HashMap::new();
     // Each phone's record as last seen with an activity token: a removed phone's record is
     // deleted at once, and what was sent with it is still taken back (`vanished`).
@@ -1404,7 +1412,6 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
         };
         let tally = reachable(tally, &connected);
         zero_since = (tally.seen == Counts::default()).then(|| zero_since.unwrap_or_else(now_ms));
-        summed_docs.take_if(|read| read.stale(&connected));
         let mut running = HashSet::new();
         electing.clear();
         summing.clear();
@@ -1458,7 +1465,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                     sender_docs = Some((sender_markers(&core), Instant::now()));
                 }
                 let me = sender_docs.as_ref().is_none_or(|(docs, _)| sends_activity(&own, &phone, docs, now_ms()));
-                match (elected.insert(id.clone(), me), me) {
+                match (elected.insert(phone.clone(), me), me) {
                     (Some(false), true) => tracing::info!("push: this Mac takes over unsummed Live Activity updates to {id} (no earlier-named Mac sends any more)"),
                     (Some(true), false) => tracing::info!("push: another Mac takes over unsummed Live Activity updates to {id}"),
                     (None, me) => tracing::info!("push: this Mac {} unsummed Live Activity updates to {id}", if me { "sends" } else { "leaves to another Mac" }),
@@ -1470,8 +1477,13 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                 }
             }
             let counts = if summed {
-                let read = summed_docs.get_or_insert_with(|| summed_markers(&core, &connected, &mut good_markers));
-                report_counts(&tally, &summed_duty(&own, &phone, &read.markers))
+                // A machine without the document answers with a null value.
+                let markers = summed_docs.read(&own, &connected, now_ms(), |name| {
+                    core.call_timeout("doc.get", json!({ "name": SUMMED_DOC, "on": name }), MARKER_WAIT)
+                        .map(|d| d.get("value").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| format!("{e:#}"))
+                });
+                report_counts(&tally, &summed_duty(&own, &phone, &markers))
             } else {
                 tally.seen
             };
@@ -1537,7 +1549,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                     failed.remove(token);
                     sent.remove(token);
                     unsummed.insert(base.clone(), now + ACTIVITY_SETUP_RETRY_MS);
-                    summing.remove(id);
+                    summing.remove(&phone);
                     // Looked at again at once, unsummed.
                     due = Some(now);
                 }
@@ -1554,7 +1566,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
                     failed.remove(token);
                     sent.remove(token);
                     running.remove(token);
-                    electing.remove(id);
+                    electing.remove(&phone);
                     held.insert(base.clone(), until);
                 }
             }
@@ -1562,7 +1574,7 @@ fn activity_loop(rx: mpsc::Receiver<Tally>) {
         sent.retain(|token, _| running.contains(token));
         failed.retain(|token, _| running.contains(token));
         dead.retain(|token| running.contains(token));
-        elected.retain(|id, _| electing.contains(id));
+        elected.retain(|phone, _| electing.contains(phone));
         // A marker that's now due (its phones changed, or it's time to say so again) goes out at
         // once, not at the next wake.
         let now = now_ms();
@@ -2791,17 +2803,23 @@ mod tests {
         let one = Counts { needs_you: 1, working: 0, done: 0 };
         // An observer with no agents of its own, seeing the owner's one.
         let tally = Tally { own: Counts::default(), seen: one, machines: vec![("owner".into(), one)] };
-        let mut good = HashMap::new();
-        let count = |reading: Reading| report_counts(&tally, &summed_duty("observer", "p1", &[("owner".to_owned(), reading)]));
-        assert_eq!(count(reading(&mut good, "owner", None, now)), Counts::default(), "never read: it reports for itself");
+        let connected = BTreeSet::from(["owner".to_owned()]);
+        let mut markers = Markers::default();
+        let mut count = |read: Option<Value>, at: u64| {
+            let readings = markers.read("observer", &connected, at, |_| read.clone().ok_or_else(|| "no reply".to_owned()));
+            report_counts(&tally, &summed_duty("observer", "p1", &readings))
+        };
+        assert_eq!(count(None, now), Counts::default(), "never read: it reports for itself");
         // The last good marker holds, judged as read, though it would be stale by now.
+        let now = now + MARKER_RETRY_MS;
         let marker = json!({ "core": "owner", "alive_ms": now - ALIVE_FOR_MS + 1 });
-        assert_eq!(count(reading(&mut good, "owner", Some(marker), now)), Counts::default());
-        assert_eq!(count(reading(&mut good, "owner", None, now + 60_000)), Counts::default());
+        assert_eq!(count(Some(marker), now), Counts::default());
+        assert_eq!(count(None, now + 60_000), Counts::default());
         // Read, and there's none (no app there): covered, also while the next reads fail.
-        assert_eq!(count(reading(&mut good, "owner", Some(Value::Null), now)), one);
-        assert_eq!(count(reading(&mut good, "owner", None, now + ALIVE_FOR_MS - 1)), one);
-        assert_eq!(count(reading(&mut good, "owner", None, now + ALIVE_FOR_MS)), Counts::default(), "too long ago to go by");
+        let now = now + 120_000;
+        assert_eq!(count(Some(Value::Null), now), one);
+        assert_eq!(count(None, now + ALIVE_FOR_MS - 1), one);
+        assert_eq!(count(None, now + ALIVE_FOR_MS - 1 + MARKER_RETRY_MS), Counts::default(), "too long ago to go by");
     }
 
     #[test]
@@ -2817,12 +2835,21 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_marker_read_is_not_kept() {
-        let connected = BTreeSet::from(["vps".to_owned()]);
-        let read = |failed| SummedRead { at: Instant::now(), connected: connected.clone(), markers: Vec::new(), failed };
-        assert!(!read(false).stale(&connected));
-        assert!(read(true).stale(&connected));
-        assert!(read(false).stale(&BTreeSet::new()), "the connected machines changed");
+    fn only_a_failed_marker_read_is_retried_soon_and_not_every_round() {
+        let connected = BTreeSet::from(["mac".to_owned(), "own".to_owned(), "vps".to_owned()]);
+        let mut markers = Markers::default();
+        let mut asked = |at: u64| {
+            let mut asked = Vec::new();
+            markers.read("own", &connected, at, |name| {
+                asked.push(name.to_owned());
+                if name == "vps" { Err("no reply".to_owned()) } else { Ok(Value::Null) }
+            });
+            asked
+        };
+        assert_eq!(asked(1_000), ["mac", "vps"]);
+        assert_eq!(asked(1_000 + MARKER_RETRY_MS - 1), Vec::<String>::new(), "backed off");
+        assert_eq!(asked(1_000 + MARKER_RETRY_MS), ["vps"], "only the failed one");
+        assert_eq!(asked(1_000 + ELECTED_FOR.as_millis() as u64), ["mac", "vps"]);
     }
 
     #[test]
