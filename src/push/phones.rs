@@ -420,10 +420,10 @@ mod tests {
         assert_eq!(take_back("tok send", true), (false, true), "summed: zero as this Mac's share");
         assert_eq!(take_back("tok send unsummed", true), (true, false), "unsummed: an end");
         assert_eq!(take_back("tok", false), (true, false), "APNs: an end");
-        let body = relay_activity_body(Counts::default(), 1_000, 5, false, true);
+        let body = relay_activity_body(Counts::default(), 1_000, 5, false, true, None);
         assert_eq!(body["scope"], "mac");
         assert_eq!((body["content_state"]["needsYou"].as_u64(), body["content_state"]["working"].as_u64(), body["content_state"]["done"].as_u64()), (Some(0), Some(0), Some(0)));
-        assert_eq!(relay_activity_body(Counts::default(), 1_000, 5, true, false)["event"], "end");
+        assert_eq!(relay_activity_body(Counts::default(), 1_000, 5, true, false, None)["event"], "end");
     }
 
     #[test]
