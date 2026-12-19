@@ -521,6 +521,12 @@ mod note_tests {
     }
 }
 
+/// The dedup key for one dialog's alert: a terminal and turn alone don't tell two blocked
+/// moments on the same turn apart (sub-agents, or blocked again after an answer).
+fn push_key(terminal: &str, message: &Value) -> String {
+    format!("{terminal}|{}|{}|{}", message["turn"], message.get("status_ms").unwrap_or(&Value::Null), message.get("record").unwrap_or(&Value::Null))
+}
+
 fn push(core: &Arc<Core>, config: Option<&Config>, terminal: &str, title: &str, body: &str) -> Result<(), String> {
     if let Some(who) = someone_present(core) {
         tracing::info!("push {terminal}: skipped, {who} is in use");
@@ -533,15 +539,10 @@ fn push(core: &Arc<Core>, config: Option<&Config>, terminal: &str, title: &str, 
         tracing::info!("push {terminal}: skipped, {why}");
         return Ok(());
     }
-    let key = format!(
-        "{terminal}|{}|{}|{}",
-        message["turn"],
-        message.get("status_ms").unwrap_or(&Value::Null),
-        message.get("record").unwrap_or(&Value::Null)
-    );
+    let key = push_key(terminal, &message);
     {
         let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
-        if !sent.get_or_insert_with(HashSet::new).insert(key) {
+        if !sent.get_or_insert_with(HashSet::new).insert(key.clone()) {
             return Ok(()); // this dialog was pushed already
         }
     }
@@ -568,7 +569,10 @@ fn push(core: &Arc<Core>, config: Option<&Config>, terminal: &str, title: &str, 
         }
         let sent = send(config, device, &message, &plain);
         if let Err(e) = &sent {
-            if e.msg == NO_ROUTE {
+            if let Some((url, send_token, body, wait_ms)) = e.retry.clone() {
+                tracing::info!("push {terminal} to {id}: {e}");
+                queue_retry(core.clone(), terminal.to_owned(), key.clone(), id.clone(), url, send_token, body, wait_ms);
+            } else if e.msg == NO_ROUTE {
                 tracing::debug!("push {terminal} to {id}: {e}");
             } else {
                 tracing::warn!("push {terminal} to {id}: {e}");
@@ -1589,6 +1593,11 @@ const RELAY_RETRY_DEFAULT_MS: u64 = 60_000;
 const RELAY_RETRY_MAX_MS: u64 = 60 * 60 * 1000;
 /// The longest `thread` the relay takes.
 const RELAY_THREAD_MAX: usize = 64;
+/// A relay 503 — the kill switch (`RELAY_PAUSED`, `Retry-After: 300`) or it's still sorting out a
+/// stale APNs token (`apns_stale`, `Retry-After: 60`) — queues one retry after that, capped here:
+/// past a few minutes the dialog it was about has likely moved on (`still_waiting` drops it then
+/// anyway), so there's no point holding it as long as a Live Activity 429's hour.
+const ALERT_RETRY_MAX_MS: u64 = 3 * 60 * 1000;
 
 fn pushes_on(core: &Core) -> bool {
     let config = config();
@@ -1746,9 +1755,14 @@ struct RelayAnswer {
 /// Sends one alert through the relay.
 fn relay_post(url: &str, send_token: &str, body: &Value) -> Result<(), SendFail> {
     let answer = relay_answer(url, send_token, &body.to_string())?;
-    match answer.status {
-        200 => Ok(()),
-        status => Err(SendFail { kind: phones::relay_fail(status, &answer.body), msg: format!("the relay answered {status}: {}", answer.body.trim()) }),
+    match alert_outcome(&answer) {
+        AlertOutcome::Delivered => Ok(()),
+        AlertOutcome::Retry { ms } => Err(SendFail {
+            kind: Fail::Failed,
+            msg: format!("the relay answered 503: {}; queued, retrying in {}s", answer.body.trim(), ms / 1000),
+            retry: Some((url.to_owned(), send_token.to_owned(), body.clone(), ms)),
+        }),
+        AlertOutcome::Failed(kind) => Err(SendFail { kind, msg: format!("the relay answered {}: {}", answer.status, answer.body.trim()), retry: None }),
     }
 }
 
@@ -1804,6 +1818,24 @@ fn retry_after_ms(header: Option<&str>) -> u64 {
         .map_or(RELAY_RETRY_DEFAULT_MS, |s| s.saturating_mul(1000).clamp(1000, RELAY_RETRY_MAX_MS))
 }
 
+/// What one relay answer means for an alert (not Live Activity, which has its own `relay_outcome`
+/// and different retry rules — 429s, `no_activity`, summing).
+#[derive(Debug, Clone, PartialEq)]
+enum AlertOutcome {
+    Delivered,
+    /// Queue one retry after `ms` (already capped).
+    Retry { ms: u64 },
+    Failed(Fail),
+}
+
+fn alert_outcome(answer: &RelayAnswer) -> AlertOutcome {
+    match answer.status {
+        200 => AlertOutcome::Delivered,
+        503 => AlertOutcome::Retry { ms: retry_after_ms(answer.retry_after.as_deref()).min(ALERT_RETRY_MAX_MS) },
+        status => AlertOutcome::Failed(phones::relay_fail(status, &answer.body)),
+    }
+}
+
 /// POST one body to `{url}/v1/push`. As with `apns_answer`, the send token and body reach curl
 /// as a config on stdin, never as arguments; only https is allowed and no redirect is followed.
 fn relay_answer(url: &str, send_token: &str, body: &str) -> Result<RelayAnswer, String> {
@@ -1852,17 +1884,21 @@ fn relay_curl_config(url: &str, send_token: &str, body: &str) -> Result<String, 
 struct SendFail {
     kind: Fail,
     msg: String,
+    /// Set only for a relay 503 worth retrying: the url, send token and body to resend, and how
+    /// long to wait first (`Retry-After`, already capped at `ALERT_RETRY_MAX_MS`). `None` for
+    /// everything else (a dead token, a timeout, any other status) — nothing to queue.
+    retry: Option<(String, String, Value, u64)>,
 }
 
 impl SendFail {
     fn no_route(msg: String) -> Self {
-        Self { kind: Fail::NoRoute, msg }
+        Self { kind: Fail::NoRoute, msg, retry: None }
     }
 }
 
 impl From<String> for SendFail {
     fn from(msg: String) -> Self {
-        Self { kind: Fail::Failed, msg }
+        Self { kind: Fail::Failed, msg, retry: None }
     }
 }
 
@@ -1919,6 +1955,43 @@ fn send(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) 
     Ok(())
 }
 
+/// Retries one alert the relay queued (a 503): once, after `wait_ms` (already capped), and only
+/// if the agent is still waiting on it by then (`still_waiting`) — the relay's pause or its
+/// stale-token cleanup can easily outlast the moment the push was about.
+fn queue_retry(core: Arc<Core>, terminal: String, key: String, id: String, url: String, send_token: String, body: Value, wait_ms: u64) {
+    std::thread::Builder::new()
+        .name("push-retry".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(wait_ms));
+            if !still_waiting(&core, &terminal, &key) {
+                tracing::info!("push {terminal} to {id}: dropped the queued retry, no longer waiting");
+                return;
+            }
+            let result = relay_post(&url, &send_token, &body);
+            match &result {
+                Ok(()) => tracing::info!("pushed {terminal} to a phone (relay, after the queued retry)"),
+                Err(e) => tracing::warn!("push {terminal} to {id} (queued retry): {e}"),
+            }
+            record_health(&core, &id, result.map_err(|e| e.kind));
+        })
+        .ok();
+}
+
+/// Whether the dialog `push` built an alert for (`key`, from `push_key`) is still the one
+/// waiting: nobody's since appeared at a Mac, the terminal still holds that same dialog (not a
+/// later turn or status), and it isn't muted or snoozed now.
+fn still_waiting(core: &Arc<Core>, terminal: &str, key: &str) -> bool {
+    if someone_present(core).is_some() {
+        return false;
+    }
+    let Ok(t) = core.call("terminal.get", json!({ "terminal": terminal })) else { return false };
+    let Ok(msg) = message(core, &t, terminal, "", "") else { return false };
+    if push_key(terminal, &msg) != key {
+        return false;
+    }
+    held_back(t.get("labels").unwrap_or(&Value::Null), msg["state"].as_str().unwrap_or_default(), now_ms()).is_none()
+}
+
 /// POST one push to APNs. curl speaks HTTP/2, which APNs requires. The provider
 /// token, headers and body all reach curl as a config on stdin (`-K -`), never as
 /// arguments: anything in argv can be read by every local process (`ps`), and the
@@ -1926,7 +1999,7 @@ fn send(config: Option<&Config>, device: &Value, message: &Value, plain: &[u8]) 
 fn apns_post(host: &str, device_token: &str, auth: &str, headers: &[(&str, &str)], body: &str) -> Result<(), SendFail> {
     match apns_answer(host, device_token, auth, headers, body)? {
         (200, _) => Ok(()),
-        (status, reason) => Err(SendFail { kind: phones::apns_fail(status, &reason), msg: format!("APNs answered {status}: {}", reason.trim()) }),
+        (status, reason) => Err(SendFail { kind: phones::apns_fail(status, &reason), msg: format!("APNs answered {status}: {}", reason.trim()), retry: None }),
     }
 }
 
@@ -3236,6 +3309,18 @@ mod tests {
         assert_eq!(summed_outcome(&a(409, None, r#"{"error":"summed_elsewhere"}"#)), Outcome::Retry { ms: ACTIVITY_GAP_MS }, "only unsummed totals are refused so");
         assert_eq!(summed_outcome(&a(503, None, "")), Outcome::Retry { ms: ACTIVITY_GAP_MS });
         assert_eq!(summed_outcome(&Err("curl: (28) timed out".into())), Outcome::Retry { ms: ACTIVITY_GAP_MS });
+    }
+
+    #[test]
+    fn a_relay_503_queues_one_capped_retry_for_an_alert() {
+        let a = |status: u16, retry_after: Option<&str>, body: &str| RelayAnswer { status, retry_after: retry_after.map(str::to_owned), body: body.to_owned() };
+        assert_eq!(alert_outcome(&a(200, None, "")), AlertOutcome::Delivered);
+        assert_eq!(alert_outcome(&a(503, Some("300"), "")), AlertOutcome::Retry { ms: ALERT_RETRY_MAX_MS }, "RELAY_PAUSED's 5 min is capped to the alert's own few minutes");
+        assert_eq!(alert_outcome(&a(503, Some("60"), r#"{"error":"apns_stale"}"#)), AlertOutcome::Retry { ms: 60_000 });
+        assert_eq!(alert_outcome(&a(503, None, "")), AlertOutcome::Retry { ms: RELAY_RETRY_DEFAULT_MS }, "no Retry-After: a minute");
+        assert_eq!(alert_outcome(&a(401, None, r#"{"error":"token_expired"}"#)), AlertOutcome::Failed(Fail::Refused));
+        assert_eq!(alert_outcome(&a(429, None, "")), AlertOutcome::Failed(Fail::Failed), "alerts queue only a 503, not a 429");
+        assert_eq!(alert_outcome(&a(500, None, "")), AlertOutcome::Failed(Fail::Failed));
     }
 
     #[test]
