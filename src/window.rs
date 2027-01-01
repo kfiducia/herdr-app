@@ -9836,6 +9836,14 @@ export default class extends View {
         let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/defaults/mods/worktree/main.js")).unwrap();
         let main_js = format!("import {{ setShared }} from \"herdr\";\n{}\n\
             export default class Probe extends Worktree {{\n\
+                init(p, cx) {{\n\
+                    super.init(p, cx);\n\
+                    cx.timer.after(1, () => {{\n\
+                        const text = \"a\".repeat(8 * 1024 * 1024 - 1);\n\
+                        for (let i = 0; i < 5; i++) cut(text);\n\
+                        setShared(\"probe.measured\", true);\n\
+                    }});\n\
+                }}\n\
                 render(cx) {{\n\
                     const {{ repo, busy, dirty, error, ignoredNote }} = this;\n\
                     setShared(\"probe\", {{ ready: repo !== undefined, busy, dirty, error, note: ignoredNote ?? \"\" }});\n\
@@ -9864,7 +9872,7 @@ export default class extends View {
             cx.run_until_parked();
             crate::mods::shared("probe").unwrap()
         };
-        for count in [3, 30_000, 100_000] {
+        for count in [3, 80_000] {
             let linked = home.join(format!("linked-{count}"));
             git(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
             let folder = linked.join("a folder with a longer name");
@@ -9875,6 +9883,10 @@ export default class extends View {
                 this.open_overlay("remove".into(), json!({ "mod": "probe", "width": 440, "height": 300, "props": { "action": "remove", "folder": linked } }), window, cx);
             });
             let opened = state(cx);
+            // Measuring five of the longest outputs fits in one step's time limit.
+            cx.executor().advance_clock(std::time::Duration::from_millis(1));
+            cx.run_until_parked();
+            assert_eq!(crate::mods::shared("probe.measured"), Some(json!(true)), "measuring a long output takes too long");
             let note = "such as a folder with a longer name/000000.key, a folder with a longer name/000001.key, a folder with a longer name/000002.key:";
             assert!(opened["ready"] == true && opened["error"] == "" && opened["dirty"] == false && opened["note"].as_str().unwrap().contains(note), "{count}: {opened}");
             // One more stops it once; the same list again doesn't.

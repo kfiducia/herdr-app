@@ -77,10 +77,15 @@ function cut(text) {
   if (text.length * 3 < most) return false;
   if (text.length >= most) return true;
   // Each character past ASCII takes one byte more than its length here, and
-  // those of three bytes two more. Counted without a loop: that's slow on millions.
-  const beyond = text.replace(/[\0-\x7f]+/g, "");
-  const three = beyond.replace(/[\x80-\u07ff\ud800-\udfff]+/g, "");
-  return text.length + beyond.length + three.length >= most;
+  // those of three bytes two more. A loop over each is slow on millions, and
+  // replacing in all of it at once takes many times its memory. Half of a pair
+  // counts two bytes, so one split between slices is still four.
+  let bytes = text.length;
+  for (let i = 0; i < text.length; i += 65536) {
+    const beyond = text.slice(i, i + 65536).replace(/[\0-\x7f]+/g, "");
+    bytes += beyond.length + beyond.replace(/[\x80-\u07ff\ud800-\udfff]+/g, "").length;
+  }
+  return bytes >= most;
 }
 
 async function git(cwd, args, on, timeout) {

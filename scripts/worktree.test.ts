@@ -503,6 +503,10 @@ test("an output counts as cut off by its bytes, in any script", () => {
     expect(cut(some + "a".repeat(left - 1))).toBe(false);
     expect(cut(some + "a".repeat(left))).toBe(true);
   }
+  // Every pair from the second slice on is split between two.
+  const pairs = "a" + "😀".repeat(most / 4 - 1);
+  expect(cut(pairs + "aa")).toBe(false);
+  expect(cut(pairs + "aaa")).toBe(true);
 });
 
 test("remove asks for the file list only without a folder list", async () => {
