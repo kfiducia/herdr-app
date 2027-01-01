@@ -53,10 +53,10 @@ function harness(focusedMachine: string | null = null, raw: string | null = null
     },
     ...overrides,
   };
-  const { Worktree, root } = new Function(...Object.keys(globals), `${source}; return { Worktree, root };`)(...Object.values(globals));
+  const { Worktree, root, cut } = new Function(...Object.keys(globals), `${source}; return { Worktree, root, cut };`)(...Object.values(globals));
   const worktree = new Worktree();
   Object.assign(worktree, { opening: true, text: "", at: 0, repo: { name: "repo" }, userHome: "/home/user", root: "/home/user/.herdr/worktrees" });
-  return { worktree, root, reads, writes, destinations, executions, snapshot: (spaces: unknown[], panes: unknown[]) => { spaceList = spaces; paneList = panes; } };
+  return { worktree, root, cut, reads, writes, destinations, executions, snapshot: (spaces: unknown[], panes: unknown[]) => { spaceList = spaces; paneList = panes; } };
 }
 
 test("open render reads spaces and panes once and refreshes both on the next render", () => {
@@ -492,6 +492,21 @@ test("remove handles a checkout with too many files to list", async () => {
       });
     }
   }
+});
+
+test("an output counts as cut off by its bytes, in any script", () => {
+  const { cut } = harness();
+  const most = 8 * 1024 * 1024;
+  for (const char of ["a", "é", "文", "😀"]) {
+    const some = `${char}\0`.repeat(Math.floor((most - 8) / (Buffer.byteLength(char) + 1)));
+    const left = most - Buffer.byteLength(some);
+    expect(cut(some + "a".repeat(left - 1))).toBe(false);
+    expect(cut(some + "a".repeat(left))).toBe(true);
+  }
+  // Every pair from the second slice on is split between two.
+  const pairs = "a" + "😀".repeat(most / 4 - 1);
+  expect(cut(pairs + "aa")).toBe(false);
+  expect(cut(pairs + "aaa")).toBe(true);
 });
 
 test("remove asks for the file list only without a folder list", async () => {
