@@ -93,7 +93,8 @@ async function git(cwd, args, on, timeout) {
 // .gitmodules; `pinned` is the commit its parent records ("" if none).
 async function modules(gitDir, config, on, out = [], parent = "") {
   const keys = await git(gitDir, ["--git-dir", gitDir, "config", ...config, "-z", "--get-regexp", "^submodule\\..*\\.path$"], on);
-  if (!keys.ok) return out; // no .gitmodules, or no submodules in it
+  if (keys.code === 1) return out; // no .gitmodules, or no submodules in it
+  if (!keys.ok) throw new Error(keys.err || "Couldn't read .gitmodules.");
   if (keys.cut) throw new Error("This worktree has too many submodules to check.");
   // -z: "key\nvalue" records ended by NUL, so names and paths may hold spaces.
   for (const record of keys.out.split("\0").filter(Boolean)) {
@@ -125,6 +126,35 @@ async function submodules(top, on) {
   return { mods, unpushed };
 }
 
+// The paths of a checkout's submodules, for one with nothing staged.
+async function submodulePaths(top, on) {
+  const paths = (list) => list.out.split("\0").filter((e) => e.startsWith("160000 ")).map((e) => e.slice(e.indexOf("\t") + 1));
+  // Another machine's answer is an error when it's too long.
+  const index = await git(top, ["ls-files", "-s", "-z"], on).catch(() => null);
+  if (index?.ok && !index.cut) return paths(index);
+  // Too many files to list: only the folders and submodules of the last commit.
+  const tree = await git(top, ["ls-tree", "-r", "-d", "-z", "HEAD"], on);
+  if (!tree.ok) throw new Error(tree.err || "git ls-tree failed.");
+  if (tree.cut) throw new Error("This worktree has too many folders to check its submodules.");
+  return paths(tree);
+}
+
+// What a submodule's folder holds: files the system adds by itself don't count.
+async function holdsFiles(top, name, on) {
+  const path = `${top}/${name}`;
+  const gitDir = await git(top, ["rev-parse", "--absolute-git-dir"], on);
+  const [folder, file, lines, others] = await Promise.all([
+    git(top, ["-C", `${path}/.git`, "rev-parse", "--show-prefix"], on),
+    git(top, ["hash-object", "--no-filters", "--", `${name}/.git`], on),
+    // Files with a line in them, then any file with a name this checkout has none of.
+    git(top, ["--literal-pathspecs", "grep", "--no-index", "--no-exclude-standard", "-l", "-z", "-e", "", "--", name], on),
+    git(top, ["-C", path, "--git-dir", gitDir.out, "--work-tree", path, "ls-files", "--others", "-z"], on),
+  ]);
+  if (folder.ok || file.ok) return true;
+  if (lines.code > 1 || lines.err) throw new Error(lines.err || "git grep failed.");
+  return [lines, others].some((list) => list.ok && list.out.split("\0").some((f) => f && !/(^|\/)(\.DS_Store|Thumbs\.db|desktop\.ini)$/i.test(f)));
+}
+
 // Uncommitted work in a checkout or its submodules (nested ones too). Herdr's
 // git leaves submodule contents out of a status, so each is asked itself. One
 // that can't be checked is an error: removing the worktree would delete it.
@@ -132,19 +162,15 @@ async function uncommitted(top, on) {
   const status = await git(top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], on);
   if (!status.ok) throw new Error(status.err || "git status failed.");
   if (status.out) return true;
-  const index = await git(top, ["ls-files", "-s", "-z"], on);
-  if (!index.ok) throw new Error(index.err || "git ls-files failed.");
-  if (index.cut) throw new Error("This worktree has too many files to check its submodules.");
-  for (const entry of index.out.split("\0").filter((e) => e.startsWith("160000 "))) {
-    const name = entry.slice(entry.indexOf("\t") + 1), path = `${top}/${name}`;
+  for (const name of await submodulePaths(top, on)) {
+    const path = `${top}/${name}`;
     const own = await git(top, ["-C", path, "rev-parse", "--show-prefix"], on);
     if (own.ok && !own.out) {
       if (await uncommitted(path, on)) return true;
       continue;
     }
-    // One never checked out is an empty folder, or none: no file there has a line.
-    const files = await git(top, ["--literal-pathspecs", "grep", "--no-index", "--no-exclude-standard", "-l", "-e", "", "--", name], on);
-    if (files.code !== 1 || files.err || name.includes("\ufffd")) throw new Error(`Couldn't check submodule ${name} for changes. ${own.err || files.err}`.trim());
+    // One never checked out is an empty folder, or none.
+    if (name.includes("\ufffd") || await holdsFiles(top, name, on)) throw new Error(`Couldn't check submodule ${name} for changes. ${own.err}`.trim());
   }
   return false;
 }

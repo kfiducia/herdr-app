@@ -65,12 +65,38 @@ fn subcommand(args: &[String]) -> Option<usize> {
 
 /// Whether a command on `READS` changes something after all.
 fn changes(name: &str, rest: &[String]) -> bool {
-    const LISTS: &[&str] = &["-l", "--list", "-n", "-v", "--verify", "--sort", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--column"];
+    let first = rest.first().map(String::as_str);
     match name {
-        "worktree" => rest.first().is_none_or(|a| a != "list"),
-        "tag" => !rest.is_empty() && !rest.iter().any(|a| LISTS.contains(&a.split('=').next().unwrap_or(a))),
+        "worktree" => first != Some("list"),
+        "reflog" => matches!(first, Some("delete" | "drop" | "expire" | "write")),
+        "symbolic-ref" => rest.iter().any(|a| a == "-d" || a == "--delete") || rest.iter().filter(|a| !a.starts_with('-')).count() > 1,
+        "branch" | "tag" => !lists(name == "tag", rest),
         _ => false,
     }
+}
+
+/// Whether `git branch` or `git tag` only lists: it's told to, or nothing but
+/// how to show the list is given.
+fn lists(tag: bool, rest: &[String]) -> bool {
+    const LIST: &[&str] = &["--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--show-current", "--verify"];
+    const SHOW: &[&str] = &["--all", "--remotes", "--verbose", "--quiet", "--color", "--no-color", "--column", "--no-column", "--abbrev", "--no-abbrev", "--ignore-case", "--omit-empty"];
+    let mut only_shows = true;
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        let long = arg.split('=').next().unwrap_or(arg);
+        let short = arg.strip_prefix('-').filter(|s| !s.is_empty() && !s.starts_with('-'));
+        if LIST.contains(&long) || short.is_some_and(|s| if tag { s.trim_start_matches('i').starts_with(['l', 'n', 'v']) } else { s.contains('l') && s.chars().all(|c| "larvqi".contains(c)) }) {
+            return true;
+        }
+        if long == "--sort" || long == "--format" {
+            if long == arg {
+                rest.next();
+            }
+            continue;
+        }
+        only_shows &= SHOW.contains(&long) || short.is_some_and(|s| s.chars().all(|c| if tag { c == 'i' } else { "arvqi".contains(c) }));
+    }
+    only_shows
 }
 
 /// It never looks at file contents or signatures, so no helper can apply.
@@ -78,7 +104,7 @@ fn only_refs(name: &str, rest: &[String]) -> bool {
     match name {
         "config" | "merge-base" | "rev-parse" | "show-ref" | "symbolic-ref" | "version" | "worktree" => true,
         "for-each-ref" => !rest.iter().any(|a| a.contains("signature")),
-        "rev-list" => !rest.iter().any(|a| ["--pretty", "--format", "--show"].iter().any(|p| a.starts_with(p))),
+        "rev-list" => !rest.iter().any(|a| ["--pretty", "--format", "--show", "--alt"].iter().any(|p| a.starts_with(p))),
         _ => false,
     }
 }
@@ -111,21 +137,51 @@ pub fn plan(args: &[String], read: impl Fn(&Plan) -> Result<(i32, String, String
         if known {
             return found.plan(&args, at, &read);
         }
-        match found.alias(&name) {
-            Some((true, _)) => return Ok(refuse(format!("'{name}' is an alias from this repository's settings. Herdr runs only your own."))),
-            // Git splits plain words the same way; a shell or quoted alias runs as it is.
-            Some((false, words)) if !words.starts_with('!') && !words.contains(['"', '\'', '\\']) && !words.trim().is_empty() => {
-                let elsewhere = words.trim_start().starts_with('-');
-                args.splice(at..=at, words.split_whitespace().map(str::to_owned));
-                // Its own options, such as `-C folder`, may name another repository.
-                if elsewhere {
-                    settings = None;
-                }
+        let (theirs, own) = found.alias(&name);
+        // A shell alias runs as it is.
+        if let Some(words) = theirs.filter(|words| !words.starts_with('!')).and_then(split) {
+            // Its own options, such as `-C folder`, may name another repository.
+            let elsewhere = words[0].starts_with('-');
+            args.splice(at..=at, words);
+            if elsewhere {
+                settings = None;
             }
-            _ => return Ok(Step::Run(Plan { env: &[], args })),
+            continue;
         }
+        // Git may take a mistyped name for a command it knows.
+        let mut given = vec!["-c".to_owned(), "help.autocorrect=never".to_owned()];
+        if own {
+            // Git prefers its own commands, and programs such as git-absorb, to an alias.
+            let known = || read(&Plan { env: ENV, args: vec!["--list-cmds=main,others".into()] }).map(|(_, out, _)| out.lines().any(|l| l == name));
+            if name.contains('=') || (theirs.is_none() && !known()?) {
+                return Ok(refuse(format!("'{name}' is an alias from this repository's settings. Herdr runs only your own.")));
+            }
+            given.extend(["-c".into(), format!("alias.{name}={}", theirs.unwrap_or_default())]);
+        }
+        given.extend(args);
+        return Ok(Step::Run(Plan { env: &[], args: given }));
     }
     Ok(refuse("too many aliases".into()))
+}
+
+/// An alias as the words git makes of it. None: git can't split it either.
+fn split(alias: &str) -> Option<Vec<String>> {
+    let (mut words, mut word, mut quote) = (Vec::new(), None::<String>, None);
+    let mut chars = alias.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            _ if quote == Some(c) => quote = None,
+            '\'' | '"' if quote.is_none() => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            '\\' if quote != Some('\'') => word.get_or_insert_default().push(chars.next()?),
+            _ if quote.is_none() && c.is_ascii_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    (quote.is_none() && !words.is_empty()).then_some(words)
 }
 
 fn fixed() -> impl Iterator<Item = String> {
@@ -173,10 +229,11 @@ impl Settings {
         self.0.iter().rev().find(|s| !s.own && s.key == key).map(|s| s.value.as_str())
     }
 
-    /// Whether the repository made the alias, and what it stands for.
-    fn alias(&self, name: &str) -> Option<(bool, &str)> {
+    /// What the person's alias stands for, and whether the repository has one by that name.
+    fn alias(&self, name: &str) -> (Option<&str>, bool) {
         let (plain, long) = (format!("alias.{}", name.to_ascii_lowercase()), format!("alias.{name}.command"));
-        self.0.iter().rev().find(|s| s.key == plain || s.key == long).map(|s| (s.own, s.value.as_str()))
+        let named = || self.0.iter().rev().filter(|s| s.key == plain || s.key == long);
+        (named().find(|s| !s.own).map(|s| s.value.as_str()), named().any(|s| s.own))
     }
 
     /// A helper setting the repository makes, with the value to use instead:
@@ -188,6 +245,9 @@ impl Settings {
             "gpg.program" | "gpg.openpgp.program" => self.theirs("gpg.openpgp.program").or(self.theirs("gpg.program")).unwrap_or("gpg"),
             "gpg.x509.program" => "gpgsm",
             "gpg.ssh.program" => "ssh-keygen",
+            // What git does itself without these.
+            "core.alternaterefscommand" => "f() { git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f",
+            _ if key.starts_with("merge.") && last == "driver" => "git merge-file --marker-size=%L %A %O %B",
             _ if key.starts_with("filter.") && last == "required" => "false",
             _ if key.starts_with("filter.") && matches!(last, "clean" | "smudge" | "process") => "",
             // Git LFS reads these itself, in any case, and can't go without a program.
@@ -202,9 +262,14 @@ impl Settings {
         let name = rest[0].as_str();
         let mut set: BTreeMap<&str, String> = BTreeMap::new();
         let mut drivers = false;
+        // These show changes but don't know `--no-textconv`.
+        let fixed_form = name == "range-diff" || (name == "status" && verbose(&rest[1..]));
         for Setting { key, .. } in self.0.iter().filter(|s| s.own) {
             // An empty diff command is an error to git; the flags below turn them off.
             drivers |= key == "diff.external" || (key.starts_with("diff.") && (key.ends_with(".command") || key.ends_with(".textconv")));
+            if fixed_form && key.starts_with("diff.") && key.ends_with(".textconv") {
+                return Ok(refuse(format!("this repository's setting {key:?} names a program for this view, and Herdr runs only your own.")));
+            }
             let Some(value) = self.instead(key) else { continue };
             // `-c` ends the name at the first "=", and bytes that aren't text didn't get here.
             if key.contains('=') || key.contains('\u{fffd}') {
@@ -243,18 +308,21 @@ impl Settings {
             give(key, value);
         }
         planned.extend(options.iter().cloned());
-        planned.push(rest[0].clone());
+        // Git takes `show` only right after `reflog`, and its other forms take no flags.
+        let (command, rest) = rest.split_at(if name == "reflog" && rest.get(1).is_some_and(|a| a == "show") { 2 } else { 1 });
+        planned.extend(command.iter().cloned());
+        drivers &= name != "reflog" || !matches!(rest.first().map(String::as_str), Some("exists" | "list"));
         // Before the caller's own flags, so those win.
         if compares && ignored.is_none() {
             planned.push("--ignore-submodules=dirty".into());
         }
-        if drivers && matches!(name, "diff" | "diff-files" | "diff-index" | "diff-tree" | "log" | "show") {
+        if drivers && matches!(name, "diff" | "diff-files" | "diff-index" | "diff-tree" | "log" | "reflog" | "show") {
             planned.push("--no-ext-diff".into());
         }
-        if drivers && matches!(name, "annotate" | "blame" | "diff" | "diff-files" | "diff-index" | "diff-tree" | "log" | "show") {
+        if drivers && matches!(name, "annotate" | "blame" | "diff" | "diff-files" | "diff-index" | "diff-tree" | "log" | "reflog" | "show") {
             planned.push("--no-textconv".into());
         }
-        planned.extend(rest[1..].iter().cloned());
+        planned.extend(rest.iter().cloned());
         Ok(Step::Run(Plan { env: ENV, args: planned }))
     }
 
@@ -268,10 +336,13 @@ impl Settings {
         }
         let ask = |args: &[&str]| read(&Plan { env: ENV, args: options.iter().cloned().chain(args.iter().map(|s| (*s).to_owned())).collect() });
         let (code, top, _) = ask(&["rev-parse", "--show-toplevel"])?;
-        if code != 0 {
+        // Git adds one line break. A name with its own, or that isn't text, would
+        // lead to another folder's file.
+        let top = top.strip_suffix('\n').unwrap_or(&top);
+        if code != 0 || top.contains(['\n', '\r', '\u{fffd}']) {
             return Ok(None);
         }
-        let (code, file, _) = ask(&["config", "-z", "--file", &format!("{}/.gitmodules", top.trim_end_matches(['\r', '\n'])), "--list"])?;
+        let (code, file, _) = ask(&["config", "-z", "--file", &format!("{}/.gitmodules", top), "--list"])?;
         if code != 0 || file.len() as u64 >= crate::mods::EXEC_OUTPUT {
             return Ok(None);
         }
@@ -297,6 +368,11 @@ impl Settings {
         out.sort();
         Ok(Some(out))
     }
+}
+
+/// Whether `git status` also shows the changes themselves.
+fn verbose(rest: &[String]) -> bool {
+    rest.iter().take_while(|a| *a != "--").any(|a| a.starts_with("--verb") || (a.starts_with('-') && !a.starts_with("--") && a.contains('v')))
 }
 
 /// Git on this computer, for reads that never look at file contents.
@@ -348,6 +424,8 @@ mod tests {
         for args in [
             &["add", "-A"][..], &["commit", "-m", "x"], &["-C", "/r", "fetch"], &["clone", "u"], &["subtree", "pull"],
             &["worktree", "add", "/w", "b"], &["worktree", "remove", "/w"], &["-c", "a.b=c", "stash"], &["tag", "-s", "v1"],
+            &["tag", "--sort", "refname", "v1"], &["branch", "new"], &["branch", "-v", "new"], &["branch", "-D", "old"], &["branch", "--sort=refname", "new"],
+            &["symbolic-ref", "HEAD", "refs/heads/b"], &["symbolic-ref", "-d", "refs/x"], &["reflog", "expire", "--all"],
         ] {
             assert_eq!(run(plan(&strings(args), NEVER).unwrap()), Plan { env: &[], args: strings(args) });
         }
@@ -363,7 +441,11 @@ mod tests {
             assert_eq!((plan.env, &plan.args[CONFIG.len()..]), (ENV, &strings(args)[..]));
         }
         // These may check a signature.
-        for args in [&["for-each-ref", "--format=%(signature)"][..], &["rev-list", "--pretty=x", "HEAD"], &["branch"], &["tag"]] {
+        for args in [
+            &["for-each-ref", "--format=%(signature)"][..], &["rev-list", "--pretty=x", "HEAD"], &["rev-list", "--alternate-refs"],
+            &["branch"], &["branch", "-avv"], &["branch", "--sort", "refname"], &["branch", "--list", "a*"], &["branch", "--contains", "HEAD"],
+            &["tag"], &["tag", "-n5"], &["tag", "-l", "v*"], &["tag", "-i", "--sort=refname"], &["tag", "-v", "v1"],
+        ] {
             assert!(planned(args, "local\0gpg.program\nx\0").contains(&"gpg.program=gpg".to_owned()), "{args:?}");
         }
     }
@@ -378,7 +460,21 @@ mod tests {
         ]));
         let bare = ["-c", "safe.bareRepository=explicit"];
         assert_eq!(planned(&["diff", "HEAD"], "global\0diff.external\ndifft\0"), strings(&[&bare[..], &["diff", "--ignore-submodules=dirty", "HEAD"]].concat()));
+        // A merge or a list of other repositories' refs, done as git does without a program.
+        let own = planned(&["log", "--remerge-diff"], "local\0merge.x.driver\nm\0local\0core.alternaterefscommand\nr\0");
+        assert!(own[1].starts_with("core.alternaterefscommand=f()") && own[3] == "merge.x.driver=git merge-file --marker-size=%L %A %O %B", "{own:?}");
         assert_eq!(planned(&["log", "-p"], "local\0diff.a=b.textconv\nx\0"), strings(&["log", "--no-ext-diff", "--no-textconv", "-p"]));
+        // Where the flags go for `reflog`, and the forms that take none.
+        let flags = ["--no-ext-diff", "--no-textconv"];
+        for (args, before, after) in [(&["reflog", "-p"][..], 1, 1), (&["reflog", "show", "-p"], 2, 1), (&["reflog", "list"], 2, 0)] {
+            let expected = [&args[..before], if after > 0 { &flags[..] } else { &[] }, &args[before..]].concat();
+            assert_eq!(planned(args, "local\0diff.a.textconv\nx\0"), strings(&expected));
+        }
+        // Views that can't leave a converter out.
+        for args in [&["range-diff", "a...b"][..], &["status", "-v"], &["status", "-sbv"]] {
+            assert!(matches!(step(args, "local\0diff.a.textconv\nx\0"), Step::Fail(128, _)), "{args:?}");
+            assert!(matches!(step(args, "global\0diff.a.textconv\nx\0"), Step::Run(_)), "{args:?}");
+        }
         for (value, args) in [("diff", &["-c", "diff.submodule=short", "log"][..]), ("log", &["log"])] {
             assert_eq!(planned(&["log"], &format!("global\0diff.submodule\n{value}\0")), strings(args));
         }
@@ -395,10 +491,22 @@ mod tests {
             _ => "global\0alias.v\n-C /v log\0",
         }.into(), String::new()))).unwrap());
         assert!(there.args.contains(&"filter.x.clean=".to_owned()), "{:?}", there.args);
+        // Quotes as git reads them.
+        let quoted = "global\0alias.p\nlog --format='%h \"%s\"' \"a \\\"b\" c\\ d\0";
+        assert_eq!(planned(&["p"], quoted), strings(&["log", "--format=%h \"%s\"", "a \"b", "c d"]));
+        assert_eq!(split("log 'a"), None);
         // A shell alias, and a program named git-absorb.
+        let given = |more: &[&str], args: &[&str]| Plan { env: &[], args: strings(&[&["-c", "help.autocorrect=never"], more, args].concat()) };
         for args in [&["sh", "a"][..], &["absorb"]] {
-            assert_eq!(run(step(args, settings)), Plan { env: &[], args: strings(args) });
+            assert_eq!(run(step(args, settings)), given(&[], args));
         }
+        // The person's wins over the repository's by that name.
+        let both = "global\0alias.st\nstatus -s\0global\0alias.sh\n!x\0local\0alias.st\nlog\0local\0alias.sh\n!y\0";
+        assert!(planned(&["st"], both).ends_with(&strings(&["status", "--ignore-submodules=dirty", "-s"])));
+        assert_eq!(run(step(&["sh"], both)), given(&["-c", "alias.sh=!x"], &["sh"]));
+        // Git has the command itself: the repository's alias doesn't matter.
+        let fsck = plan(&strings(&["fsck"]), |p| Ok((0, if p.args[0] == "--list-cmds=main,others" { "add\nfsck\n" } else { "local\0alias.fsck\nlog\0" }.into(), String::new()))).unwrap();
+        assert_eq!(run(fsck), given(&["-c", "alias.fsck="], &["fsck"]));
         for (name, settings) in [("LG", settings), ("a", "global\0alias.a\na\0")] {
             assert!(matches!(step(&[name], settings), Step::Fail(128, _)), "{name}");
         }
@@ -416,6 +524,15 @@ mod tests {
         assert!(plan("submodule.a.ignore\nnone\0").ends_with(" status --ignore-submodules=dirty"));
         let some = plan("submodule.a.ignore\nall\0submodule.b.path\nb\0submodule.c.ignore\nnone\0");
         assert!(some.ends_with("-c diff.ignoreSubmodules=dirty -c submodule.a.ignore=all -c submodule.b.ignore=dirty -c submodule.c.ignore=dirty status"), "{some}");
+        // A folder's name may end in a line break: no other folder's file is read.
+        for top in ["/r\n\n", "/r\r\n", "/r\u{fffd}\n"] {
+            let args = run(super::plan(&strings(&["status"]), |p| Ok((0, match p.args[0].as_str() {
+                "rev-parse" => top,
+                _ if p.args.contains(&"--file".into()) => panic!("read {:?}", p.args),
+                _ => "local\0submodule.a.url\nu\0",
+            }.into(), String::new()))).unwrap()).args;
+            assert!(args.ends_with(&strings(&["status", "--ignore-submodules=dirty"])), "{args:?}");
+        }
         assert!(plan("submodule.a.ignore\nall\0submodule.b=c.path\nb\0").ends_with("--ignore-submodules=dirty"));
     }
 

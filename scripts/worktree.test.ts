@@ -425,13 +425,78 @@ test("remove leaves out submodules that were never checked out", async () => {
   });
 });
 
-test("remove stops when a list of files or submodules was cut off", async () => {
-  for (const [command, message] of [["ls-files", "too many files"], ["--get-regexp", "too many submodules"]]) {
+for (const [what, settle, stops] of [
+  ["a broken .git folder", async (lib: string) => { await mkdir(join(lib, ".git", "objects"), { recursive: true }); await writeFile(join(lib, ".git", "HEAD"), "broken\n"); }, true],
+  ["an empty .git file", (lib: string) => writeFile(join(lib, ".git"), ""), true],
+  ["an empty file", (lib: string) => writeFile(join(lib, "__init__.py"), ""), true],
+  ["a file named like one of the worktree's", (lib: string) => writeFile(join(lib, "top.txt"), "work"), true],
+  ["the system's own files", async (lib: string) => { await mkdir(join(lib, "src")); await writeFile(join(lib, ".DS_Store"), "x"); await writeFile(join(lib, "src", "Thumbs.db"), "x"); }, false],
+] as const) {
+  test(`remove ${stops ? "stops at" : "accepts"} a submodule folder with only ${what}`, async () => {
     await withLinkedCheckout(async (_main, linked) => {
-      // What exec keeps of a longer list; two bytes per character.
-      const kept = `${"\u00e9".repeat(4 * 1024 * 1024 - 1)}x\0`;
+      await writeFile(join(linked, "top.txt"), "top");
+      fixtureGit(linked, "add", "top.txt");
+      fixtureGit(linked, "update-index", "--add", "--cacheinfo", `160000,${fixtureGit(linked, "rev-parse", "HEAD")},my lib`);
+      record(linked);
+      await mkdir(join(linked, "my lib"));
+      await settle(join(linked, "my lib"));
+      // A status leaves out what's inside submodules.
+      const dialog = removeDialog(linked, { exec: (program, args, options) => execute(program, args.flatMap(a => a === "status" ? [a, "--ignore-submodules=dirty"] : [a]), options) });
+      await dialog.ready;
+      await dialog.enter();
+      expect(dialog.worktree.error).toContain(stops ? "Couldn't check submodule my lib" : "");
+      if (!stops) expect(dialog.worktree.error).toBe("");
+      expect(existsSync(linked)).toBe(stops);
+    });
+  });
+}
+
+// What exec keeps of a longer list; two bytes per character.
+const keptOutput = `${"\u00e9".repeat(4 * 1024 * 1024 - 1)}x\0`;
+
+test("remove handles a checkout with too many files to list", async () => {
+  for (const cutOff of [() => ({ code: 0, stdout: keptOutput, stderr: "" }), () => { throw new Error("hc exec: "); }]) {
+    for (const edited of [false, true]) {
+      await withLinkedCheckout(async (main, linked) => {
+        const library = join(main, "..", "library");
+        fixtureGit(main, "init", "--initial-branch=main", library);
+        await writeFile(join(library, "a.txt"), "one");
+        fixtureGit(library, "add", ".");
+        record(library);
+        fixtureGit(linked, "-c", "protocol.file.allow=always", "submodule", "add", library, "deep/lib");
+        // Git keeps submodules without .gitmodules too.
+        fixtureGit(linked, "rm", "-q", "--cached", ".gitmodules");
+        await rm(join(linked, ".gitmodules"));
+        record(linked);
+        if (edited) await writeFile(join(linked, "deep", "lib", "a.txt"), "two");
+        const dialog = removeDialog(linked, { exec: async (program, args, options) =>
+          args[0] === "ls-files" && args[1] === "-s" && options?.cwd === linked ? cutOff() : execute(program, args.flatMap(a => a === "status" ? [a, "--ignore-submodules=dirty"] : [a]), options) });
+        await dialog.ready;
+        expect(dialog.worktree.error).toBe("");
+        expect(dialog.worktree.dirty).toBe(edited);
+      });
+    }
+  }
+});
+
+test("remove stops when .gitmodules can't be read", async () => {
+  await withLinkedCheckout(async (_main, linked) => {
+    await writeFile(join(linked, ".gitmodules"), "<<<<<<< HEAD\n");
+    fixtureGit(linked, "add", ".");
+    record(linked);
+    const dialog = removeDialog(linked);
+    await dialog.ready;
+    await dialog.enter();
+    expect(dialog.worktree.error).toContain(".gitmodules");
+    expect(existsSync(linked)).toBe(true);
+  });
+});
+
+test("remove stops when a list of folders or submodules was cut off", async () => {
+  for (const [command, message] of [["ls-tree", "too many folders"], ["--get-regexp", "too many submodules"]]) {
+    await withLinkedCheckout(async (_main, linked) => {
       const dialog = removeDialog(linked, {
-        exec: async (program, args, options) => args.includes(command) ? { code: 0, stdout: kept, stderr: "" } : execute(program, args, options),
+        exec: async (program, args, options) => args.includes(command) || (command === "ls-tree" && args[0] === "ls-files") ? { code: 0, stdout: keptOutput, stderr: "" } : execute(program, args, options),
       });
       await dialog.ready;
       await dialog.enter();
