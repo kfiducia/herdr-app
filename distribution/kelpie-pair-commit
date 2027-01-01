@@ -3,4 +3,4 @@
 # a commit on its main branch, on the line below. "unpublished" until that
 # source is public: releases then ship without the helper (with a warning),
 # and Pair a Phone says "kelpie-pair is not bundled in this build".
-unpublished
+333f4995f350fdd7c056b183b71e062cb97bf5a5

@@ -227,10 +227,23 @@ printf 'dev PATH added' >> "$3"''')
         helper.chmod(0o755)
         return {"KELPIE_PAIR_BIN": str(helper)}
 
+    def unpinned_package(self):
+        """scripts/package in a checkout with no kelpie-pair pin: a real pin would
+        fetch and build Kelpie here."""
+        checkout = self.bin / "unpinned"
+        for path in ("Cargo.toml", "LICENSE", "THIRD-PARTY-NOTICES", "scripts/package", "scripts/kelpie-pair"):
+            destination = checkout / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / path, destination)
+        (checkout / "distribution").mkdir(exist_ok=True)
+        (checkout / "distribution/kelpie-pair-commit").write_text("# comment\nunpublished\n")
+        return checkout / "scripts/package"
+
     def test_intel_mac_package_builds_x86_64(self):
+        package = self.unpinned_package()
         for args in ((), ("x86_64-apple-darwin",)):
             with self.subTest(args=args):
-                result = self.run_script("scripts/package", "Darwin", "x86_64", *args, env=self.fake_helper())
+                result = self.run_script(package, "Darwin", "x86_64", *args, env=self.fake_helper())
                 self.assertEqual(result.returncode, 97)
                 self.assertIn("unexpected build", result.stderr)
 
@@ -246,13 +259,14 @@ printf 'dev PATH added' >> "$3"''')
         checkout = self.bin / "checkout"
         for path in [
             "Cargo.toml", "LICENSE", "THIRD-PARTY-NOTICES", "scripts/package",
-            "scripts/kelpie-pair", "distribution/kelpie-pair-commit",
+            "scripts/kelpie-pair",
             "assets/icons/herdr-ui-icon-clean.svg", "assets/icons/Herdr.icns",
             "distribution/uninstall.ps1",
         ]:
             destination = checkout / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / path, destination)
+        (checkout / "distribution/kelpie-pair-commit").write_text("unpublished\n")
         sign = checkout / "scripts/mac-sign"
         sign.write_text("#!/bin/sh\nexit 0\n")
         sign.chmod(0o755)
@@ -302,19 +316,17 @@ printf 'dev PATH added' >> "$3"''')
             notice.write_bytes(original)
 
     def test_supported_packages_still_try_build(self):
+        package = self.unpinned_package()
         for os_name, arch in (("Darwin", "arm64"), ("Darwin", "x86_64"), ("Linux", "x86_64"), ("Linux", "aarch64")):
             with self.subTest(os=os_name, arch=arch):
-                result = self.run_script("scripts/package", os_name, arch, env=self.fake_helper())
+                result = self.run_script(package, os_name, arch, env=self.fake_helper())
                 self.assertEqual(result.returncode, 97)
                 self.assertIn("unexpected build", result.stderr)
                 self.assertNotIn("Intel Macs", result.stderr)
 
     def test_mac_packages_without_a_pin_build_without_kelpie_pair(self):
         """While the pin is unpublished, releases go on without the helper, loudly."""
-        pin = (ROOT / "distribution/kelpie-pair-commit").read_text()
-        if any(len(l.strip()) == 40 for l in pin.splitlines() if not l.startswith("#")):
-            self.skipTest("a commit is pinned")
-        result = self.run_script("scripts/package", "Darwin", "arm64")
+        result = self.run_script(self.unpinned_package(), "Darwin", "arm64")
         self.assertEqual(result.returncode, 97)
         self.assertIn("unexpected build", result.stderr)
         self.assertIn("does NOT carry kelpie-pair", result.stderr)
