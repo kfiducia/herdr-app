@@ -532,6 +532,72 @@ test("remove names files git ignores, and counts new files whatever the settings
   });
 });
 
+// A checked-out submodule at `name`, which git ignores `*.key` in.
+async function addSubmodule(main: string, linked: string, name: string) {
+  const library = join(main, "..", "library");
+  fixtureGit(main, "init", "--initial-branch=main", library);
+  await writeFile(join(library, "a.txt"), "one");
+  await writeFile(join(library, ".gitignore"), "*.key\n");
+  fixtureGit(library, "add", ".");
+  record(library);
+  fixtureGit(linked, "-c", "protocol.file.allow=always", "submodule", "add", library, name);
+  record(linked);
+}
+
+test("remove names files git ignores inside submodules", async () => {
+  for (const edited of [false, true]) {
+    await withLinkedCheckout(async (main, linked) => {
+      await addSubmodule(main, linked, "good");
+      await writeFile(join(linked, "good", "my.key"), "x");
+      if (edited) await writeFile(join(linked, "new.txt"), "x");
+      const dialog = removeDialog(linked);
+      await dialog.ready;
+      expect(dialog.worktree.error).toBe("");
+      expect(dialog.worktree.dirty).toBe(edited);
+      expect(textOf(dialog.worktree.render({}).node)).toContain("such as good/my.key:");
+    });
+  }
+});
+
+test("remove stops once at a file git ignores that came after the dialog opened", async () => {
+  for (const folder of ["", "good"]) {
+    await withLinkedCheckout(async (main, linked) => {
+      await addSubmodule(main, linked, "good");
+      await writeFile(join(linked, ".gitignore"), "*.key\n");
+      fixtureGit(linked, "add", ".gitignore");
+      record(linked);
+      await writeFile(join(linked, "old.key"), "x");
+      const dialog = removeDialog(linked);
+      await dialog.ready;
+      await writeFile(join(linked, folder, "late.key"), "x");
+      await dialog.enter();
+      expect(dialog.worktree.error).toContain("It changed since this opened");
+      expect(textOf(dialog.worktree.render({}).node)).toContain("late.key");
+      expect(existsSync(linked)).toBe(true);
+      await dialog.enter();
+      expect(dialog.worktree.error).toBe("");
+      expect(existsSync(linked)).toBe(false);
+    });
+  }
+});
+
+test("remove stops at a submodule whose settings name another folder", async () => {
+  await withLinkedCheckout(async (main, linked) => {
+    await addSubmodule(main, linked, "good");
+    const other = join(main, "..", "other");
+    await mkdir(other);
+    for (const file of ["a.txt", ".gitignore"]) await writeFile(join(other, file), await readFile(join(linked, "good", file)));
+    fixtureGit(join(linked, "good"), "config", "core.worktree", other);
+    await writeFile(join(linked, "good", "a.txt"), "two");
+    const exec: typeof execute = (command, args, options) => execute(command, args.flatMap(a => a === "status" ? [a, "--ignore-submodules=dirty"] : [a]), options);
+    const dialog = removeDialog(linked, { exec });
+    await dialog.ready;
+    await dialog.enter();
+    expect(dialog.worktree.error).toContain("Couldn't check submodule good");
+    expect(existsSync(linked)).toBe(true);
+  });
+});
+
 test("remove stops when .gitmodules can't be read", async () => {
   await withLinkedCheckout(async (_main, linked) => {
     await writeFile(join(linked, ".gitmodules"), "<<<<<<< HEAD\n");

@@ -126,12 +126,13 @@ async function submodules(top, on) {
   return { mods, unpushed };
 }
 
-// The paths of a checkout's submodules, for one with nothing staged.
-async function submodulePaths(top, on) {
+// The paths of a checkout's submodules. With changes, some may not be in the
+// last commit.
+async function submodulePaths(top, on, changed) {
   const paths = (list) => list.out.split("\0").filter((e) => e.startsWith("160000 ")).map((e) => e.slice(e.indexOf("\t") + 1));
   // The folders and submodules of the last commit: far shorter than every file.
   // Another machine's answer is an error when it's too long.
-  const tree = await git(top, ["ls-tree", "-r", "-d", "-z", "HEAD"], on).catch(() => null);
+  const tree = changed ? null : await git(top, ["ls-tree", "-r", "-d", "-z", "HEAD"], on).catch(() => null);
   if (tree?.ok && !tree.cut) return paths(tree);
   // No commit yet, or a partial clone without some of the folders.
   const index = await git(top, ["ls-files", "-s", "-z"], on);
@@ -151,37 +152,49 @@ async function holds(top, name, on) {
   return found.ok ? found.out && "It has files." : found.err || "Its folder can't be read.";
 }
 
-// Files git ignores, which go with the worktree: the first few names, files
-// before folders. null: git couldn't say.
-async function ignoredFiles(top, on) {
-  const list = await git(top, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], on).catch(() => null);
-  if (!list?.ok) return null;
-  const names = list.out.split("\0").filter((f) => f && !/(^|\/)\.DS_Store$/.test(f));
-  return [...names.filter((f) => !f.endsWith("/")), ...names.filter((f) => f.endsWith("/"))];
-}
+// Files git ignores go with the worktree: the first few names, files before
+// folders. null: git couldn't say.
 const ignoredNote = (names) => names === null
   ? "It may have files Git ignores: they will be deleted."
-  : `It has files Git ignores, such as ${names.slice(0, 3).join(", ")}: they will be deleted.`;
+  : `It has files Git ignores, such as ${[...names].sort((a, b) => a.endsWith("/") - b.endsWith("/")).slice(0, 3).join(", ")}: they will be deleted.`;
 
-// Uncommitted work in a checkout or its submodules (nested ones too). Herdr's
+// What removing a checkout deletes, in it and its submodules (nested ones
+// too): whether there's uncommitted work, and the paths git ignores. Herdr's
 // git leaves submodule contents out of a status, so each is asked itself. One
-// that can't be checked is an error: removing the worktree would delete it.
-async function uncommitted(top, on) {
-  const status = await git(top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"], on);
+// that can't be checked is an error, unless a warning is due anyway.
+async function contents(top, on, prefix = "", found = { dirty: false, ignored: [] }) {
+  const [status, ignored] = await Promise.all([
+    git(top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"], on),
+    git(top, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], on).catch(() => null),
+  ]);
   if (!status.ok) throw new Error(status.err || "git status failed.");
-  if (status.out) return true;
-  for (const name of await submodulePaths(top, on)) {
-    const path = `${top}/${name}`;
-    const own = await git(top, ["-C", path, "rev-parse", "--show-prefix"], on);
-    if (own.ok && !own.out) {
-      if (await uncommitted(path, on)) return true;
-      continue;
-    }
-    // One never checked out is an empty folder, or none.
-    const why = name.includes("\ufffd") ? "Its name isn't text." : await holds(top, name, on);
-    if (why) throw new Error(`Couldn't check submodule ${name} for changes. ${own.err || why}`);
+  found.dirty ||= Boolean(status.out);
+  if (!ignored?.ok) found.ignored = null;
+  else found.ignored?.push(...ignored.out.split("\0").filter((f) => f && !/(^|\/)\.DS_Store$/.test(f)).map((f) => prefix + f));
+  let names;
+  try { names = await submodulePaths(top, on, Boolean(status.out)); } catch (error) {
+    if (!found.dirty) throw error;
+    found.ignored = null;
+    return found;
   }
-  return false;
+  for (const name of names) {
+    const path = `${top}/${name}`;
+    // Nothing more is printed at the top of a checkout that is in this folder.
+    const own = await git(top, ["-C", path, "rev-parse", "--is-inside-work-tree", "--show-prefix"], on);
+    try {
+      if (own.ok && own.out === "true") {
+        await contents(path, on, `${prefix}${name}/`, found);
+        continue;
+      }
+      // One never checked out is an empty folder, or none.
+      const why = name.includes("\ufffd") ? "Its name isn't text." : await holds(top, name, on);
+      if (why) throw new Error(`Couldn't check submodule ${name} for changes. ${own.err || why}`);
+    } catch (error) {
+      if (!found.dirty) throw error;
+      found.ignored = null;
+    }
+  }
+  return found;
 }
 
 // The repo a folder belongs to: its main checkout and name, and whether
@@ -239,8 +252,7 @@ export default class Worktree extends View {
         // The repo is set last: Enter does nothing until the warnings it consents to are known.
         const repo = await repoOf(this.folder, this.on);
         if (repo && props().action === "remove") {
-          this.dirty = await uncommitted(repo.top, this.on);
-          if (repo.linked) this.ignored = await ignoredFiles(repo.top, this.on);
+          ({ dirty: this.dirty, ignored: this.ignored } = await contents(repo.top, this.on));
           this.unpushed = (await submodules(repo.top, this.on)).unpushed;
         }
         if (repo && this.opening) this.list = await checkouts(repo, this.on);
@@ -312,12 +324,14 @@ export default class Worktree extends View {
 
   async remove(cx) {
     const s = this.space();
-    const dirty = await uncommitted(this.repo.top, this.on);
+    const { dirty, ignored } = await contents(this.repo.top, this.on);
     // git refuses a worktree with submodules unless forced, because their
     // history goes with it. The popup already showed what's at risk; only
     // risk that appeared since it opened gets one more warning.
     const { mods, unpushed } = await submodules(this.repo.top, this.on);
-    const changed = (dirty && !this.dirty) || unpushed.some((name) => !this.unpushed.includes(name));
+    const changed = (dirty && !this.dirty) || unpushed.some((name) => !this.unpushed.includes(name))
+      || (this.ignored !== null && (ignored === null || ignored.some((name) => !this.ignored.includes(name))));
+    this.ignored = ignored;
     this.dirty ||= dirty;
     this.unpushed = [...new Set([...this.unpushed, ...unpushed])];
     if (changed) return "It changed since this opened. Enter again removes it anyway.";
@@ -455,7 +469,7 @@ export default class Worktree extends View {
       .child(div().font_semibold().text_color(t.foreground).child(title))
       .when(r !== null || !this.error, (el) => el.child(div().text_color(t.muted).child(detail)))
       .when(remove && this.dirty, (el) => el.child(div().text_color(t.blocked).child("It has uncommitted changes: they will be lost.")))
-      .when(remove && this.ignored?.length !== 0, (el) => el.child(div().text_color(t.blocked).child(ignoredNote(this.ignored))))
+      .when(remove && r?.linked && this.ignored?.length !== 0, (el) => el.child(div().text_color(t.blocked).child(ignoredNote(this.ignored))))
       .when(remove && this.unpushed.length > 0, (el) => el.child(div().text_color(t.blocked).child(`Submodule ${this.unpushed.join(", ")} has commits that aren't pushed anywhere: they will be lost.`)))
       .when(!remove && !blocked, (el) =>
         el.child(
