@@ -1,0 +1,64 @@
+Kelpie
+Copyright 2026 Kyle Fiducia
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+It includes or derives from the third-party work listed below, each under its
+own licence.
+
+libcrux (Sources/CLibcrux/libcrux_internal.h)
+  Copyright (c) 2024 Cryspen. MIT License; the full text is at the top of
+  that file. Copied unmodified from OpenSSH portable; see
+  Sources/CLibcrux/NOTICE for the exact source and checksum.
+
+ML-DSA-44 entry points (Sources/CLibcrux/mldsa44.c)
+  Follows OpenSSH's libcrux-mlkem-mldsa.c, Copyright (c) 2026 Damien Miller <djm@mindrot.org>,
+  under the ISC licence:
+
+    Permission to use, copy, modify, and distribute this software for any
+    purpose with or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+    MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+JetBrains Mono (App/Resources/Fonts/JetBrainsMono-Variable.ttf)
+  Copyright 2020 The JetBrains Mono Project Authors. SIL Open Font License,
+  Version 1.1; see App/Resources/Fonts/OFL-JetBrainsMono.txt.
+
+Symbols Nerd Font (App/Resources/Fonts/SymbolsNerdFont-Regular.ttf)
+  Copyright (c) 2014 Ryan L McIntyre. MIT License; see
+  App/Resources/Fonts/LICENSE-SymbolsNerdFont.txt.
+
+Program icons (App/Resources/Assets.xcassets/Programs)
+  Copied from Herdr's shipped icons (defaults/icons in herdr-app), with only
+  their sizing and colour attributes simplified for the asset catalog; the
+  program table in Sources/HerdrKit/ProgramTable.swift mirrors Herdr's
+  defaults/programs.json. Brands and their marks remain their owners'
+  trademarks; these licences grant no trademark rights.
+  - Brand icons: Simple Icons (https://simpleicons.org), CC0 1.0 Universal.
+  - Glyphs (agent, shell, program, nano, less, lazygit, htop, ssh, rg, make):
+    Lucide (https://lucide.dev), ISC License, with icons derived from Feather
+    under the MIT License; see App/Resources/Licenses/LICENSE-Lucide.txt.
+  - Agent icons (claude, codex, opencode, cursor, copilot, amp, grok,
+    dsh-tui, goose, antigravity, kimi, hermes, qoder, muse, command-code):
+    LobeHub icons (https://github.com/lobehub/lobe-icons), MIT License; see
+    App/Resources/Licenses/LICENSE-LobeHub.txt.
+  - omp: redrawn from the oh-my-pi project's mark
+    (https://github.com/can1357/oh-my-pi), MIT License; see
+    App/Resources/Licenses/LICENSE-oh-my-pi.txt.
+  - pi: a one-colour redraw of pi's own mark (the 4x4 logo in
+    https://github.com/earendil-works/pi, apps/p2/src/web/PiLogo.tsx), MIT
+    License, Copyright (c) 2026 Earendil Inc.; see
+    App/Resources/Licenses/LICENSE-pi.txt.
+  Not included, as Herdr ships them without a licence of their own: the
+  icons for PiG, Kiro, Mastra Code, Prime and Crush. Their tiles show the
+  program's initial instead.
+
+Swift package dependencies (SwiftTerm, swift-nio-ssh and others in
+Package.swift / project.yml) and the relay's npm dependencies are fetched at
+build time, not included here; each carries its own licence.

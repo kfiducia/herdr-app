@@ -92,10 +92,22 @@ struct Ask {
 
 /// An agent that asked for you with `herdr-ask` and still stands by it: on that turn and not at
 /// work again. The phone's Live Activity counts it as needing you too (`push::counts`).
+/// A terminal with no status (a plain shell) never counts: its turn never moves, so the ask
+/// would never end. Fleet likewise looks for asks only on agents, which have a status.
 pub(crate) fn asking(t: &Value) -> bool {
     let word = status_word(t.get("status").unwrap_or(&Value::Null)).as_str();
     let turn = t.get("turn").and_then(Value::as_u64).unwrap_or(0);
-    word != Some("working") && ask(t.get("labels").unwrap_or(&Value::Null), turn).is_some()
+    word.is_some_and(|w| w != "working") && ask(t.get("labels").unwrap_or(&Value::Null), turn).is_some()
+}
+
+/// What the agent asked, while it stands by it (`asking`): the push carries it, so the phone's
+/// widgets keep the agent as needing you though its word is "done".
+pub(crate) fn standing_ask(t: &Value) -> Option<String> {
+    if !asking(t) {
+        return None;
+    }
+    let turn = t.get("turn").and_then(Value::as_u64).unwrap_or(0);
+    ask(t.get("labels").unwrap_or(&Value::Null), turn).map(|a| a.text)
 }
 
 /// `fleet.ask=<turn>|<epoch ms>|<kind>|<text>` while the terminal is still on that turn
@@ -394,6 +406,17 @@ mod tests {
     }
 
     #[test]
+    fn a_standing_ask_gives_its_text_for_the_push() {
+        let at = |status: &str, turn: u64, ask: &str| {
+            json!({ "address": "t1", "state": "live", "status": { "state": status }, "turn": turn, "labels": { "fleet.ask": ask } })
+        };
+        assert_eq!(standing_ask(&at("done", 3, "3|1|decide|Run it on a | b?")).as_deref(), Some("Run it on a | b?"));
+        assert_eq!(standing_ask(&at("done", 4, "3|1|decide|hi")), None, "the turn moved: answered");
+        assert_eq!(standing_ask(&at("working", 3, "3|1|decide|hi")), None, "at work again");
+        assert_eq!(standing_ask(&json!({ "address": "t1", "status": { "state": "done" }, "turn": 3 })), None);
+    }
+
+    #[test]
     fn blocked_and_asking_agents_need_you_oldest_first() {
         let g = glance(&list(json!([
             { "address": "t1", "state": "live", "turn": 3, "status": { "state": "blocked", "msg": "Allow Bash?" }, "status_ms": 200, "title": "Fix the build" },
@@ -416,6 +439,15 @@ mod tests {
         ])));
         assert!(g.needs_you.is_empty());
         assert_eq!(g.working, 1);
+    }
+
+    #[test]
+    fn an_ask_on_a_terminal_with_no_status_does_not_need_you() {
+        // A plain shell: it never reports, stays on turn 0, so the ask would never end.
+        let shell = json!({ "address": "t1", "state": "live", "status": null, "reported": false, "turn": 0, "labels": { "fleet.ask": "0|100|action|Run it" } });
+        assert_eq!(standing_ask(&shell), None);
+        let g = glance(&list(json!([shell])));
+        assert_eq!(summary(&g), "No agents need you");
     }
 
     #[test]

@@ -1,5 +1,35 @@
 # Herdr
 
+> **This is a personal fork** of [herdrdev/herdr-app](https://github.com/herdrdev/herdr-app), built
+> for my own Macs. It isn't supported for anyone else, and changes worth sharing go upstream.
+> Everything below "Differences from upstream" is upstream's README, and its install commands
+> install the official app.
+
+## Differences from upstream
+
+The point of this fork is working hand in hand with [Kelpie](https://github.com/kfiducia/kelpie),
+my iPhone and iPad app:
+
+- **Push to the phone** when nobody is at any Mac: the agent's question with OK / Deny / Open, and
+  its final answer. The alert's text is encrypted to the phone's own key, so Apple and the relay
+  can't read it.
+- **A Live Activity** on the phone with how many agents need you, are working, or are done.
+- **The Macs and the phone know which one you're using**, so only that one rings, and a phone that
+  has a terminal open keeps the Macs quiet about it.
+
+Also on the Mac:
+
+- Menu bar status and a Dock count of agents that need you; macOS notifications that link back to
+  the terminal; per-terminal mute and optional quiet hours.
+- Remote terminals that feel local: local echo, and off-screen remote panes that stop using the link.
+- Panes on another machine inside a space, several windows, moving tabs between spaces, and undo
+  for closing a pane, tab or space.
+- Signed, notarized releases that update themselves from this fork.
+
+The full list, how the pieces fit, and what's meant to go upstream: [FORK.md](FORK.md).
+
+---
+
 Herdr is a desktop app for terminals and coding agents. Keep work in spaces, see which agents need you, and leave terminals running when you close the window.
 
 ## Install
@@ -36,6 +66,9 @@ Herdr appears in the Start menu. The installer adds `%LOCALAPPDATA%\Programs\her
 The shell and PowerShell installers download and run code. Read the [shell installer](distribution/install.sh) or [PowerShell installer](distribution/install.ps1) first if you prefer.
 They also install [herdr-core](https://github.com/herdrdev/herdr-core) if it is missing.
 The app can help install or update a core it cannot use.
+
+On Windows, uninstall Herdr from **Settings → Apps → Installed apps**.
+Your settings, mods, and herdr-core are kept (to remove herdr-core too, close your terminals and delete `%LOCALAPPDATA%\Programs\herdr-core`).
 
 ## Find your work
 

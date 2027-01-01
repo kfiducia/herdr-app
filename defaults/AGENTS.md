@@ -349,12 +349,10 @@ Properties any node can have:
   handle Ctrl-clicks (Cmd-clicks on macOS) in terminals, in order. Clone a
   shipped layout before adding link handlers.
 - Root only: `"toast": "my-toast"` chooses the mod that shows notifications
-  (Herdr's own and every `notify()`), in place of the shipped `toast`; an
-  unknown mod logs a warning and falls back to `toast`. It gets the same
-  `props()`: `{title, body, level, icon, action, timeout, overlay}` (`timeout`
-  is optional). A mod that hands them to the system instead
-  (`exec("notify-send", ...)`) closes itself at once
-  with `closeOverlay(props().overlay)`.
+  in In-app mode, including Herdr's own alerts and every `notify()` call.
+  An unknown mod logs a warning and falls back to the shipped `toast`.
+  The mod gets `props()` with `{title, body, level, icon, action, timeout, overlay}`
+  (`timeout` is optional).
 - Colors are theme names (`border`, `accent`, `surface`, ...) or `#rrggbb[aa]`.
 
 A personal terminal menu replaces the whole menu; it doesn't merge items.
@@ -620,9 +618,10 @@ The tab block says how each pane of the shown tab is wrapped:
 
 A floating block sits over its node, `edge` (`top`, `right`, `bottom`,
 `left`) and `align` along it (`start`, `center`, `end`), 12 px in. It sizes
-to its content (render nothing to hide it). People drag it anywhere; on
-release it springs to the nearest edge and third, and Herdr saves the new
-spot. Clicks and hovers on it never reach what's underneath.
+to its content (render nothing to hide it). Drag it anywhere except on
+selectable text and inputs. Let those handle their own drags by letting
+mouse-down propagate. On release the block springs to the nearest edge
+and third, and Herdr saves the new spot. Clicks and hovers on it never reach what's underneath.
 
 `peek` (side edges only) makes it a drawer: only that many px next to the
 edge show until it's hovered, then the rest slides out; it slides back a
@@ -735,6 +734,9 @@ shortcuts must then be added by hand.
 - Sections: `global`, `layout:<name>` (while `layouts/<name>.json` shows),
   `terminal` (a terminal has focus), `mod:<name>`. The more specific section
   wins: `layout:terminals` over `global`, `terminal` over both.
+  Keys bound to `terminal.copy` and `terminal.paste` in `terminal` also copy
+  and paste in text fields and copy selected mod text unless a `global`,
+  `layout:` or `mod:` binding uses the same key.
 - An action is a command (`name`, or `name:value`: the value fills the
   command's first argument), `send:<text>` (types into the terminal),
   `<mod>.<command>` (delivered to that mod's `nextCommand()`), or `terminal`
@@ -808,7 +810,9 @@ The main ones:
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
-- New spaces and tabs are shown at once. `focus: false` on `space.new` or
+- New spaces and tabs are shown at once, unless the person moved to another
+  space, tab, or pane while the launch started (use the returned ids rather than
+  assuming focus). `focus: false` on `space.new` or
   `tab.new` keeps the shown space and the target space's selected tab (with no
   space shown, the new space is shown), for work the person looks at later;
   such tabs go last in their space, in the order made. `focus` is a boolean.
@@ -912,9 +916,10 @@ The main ones:
   a toast drawn by the layout's notification mod (the same props as `notify()`),
   the attention sound (`sound`: `"done"` or `"blocked"`; by default `"blocked"` for
   level `error`/`warning`, else `"done"`; `false` for none; silent when settings
-  turn sounds off, in quiet hours and on a Mac not used last, see `sounds`) and, while Herdr is behind other apps and
-  someone is at this computer, a system notification (`system: false`: the toast
-  only). `level`: `info` (default), `success`, `warning`, `error`; `timeout` in ms;
+  turn sounds off, in quiet hours and on a Mac not used last, see `sounds`) and, while Herdr is behind other apps,
+  a system notification on the Mac used last (`system: false`: the toast only; see
+  `notifications`). With `notifications: "system"` it goes to the system's notifications
+  instead of a toast on that Mac (`system: false` keeps it a toast). `level`: `info` (default), `success`, `warning`, `error`; `timeout` in ms;
   `action: {name, args}` runs when the toast or system notification is clicked
   (checked like any command), e.g. `{"name": "agent.focus", "args": {"terminal": "t7"}}`
   to go to an agent. It replies `{overlay}`, the toast's id for `overlay.close`.
@@ -922,6 +927,16 @@ The main ones:
   When nobody is at any Mac, it is also pushed to Herdr mobile phones (`system: false`
   doesn't), unless `action.args.terminal` names a muted terminal (or one whose labels
   can't be read). On the desktop it shows either way: muting silences only automatic alerts.
+- Phones (Settings > Alerts > Phones): every phone that gets alerts from this Mac, read from
+  `phones-status.json` here (rewritten by Herdr; `phones[]` with `id`, `name`, `route`
+  `relay|direct|none`, `registered_ms`, `ok_ms`, `error` `refused|failed|no_route` or null,
+  `alerts`, `status` `getting|paused|cant_reach`; `removed[]`; `notice` when `phones.json` can't be
+  read, `command_error` when a command below failed). This Mac's choices live in `phones.json`
+  (`off`, `off_keys` key hash to device id, `removed`; a copy that can't be read sends by the last good one, or nothing);
+  change them with `push.phone_alerts {phone, on}`, `push.phone_test {phone}` (once per 5 s per phone),
+  `push.phone_remove {phone}` (stops alerts only: the phone can still connect, and its relay token
+  isn't revoked; remove its key from `~/.ssh/authorized_keys` to revoke it), `push.phone_allow {phone}`,
+  and `push.phones_refresh`. Each phone reads its status from the core document `herdr-app-push-status`.
 - Links: `herdr://terminal/<address>` (`open 'herdr://terminal/m2air/t2g'` on macOS;
   a bare `t2g` is this computer's, and `/` may be written `%2F`) brings Herdr forward
   and shows that terminal as `agent.focus` does, starting Herdr if needed;
@@ -932,7 +947,7 @@ The main ones:
   (personal tree edits; on shipped layouts only click/look fields change),
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
-- App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
+- App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}` (open or raise the movable Settings window and optionally select a section)
   (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
   `app.check_updates` (check on demand, including when automatic checks are off), `app.download_update` (stage a release reported by `updates().app.available`), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
@@ -940,21 +955,33 @@ The main ones:
   `app.update` (restart into a downloaded update),
   `app.restart` (save layout documents and restart without requiring an update;
   terminals keep running).
-  Add machine lists all named ssh-config hosts in a scrollable list. Machines
+  `app.pair_phone` (macOS only; Herdr > Pair a Phone…) opens a window that runs the
+  `kelpie-pair` inside Herdr.app and shows its QR code for Kelpie on a phone to scan; the
+  person then types the code the phone shows, and only then are its keys added to
+  `~/.ssh/authorized_keys` (Revoke takes them off again). Only the person answers in it: an
+  agent can open it when asked, never pair. A build without the helper says so.
+  Add a machine opens Your herd by default. Sign in to start a herd, paste an
+  invite to join one, or create a one-time QR and join command for another
+  device. Closing an open invite cancels its code. The Over SSH tab lists all
+  named ssh-config hosts in a scrollable list. Machines
   that need a password, a new host key or herdr-core installed show what to run
   in your own terminal; the picker updates once it is added. Other machines are
-  added quietly. Update remote cores older than 0.1.13 from Settings → Machines so children started there end with their parent by default.
+  added quietly. Update remote cores older than 0.1.13 from Settings → Your herd so children started there end with their parent by default.
   If a Linux server reports that programs stop at logout, its
   added card warns that agents stop when you disconnect and offers the administrator's
   `sudo loginctl enable-linger -- <user>` command with Copy. A warning mark in
-  Settings > Machines and the sidebar opens that card; it clears automatically
+  Settings > Your herd and the sidebar opens that card; it clears automatically
   after the administrator enables lingering. Older cores show no warning.
   Login guidance includes Copy. A machine that needs a login shows
-  `hc machine login <name>` with Copy in Settings > Machines, its sidebar group,
+  `hc machine login <name>` with Copy in Settings > Your herd, its sidebar group,
   the welcome screen and the failed New space toast. If a remote machine was rebuilt
   or replaced and a different core answers there, its sidebar offers Connect:
   explicitly forget the old identity and pair again with the same name and target.
   Other unreachable machines don't offer this.
+  Settings > Your herd keeps the section id "machines". It shows herd status,
+  machines, and outbound-only members under Other devices. Those devices stay
+  out of the sidebar and machine pickers. When an SSH entry shadows a herd
+  member, Switch to herd removes only the SSH entry.
 - Window: `window.minimize`, `window.maximize` (or back), `window.close`.
 - More windows: `window.new` (Cmd-Shift-N on macOS) opens another window showing
   one space: `{space}` for an existing one, else a new space (`name`,
@@ -1002,26 +1029,38 @@ What's about the user, never a look:
   (0.5 to 3; the zoom keys change it). Write sizes as designed at zoom 1.
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
   When an agent needs the person, or finishes while they aren't looking at
-  it, Herdr plays a sound and (unless they're looking) posts a toast that
-  goes there when clicked. `done` / `blocked` replace the bundled MP3s
+  it, Herdr plays a sound and (unless they're looking) posts a notification
+  that goes there when clicked. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
   including the Play buttons in Settings > Alerts.
   With several Macs connected, these two sounds play on the one whose keyboard
   or mouse was used last, among those with sounds on and outside quiet hours
   (for up to a minute after you move to another Mac, both can ring). With a
   phone registered, none rings once every Mac has sat idle 10 minutes: the
-  phone gets the push then. Toasts still show everywhere, and mods'
+  phone gets the push then. Notifications still show everywhere, and mods'
   `playSound` isn't affected. Linux and Windows can't tell input time, so they
   always ring and never quiet another computer.
   `quiet`: `{ "enabled": true, "from": "22:00", "to": "09:00" }` (local
   time, wrapping past midnight; off by default) silences every sound in that
-  window, Herdr's and mods' `playSound`, while toasts still show. Settings >
+  window, Herdr's and mods' `playSound`, while notifications still show. Settings >
   Alerts has the switch. `playSound(sound, { always: true })` plays anyway
   (a sound the person asked to hear). macOS and Linux; not yet on Windows.
+- `notifications`: where app and agent notifications (Herdr's alerts, `notify()`,
+  `notification.show`) go. `"in_app"` (default) shows them as toasts; one that asks
+  for it (an agent that needs you, `notification.show`) is also posted to the
+  system's notifications while no Herdr window is in front. `"system"` sends every
+  one to the system's notifications instead (`notification.show {system: false}`
+  stays a toast). Either way only the Mac the person used last posts there (after
+  every other Mac running Herdr, whatever their sounds and however long ago), so
+  exactly one Mac has it even while they're away; the others show the toast in the
+  corner. Linux and Windows can't tell input time, so they always post. An alert is posted there
+  once, under its agent: a newer one about that agent replaces it, and going to
+  the agent takes it down. Phone pushes don't depend on it. Change this live in
+  Settings > Alerts.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
-- `wsl`: Windows only. Choose the distro for **This computer** in Settings → Machines,
+- `wsl`: Windows only. Choose the distro for **This computer** in Settings → Your herd,
   then Restart (or run `app.restart`). The app and `appHome()` stay on Windows.
   Setup can install `hc` in the distro or continue without WSL. Herdr keeps the
   distro running after the window closes and releases it when you switch environments.
@@ -1205,6 +1244,19 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   again after a popup over it closes. Leave with `run("pane.go", {direction})`.
   Without this opt-in, navigation and clicks stay unchanged.
 
+- A local Git project can share views in `.herdr/mods/<name>/main.js` in its
+  main checkout. All its worktrees use that copy. Git submodules do not
+  offer project mods. Herdr asks before copying
+  them into app-home `mods/.projects/` and again when the files change.
+  Edit the project source and leave the installed copies and
+  `project-mods.json` to Herdr. No links, link handlers, layouts or settings.
+  The focused terminal determines which project entries appear in the
+  palette. Unless an entry opens the view, Herdr adds “Open <name>”.
+  Floating views hide outside the project
+  and return with their state. Saved tabs reopen like other mod tabs.
+  Herdr drops notifications from project mods while you’re in another project.
+  Project mods open as windows by default. The fallback entry becomes
+  “Close <name>” while the window is open. Explicit popups and dialogs close on an outside click.
 - `"palette"` in `mod.json` adds entries each time the command palette opens.
   For example, `"palette": [{ "title": "TUI sessions", "command": "mod.open", "args": { "name": "tui-sessions" }, "words": "agents" }]`.
   Use an app command with its required arguments in `args`, or this mod's own
@@ -1248,6 +1300,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   default sidebar nests worktree spaces under their repo's and shows each
   space's repo, branch, ahead/behind and uncommitted changes). Shipped mods
   are Herdr's; duplicate with `mod.clone` before editing.
+
+Go to (`picker`) finds tabs by space, tab, program, pane, terminal and sub-agent names or titles. Words can match in any order.
 
 ### Terminal link handlers
 
@@ -1376,8 +1430,11 @@ Rules:
   an icon once every 900 ms: a ring spinner, e.g.
   `mods/workspace-chrome/spinner.svg`), or `.loop("opacity", { from:
   0.4, to: 1, period: 1200 })` (also width, height, left, top), and
-  `.transition(...)` for changes: they run without your script and stop
-  when not shown. Timers are for data (a clock, a fetch), and only as often
+  `.transition(...)` for changes. These animations run without your script
+  and stop when hidden. An SVG spin or an opacity loop on a plain SVG can
+  reuse the window's rendered scene. Other loops and active transitions can
+  rebuild the native view every frame, so keep those animated views small.
+  Timers are for data (a clock, a fetch), and only as often
   as what they show changes. Mod timers keep running while the window is
   hidden. To pause a stream or poll, check `window()?.visible` in the timer
   and stop when it turns false. Read it in `render` and restart when true.
@@ -1508,11 +1565,12 @@ All of it is in `herdr.d.ts`. In short:
   returns an id; the mod gets `props().overlay` and closes itself with
   `closeOverlay(id)`; Esc closes the top dialog or popup. `frame: "none"`
   drops Herdr's border, corners and shadow so the mod draws its own.
-  `notify({ title, body, level, icon, timeout })` posts a notification, drawn
-  by the layout-chosen mod (default: `toast`).
+  `notify({ title, body, level, icon, timeout })` posts a notification using the
+  delivery selected in Settings > Alerts. In-app delivery uses the layout's toast mod.
 - Windows (`kind: "window"`): stay open until closed, over the layout and
-  under dialogs; a press the mod doesn't stop drags it (stop it on your
-  controls, like a title bar's buttons), it stays where dropped, and the one
+  under dialogs. Drag a window to move it. Selectable text and inputs handle
+  their own drags, so let mouse-down propagate there. Stop it on controls
+  like title bar buttons. The window stays where dropped, and the one
   pressed last is on top. Sized by content unless `width`/`height`; at `at`
   or centered. `key: "name"` remembers its spot (opening that key again
   replaces it); `keep: true` with a key reopens it on the next start. A
@@ -1563,13 +1621,27 @@ All of it is in `herdr.d.ts`. In short:
 - Menu bar status (macOS): while Herdr runs, its menu bar item is the ram from the app icon
   followed by each count that isn't 0, in the phone's Live Activity colours: agents that need you
   in orange (blocked, or asking with a `fleet.ask` label on their current turn; muted ones
-  never), working in blue, finished turns nobody has looked at in green. All quiet, the ram shows
+  never; an ask on a terminal with no status, such as a plain shell, doesn't count),
+  working in blue, finished turns nobody has looked at in green. All quiet, the ram shows
   alone, dimmed. Its menu lists the agents that need you, then the finished ones; choosing one
   brings Herdr forward on that agent (`agent.focus`). It counts what this window's event feed
   sees. While the core is away the ram is dimmed with a dash and the menu says "Reconnecting".
-- `notify({ ..., action: { name, args } })`: the toast runs the command when clicked.
+- System notifications: `systemNotify({ tag, title, body })` posts a native notification
+  (Notification Center on macOS) as Herdr. A newer one from this mod with the same `tag`
+  replaces the older one; other mods' tags never clash with yours. `withdrawSystemNotification(tag)`
+  takes it down. `nextSystemNotificationClick()` resolves with `{ tag }` when the person clicks
+  one this mod posted, after Herdr comes forward (one copy gets each click: the one that
+  started listening last); the mod decides what a click does
+  (e.g. `run("agent.focus", { terminal })`). If the OS launches Herdr from a notification,
+  the click waits until a copy of the mod calls `nextSystemNotificationClick()`.
+  Check `window().active` if a mod's notification should only show while the person is away.
+  On macOS, run Herdr from an app bundle and use Send a test notification in Settings > Alerts
+  (`app.test_notification`) to request permission the first time.
+- `notify({ ..., action: { name, args } })` posts one as `notifications` in settings.json
+  delivers it (a toast, or the system's notifications) and runs the command when clicked.
+  A click on a system notification from an earlier run of Herdr only brings Herdr forward.
 - This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod
-  sees it; setting re-renders all), `nextCommand()` (key commands for this
+  sees it; setting re-renders the copies that read that key), `nextCommand()` (key commands for this
   mod: `cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); …; cx.notify(); } })`).
 
 Mods are trusted code: commands and network access (including `fetch`) are unrestricted.

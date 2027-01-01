@@ -61,7 +61,8 @@ jobs:
           # linux-x86_64 (ubuntu-22.04, which also runs the docs, Bun and packaging
           # checks below) and windows-x86_64 (windows-2022); put them back before
           # proposing changes upstream (yak HEB6).
-          - { platform: macos-aarch64, runner: macos-15 }
+          # macos-latest: jobs asking for macos-15 went without a runner for days (2026-12).
+          - { platform: macos-aarch64, runner: macos-latest }
     # Fork: main pushes and PRs from this repo's own branches run on the self-hosted Mac named by the
     # repo variable MAC_RUNNER when it is set; other PRs stay on GitHub's. This is routing, not a
     # guard (a PR's run uses its own copy of this file): the repo settings (collaborator-only PRs,
@@ -158,6 +159,12 @@ jobs:
             --config 'profile.dev.package."*".opt-level=0' \
             --config 'profile.dev.package.herdr-shell.opt-level=0' \
             "${only[@]}" "${threads[@]}"
+      - name: Test Windows installer and uninstaller
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          ./scripts/test-install-windows.ps1
+          ./scripts/test-uninstall-windows.ps1
       # Windows runners lack an interactive desktop. Linux uses headless Vulkan
       # in the suite above; macOS exercises the native window renderer here.
       # Needs a desktop session: the self-hosted runner is a background service without one.

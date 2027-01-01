@@ -1,8 +1,6 @@
-import { test, expect } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { test, expect, mock } from "bun:test";
 
 // What a click in the Settings window writes to settings.json, without a window or a core.
-const source = await readFile(new URL("../defaults/frame/settings/main.js", import.meta.url), "utf8");
 // settings.json as the mod sees it through readTextFile / writeTextFile.
 const disk: {
   raw: string | null;
@@ -86,21 +84,30 @@ function activeLayout(tree: Rendered, name: string) {
 
 let record = false;
 let platform = "linux";
+let herdEnabled = true;
+const overlayChanges: unknown[][] = [];
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 const commands: string[] = [];
+const commandArgs: [string, unknown][] = [];
 let otherLayouts: Record<string, { title?: string }> = {};
 const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
-const values: Record<string, any> = {
-  View: class {},
-  div: makeElement,
-  h_flex: makeElement,
-  v_flex: makeElement,
-  svg: makeElement,
-  Popup: { new: makeElement },
+let herdHc: ((args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>) | undefined;
+mock.module("gpui-kit", () => ({ View: class {}, div: makeElement, svg: makeElement, image: makeElement, PathBuilder: {} }));
+mock.module("gpui-base", () => ({
+  h_flex: makeElement, v_flex: makeElement, TextView: {}, Popup: { new: makeElement },
+  Scrollbar: { new: makeElement, vertical: makeElement },
+  ScrollHandle: { new: () => ({ release() {} }) }, InputState: { new: makeElement }, Input: { new: makeElement },
+}));
+mock.module("herdr", () => ({
+  theme: () => ({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" }), themes: () => [], fonts: () => [], settings: () => ({ zoom: 1 }),
+  telemetry: () => ({}), playSound: () => {}, props: () => ({ overlay: "settings" }),
+  closeOverlay: (id: string) => overlayChanges.push(["close", id]),
+  openOverlay: (spec: unknown) => overlayChanges.push(["open", spec]),
+  nextCommand: () => new Promise(() => {}),
   window: () => ({ platform }),
-  updates: () => ({ core: { version: "0.1.22" } }),
-  hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
+  updates: () => ({ app: {}, core: { version: "0.1.22" } }),
+  hc: async (args: string[]) => herdHc ? herdHc(args) : ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
   exec: async () => {
     if (wslList instanceof Error) throw wslList;
     return wslList;
@@ -109,12 +116,13 @@ const values: Record<string, any> = {
   layouts: () => ["example", ...Object.keys(otherLayouts)],
   run: (cmd: string, args: { name: string }) => {
     commands.push(cmd);
+    commandArgs.push([cmd, args]);
     if (cmd === "layout.switch") shown.name = args.name;
   },
   layoutOptions: () => ({}),
   unavailableLayoutOptions: () => unavailable,
-  shared: () => shown.name,
-  appHome: () => "/home",
+  shared: (key: string) => key === "herd.enabled" ? herdEnabled : shown.name,
+  home: () => "/home", appHome: () => "/home", setShared: () => {},
   notify: (n: any) => { disk.toasts.push(n); },
   readTextFile: async () => {
     if (disk.readFail) throw new Error(disk.readFail);
@@ -131,10 +139,43 @@ const values: Record<string, any> = {
     if (expected !== disk.raw) throw new Error("changed since read");
     disk.raw = text;
   },
-};
-const names = [...source.matchAll(/^import \{([^}]*)\}/gm)].flatMap(m => m[1].split(",").map(n => n.trim()));
-const args = names.map(name => values[name] ?? (() => undefined));
-const Settings = new Function(...names, source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "return class Settings"))(...args);
+}));
+const { default: Settings } = await import("../defaults/frame/settings/main.js");
+const { palette } = await import("../defaults/frame/settings/ui.js");
+const { ago, phoneFacts, testLine, REMOVE_WARNING, REMOVE_TOKEN_NOTE } = await import("../defaults/frame/settings/pages/alerts.js");
+const { surfaces } = await import("../defaults/mods/machine-add/main.js");
+
+function contrastRatio(a: string, b: string) {
+  const luminance = (hex: string) => [0.2126, 0.7152, 0.0722].reduce((sum, weight, i) => {
+    const offset = 1 + i * 2;
+    const channel = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return sum + weight * (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
+  }, 0);
+  const [dark, light] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+  return (light + 0.05) / (dark + 0.05);
+}
+
+const win98 = (await Bun.file(new URL("../defaults/themes/win98.json", import.meta.url)).json()).colors;
+test.each([
+  ["Graphite", { background: "#17191d", popover: "#25272b", foreground: "#eeeeef", muted: "#98999b", border: "#ffffff18", blocked: "#f0705f" }],
+  ["Paper", { background: "#ffffff", popover: "#ffffff", foreground: "#1b1b1e", muted: "#69696b", border: "#00000017", blocked: "#c93c2c" }],
+  ["Win98", win98],
+])("%s keeps Settings and Add a machine readable", (name, theme) => {
+  const settingsColors = palette(theme);
+  const addColors = surfaces(theme);
+  for (const colors of [settingsColors, addColors]) {
+    for (const surface of [colors.canvas, colors.card]) {
+      for (const text of [colors.foreground, colors.muted, colors.dim, colors.danger]) {
+        expect(contrastRatio(text, surface)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  }
+  expect(settingsColors).toMatchObject(addColors);
+  if (name === "Win98") {
+    expect(settingsColors.card).toBe(theme.popover);
+    expect(settingsColors.canvas).not.toBe(settingsColors.card);
+  }
+});
 
 function settled(invoke: (cx: unknown) => void) {
   return new Promise<void>((done) => {
@@ -205,6 +246,7 @@ async function clickFirstOption(raw: string, race?: string, clicks = 1) {
   captureChoice(view, () => view.layoutOptionRows({}));
   expect(labels).toEqual(["Zebra", "Apple", "Sidebar button"]);
   await Promise.all(Array.from({ length: clicks }, () => settled((cx) => actions[0](null, cx))));
+  return view;
 }
 
 function layoutChoice(view: InstanceType<typeof Settings>) {
@@ -295,10 +337,10 @@ test("two switch clicks before reload flip the latest saved value twice", async 
 
 test("an option click leaves malformed settings maps alone", async () => {
   for (const raw of ['{"layouts":[]}', '{"layouts":{"example":[]}}']) {
-    await clickFirstOption(raw);
+    const view = await clickFirstOption(raw);
     expect(disk.raw).toBe(raw);
     expect(disk.writes).toBe(0);
-    expect(disk.toasts[0].body).toContain("must be an object");
+    expect(view.settingsErrors["layout:example:zebra"]).toContain("must be an object");
   }
 });
 
@@ -334,14 +376,14 @@ test("Settings surfaces distro list failures and recovers without losing the sel
   platform = "windows";
   try {
     wslList = new Error("wsl.exe unavailable");
-    await view.loadMachines();
+    await view.loadWsl();
     expect(view.wslListError).toContain("Couldn't list WSL distros: Error: wsl.exe unavailable");
     expect(view.person.wsl).toBe("Ubuntu");
     wslList = { code: 1, stdout: "", stderr: "WSL is starting" };
-    await view.loadMachines();
+    await view.loadWsl();
     expect(view.wslListError).toContain("WSL is starting");
     wslList = { code: 0, stdout: "Ubuntu\r\n日本語\r\nubuntu\r\ndocker-desktop\r\n", stderr: "" };
-    await view.loadMachines();
+    await view.loadWsl();
     expect(view.wslListError).toBeNull();
     expect(view.wslDistros).toEqual(["Ubuntu", "日本語"]);
   } finally {
@@ -387,4 +429,273 @@ test("Settings saves Windows as no distro", async () => {
   await settled((cx) => view.selectWsl(null, cx));
   expect(view.person).toEqual({ font: "Geist" });
   expect(JSON.parse(disk.raw!)).toEqual({ font: "Geist" });
+});
+
+test("Your herd keeps the paused cloud link and gates setup and invites by core state", () => {
+  const view = new Settings();
+  const t = { dim: "#aaa", working: "#aa0", border: "#333", background: "#111" };
+  record = true;
+  try {
+    view.herd = { joined: true, admin: true, relay_state: "cut", sync_state: "connected" };
+    let tree = view.herdStatus(t);
+    expect(Array.from(renderedItems(tree))).toContain("Relay access paused");
+    expect(control(tree, "st-herd-cloud")?.click).toBeDefined();
+    expect(control(view.machineHeaderAction(t), "st-herd-invite")?.click).toBeDefined();
+
+    view.herd = { joined: true, admin: false, mode: "hosted", sync_state: "connected" };
+    tree = view.herdStatus(t);
+    expect(control(view.machineHeaderAction(t), "st-herd-invite")?.click).toBeDefined();
+    expect(Array.from(renderedItems(tree))).toContain("Limited access · only herd admins can invite devices and manage access.");
+
+    view.herd.admin = true;
+    expect(control(view.machineHeaderAction(t), "st-herd-invite")?.click).toBeDefined();
+    view.herd = { joined: false };
+    expect(control(view.machineHeaderAction(t), "st-herd-setup")?.click).toBeDefined();
+  } finally { record = false; }
+});
+
+test("limited and last-admin devices cannot change the admin toggle", () => {
+  const view = new Settings();
+  const desktop = { key: "desktop", name: "Desktop", inbound: "everyone", outbound: "everyone", admin: true };
+  const phone = { key: "phone", name: "Phone", inbound: "nobody", outbound: "desktop", expires_at: 4_000_000_000, admin: false };
+  const t = { muted: "#ccc", blocked: "#f00", border: "#333", background: "#111" };
+  view.herd = { admin: true, members: [desktop, phone] };
+  record = true;
+  try {
+    const limited = view.deviceDetail(t, phone);
+    expect(control(limited, "st-device-admin")?.click).toBeUndefined();
+    expect(control(limited, "st-device-scope-desktop")?.click).toBeDefined();
+    expect(control(limited, "st-device-extend")?.click).toBeDefined();
+    expect(control(view.deviceDetail(t, desktop), "st-device-admin")?.click).toBeUndefined();
+
+    phone.outbound = "everyone";
+    phone.expires_at = 0;
+    const calls: string[][] = [];
+    view.herdAction = (args: string[]) => calls.push(args);
+    control(view.deviceDetail(t, phone), "st-device-admin")?.click?.(null, null);
+    expect(calls).toEqual([["machine", "access", "phone", "--admin", "on"]]);
+
+    view.herd.admin = false;
+    const readOnly = view.deviceDetail(t, phone);
+    expect(control(readOnly, "st-device-admin")?.click).toBeUndefined();
+    expect(control(readOnly, "st-herd-danger")).toBeUndefined();
+  } finally { record = false; }
+});
+
+test("Your herd keeps SSH add available when it cannot offer setup or invites", () => {
+  const view = new Settings();
+  view.person = {};
+  view.machineList = [];
+  const tabs: string[] = [];
+  view.openMachineAdd = (tab: string) => tabs.push(tab);
+  const t = { working: "#aa0", border: "#333", background: "#111" };
+  record = true;
+  try {
+    for (const status of [
+      undefined,
+      { error: { kind: "usage" } },
+      { joined: true, admin: false, sync_state: "connected" },
+      { joined: true, admin: true, sync_state: "offline" },
+      { joined: true, admin: true, sync_state: "connected", relay_state: "cut" },
+      { joined: true, admin: true, sync_state: "removed" },
+      { joined: true, admin: true, sync_state: "connected", equivocated: true },
+    ]) {
+      view.herd = status;
+      const tree = view.machines(t);
+      expect(control(tree, "st-herd-setup")).toBeUndefined();
+      expect(control(tree, "st-m-add-ssh")).toBeUndefined();
+      const headerBtn = view.machineHeaderAction(t);
+      expect(headerBtn).toBeDefined();
+      headerBtn!.click!(null, {});
+    }
+    expect(tabs).toEqual(Array(7).fill("ssh"));
+
+    for (const status of [{ joined: false }, { joined: true, admin: true, sync_state: "connected" }]) {
+      view.herd = status;
+      expect(control(view.machines(t), "st-m-add-ssh")).toBeUndefined();
+    }
+  } finally { record = false; }
+});
+
+test("legacy SSH remove stays compatible and switching requires a confirmed herd member", async () => {
+  const view = new Settings();
+  const t = { muted: "#ccc", accent: "#abc", border: "#333", background: "#111" };
+  const machine = { name: "lab", target: "user@lab", state: "connected", shadows_network: "lab-peer" };
+  const member = { name: "lab-peer", key: "peer" };
+  view.machineBusy = {};
+  view.machineResults = {};
+  view.handle = { focus() {} };
+  view.loadMachines = async () => {};
+  let task: Promise<void> | undefined;
+  const cx = { notify() {}, spawn(run: (cx: any) => Promise<void>) { task = run(cx); } };
+  const calls: string[][] = [];
+  herdHc = async (args) => { calls.push(args); return { code: 0, stdout: "{}", stderr: "" }; };
+  record = true;
+  try {
+    view.herd = { joined: false };
+    expect(control(view.machineRow(t, machine), "st-switch-lab")).toBeUndefined();
+    view.machineAction("lab", "rm", cx);
+    await task;
+    expect(calls).toEqual([["machine", "rm", "lab"]]);
+
+    view.herd = { admin: true, joined: true, members: [member] };
+    const shadowed = view.machineRow(t, machine);
+    expect(control(shadowed, "st-m-rm-lab")).toBeUndefined();
+    control(shadowed, "st-switch-lab")?.click?.(null, cx);
+    await task;
+    expect(calls.at(-1)).toEqual(["--json", "machine", "rm", "--ssh", "lab"]);
+  } finally { record = false; herdHc = undefined; }
+});
+
+test("Escape dismisses the picker, confirm strip, and device page before closing Settings", () => {
+  const view = new Settings();
+  const cx = { notify() {} };
+  view.handle = { focus() {} };
+  view.stack = [{ key: "desktop", name: "Desktop" }];
+  view.picking = "wsl";
+  view.herdConfirm = "danger:machine:rm:desktop";
+  overlayChanges.length = 0;
+
+  view.dismiss(cx);
+  expect(view.picking).toBeNull();
+  expect(view.herdConfirm).toBeTruthy();
+  expect(view.stack).toHaveLength(1);
+  view.dismiss(cx);
+  expect(view.herdConfirm).toBeNull();
+  expect(view.stack).toHaveLength(1);
+  view.dismiss(cx);
+  expect(view.stack).toHaveLength(0);
+  expect(overlayChanges).toEqual([]);
+  view.dismiss(cx);
+  expect(overlayChanges).toEqual([["close", "settings"]]);
+});
+
+test("leaving the herd requires a separate confirmation control", () => {
+  const view = new Settings();
+  const cx = { notify() {} };
+  const actions: string[][] = [];
+  const args = ["network", "leave"];
+  view.herdAction = (args: string[]) => actions.push(args);
+  const render = () => view.herdDanger({ blocked: "#f00" }, "Leave this herd", "Requires a new invite.", args);
+  record = true;
+  try {
+    const first = render();
+    expect(control(first, "st-herd-confirm-confirm")).toBeUndefined();
+    const trigger = control(first, "st-herd-danger")!.click!;
+    trigger(null, cx);
+    trigger(null, cx);
+    const armed = render();
+    expect(control(armed, "st-herd-danger")).toBeUndefined();
+    expect(actions).toEqual([]);
+    const confirm = control(armed, "st-herd-confirm-confirm")!.click!;
+    control(armed, "st-herd-confirm-cancel")!.click!(null, cx);
+    confirm(null, cx);
+    expect(actions).toEqual([]);
+    trigger(null, cx);
+    control(render(), "st-herd-confirm-confirm")!.click!(null, cx);
+    expect(actions).toEqual([args]);
+  } finally { record = false; }
+});
+
+test("broken settings.json shows a warning with the current section", async () => {
+  const view = new Settings();
+  const previous = globalThis.window;
+  Object.assign(globalThis, { window: { viewport_size: () => ({ width: 1280, height: 820 }) } });
+  view.stack = [];
+  view.section = "alerts";
+  view.handle = { focus() {} };
+  const cx = { notify() {} };
+  record = true;
+  try {
+    resetDisk("{broken");
+    await view.load();
+    expect([...renderedItems(view.render(cx))]).toContain("settings.json has errors. Check settings.error before making changes.");
+    resetDisk('{"sounds":{"enabled":false}}');
+    await view.load();
+    expect([...renderedItems(view.render(cx))]).not.toContain("settings.json has errors. Check settings.error before making changes.");
+  } finally {
+    record = false;
+    Object.assign(globalThis, { window: previous });
+  }
+});
+
+test("Add a machine closes Settings before opening the settings hand-off", () => {
+  const view = new Settings();
+  const previous = globalThis.window;
+  Object.assign(globalThis, { window: { viewport_size: () => ({ width: 1280, height: 820 }) } });
+  overlayChanges.length = 0;
+  try {
+    view.openMachineAdd("invite", { name: "lab" });
+    expect(overlayChanges).toEqual([
+      ["close", "settings"],
+      ["open", expect.objectContaining({
+        mod: "machine-add", kind: "dialog",
+        props: { from: "settings", tab: "invite", herdSsh: { name: "lab" } },
+      })],
+    ]);
+  } finally { Object.assign(globalThis, { window: previous }); }
+});
+
+test("the Phones list says how each phone's alerts are doing, in plain words", () => {
+  const now = 10 * 86_400_000;
+  expect(ago(null, now)).toBeNull();
+  expect(ago(now - 20_000, now)).toBe("just now");
+  expect(ago(now - 5 * 60_000, now)).toBe("5 min ago");
+  expect(ago(now - 3 * 3_600_000, now)).toBe("3 h ago");
+  expect(ago(now - 3 * 86_400_000, now)).toBe("3 days ago");
+  expect(phoneFacts({ route: "relay", registered_ms: now - 3 * 86_400_000, ok_ms: now - 120_000 }, now))
+    .toBe("Through the relay · registered 3 days ago · last alert 2 min ago");
+  expect(phoneFacts({ route: "none" }, now)).toBe("No way to send yet · no alert sent yet");
+  expect(testLine({ ok: true, at_ms: now }, now)).toBe("Test alert sent just now.");
+  expect(testLine({ ok: false, at_ms: now, error: "the relay answered 401" }, now))
+    .toBe("Test alert didn't go (just now): the relay answered 401");
+});
+
+test("Phones: the switch, Send test, Remove (which warns first) and Allow again run their commands", () => {
+  record = true;
+  commandArgs.length = 0;
+  try {
+    const view = new Settings();
+    view.person = {};
+    view.phones = {
+      phones: [
+        { id: "p1", name: "Kyle's iPhone", route: "relay", alerts: true, status: "getting", detail: "" },
+        { id: "p2", name: "iPad", route: "relay", alerts: false, status: "paused", detail: "Send alerts is off for this phone on this Mac." },
+      ],
+      removed: [{ id: "p3", name: "Old phone", at_ms: Date.now() }],
+    };
+    const cx = { spawn() {}, notify() {} };
+    const words = (tree: unknown) => [...renderedItems(tree as Rendered)].filter((item) => typeof item === "string");
+    const tree = view.alerts(palette({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" }));
+    expect(words(tree)).toContain("Getting alerts");
+    expect(words(tree)).toContain("Alerts paused");
+    expect(words(tree)).toContain("Removed phones");
+    expect(words(tree)).not.toContain(REMOVE_WARNING);
+    expect(control(tree, "st-phone-p2-test")?.click).toBeUndefined();
+    control(tree, "st-phone-p1-alerts")!.click!(null, cx);
+    control(tree, "st-phone-p1-test")!.click!(null, cx);
+    control(tree, "st-phone-allow-p3")!.click!(null, cx);
+    expect(commandArgs).toEqual([
+      ["push.phone_alerts", { phone: "p1", on: false }],
+      ["push.phone_test", { phone: "p1" }],
+      ["push.phone_allow", { phone: "p3" }],
+    ]);
+    // Remove asks first, saying it stops alerts only.
+    commandArgs.length = 0;
+    control(tree, "st-phone-p1-remove")!.click!(null, cx);
+    expect(commandArgs).toEqual([]);
+    const asking = view.alerts(palette({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" }));
+    expect(words(asking)).toContain(REMOVE_WARNING);
+    expect(REMOVE_WARNING).toContain("~/.ssh/authorized_keys");
+    expect(words(asking).some((w) => w.includes(REMOVE_TOKEN_NOTE))).toBe(true);
+    control(asking, "st-phone-p1-remove-confirm")!.click!(null, cx);
+    expect(commandArgs).toEqual([["push.phone_remove", { phone: "p1" }]]);
+    // A phones.json that can't be read, and a command that failed, say so in the group.
+    view.phones = { ...view.phones, notice: "phones.json can't be read: bad", command_error: { command: "push.phone_alerts", error: "no phone p9" } };
+    const troubled = words(view.alerts(palette({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" })));
+    expect(troubled).toContain("phones.json can't be read: bad");
+    expect(troubled).toContain("no phone p9");
+  } finally {
+    record = false;
+  }
 });

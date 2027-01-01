@@ -81,6 +81,101 @@ fn mod_text_selection_stays_in_its_shell_root(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn mod_clipboard_shortcuts_follow_focus_and_reload(cx: &mut TestAppContext) {
+    use gpui::*;
+    use gpui_base::{TextView, TextViewState, input::{Input, InputState}};
+    use herdr_shell::ShellRoot;
+
+    struct Content {
+        input: Entity<InputState>,
+        text: Entity<TextViewState>,
+        plain: FocusHandle,
+    }
+    impl Render for Content {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().flex().flex_col().size_full()
+                .child(Input::new(&self.input))
+                .child(TextView::new(&self.text).scrollable(false).selectable(true))
+                .child(div().track_focus(&self.plain).child("plain"))
+        }
+    }
+    struct Root(Entity<ShellRoot>);
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().key_context("Herdr layout=main").size_full()
+                .on_action(|action: &herdr_shell::action::ShellAction, _, app| {
+                    assert_eq!(action.id(), "app.help");
+                    app.write_to_clipboard(ClipboardItem::new_string("override".into()));
+                })
+                .child(div().key_context("Mod mod=test").size_full().child(self.0.clone()))
+        }
+    }
+    let install = |keys: &str, app: &mut App| crate::keys::install(crate::keys::parse(keys, app).unwrap(), app);
+    cx.update(herdr_shell::init);
+    cx.update(|app| install(crate::keys::DEFAULTS, app));
+    let text = cx.new(|cx| TextViewState::markdown("selected", cx));
+    let plain = cx.update(|app| app.focus_handle());
+    let mut field = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        field = Some(input.clone());
+        let content = cx.new(|_| Content { input, text: text.clone(), plain: plain.clone() });
+        Root(cx.new(|cx| ShellRoot::new(content.into(), window, cx)))
+    });
+    cx.run_until_parked();
+    let input = field.unwrap();
+    let (copy, paste, select) = if cfg!(target_os = "macos") { ("cmd-c", "cmd-v", "cmd-a") } else { ("ctrl-c", "ctrl-v", "ctrl-a") };
+    let check_copy = |key: &str, expected: &str, cx: &mut VisualTestContext| {
+        cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("unchanged".into())));
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        let actual = cx.update(|_, app| app.read_from_clipboard().unwrap().text().unwrap());
+        assert_eq!(actual, expected, "{key}");
+    };
+    let shipped = if cfg!(target_os = "macos") {
+        vec![(copy, paste)]
+    } else {
+        vec![(copy, paste), ("ctrl-shift-c", "ctrl-shift-v"), ("ctrl-insert", "shift-insert")]
+    };
+    let custom = r#"{
+        "terminal":{"alt-c":"terminal.copy","alt-v":"terminal.paste","f8":"terminal.copy","f9":"terminal.copy"},
+        "global":{"f6":"terminal.copy","f7":{"command":"terminal.paste"}},
+        "layout:main":{"f2":"terminal.copy","f3":"terminal.paste"},
+        "mod:test":{"f4":{"command":"terminal.copy"},"f5":"terminal.paste","f8":"terminal","f9":"app.help"}
+    }"#;
+    for (reload, aliases) in [(None, shipped), (Some(custom), vec![("alt-c", "alt-v"), ("f2", "f3"), ("f4", "f5"), ("f6", "f7")])] {
+        if let Some(keys) = reload {
+            cx.update(|_, app| install(keys, app));
+        }
+        for (c, v) in aliases {
+            cx.update(|window, app| input.update(app, |input, cx| {
+                input.set_value("field", window, cx);
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            }));
+            cx.run_until_parked();
+            check_copy(c, "field", cx);
+            cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("pasted".into())));
+            cx.simulate_keystrokes(v);
+            cx.run_until_parked();
+            input.read_with(cx, |input, _| assert_eq!(input.value().as_str(), "pasted", "{v}"));
+            check_copy(c, "unchanged", cx);
+
+            cx.update(|window, app| text.read(app).focus_handle().clone().focus(window, app));
+            cx.run_until_parked();
+            cx.simulate_keystrokes(select);
+            check_copy(c, "selected", cx);
+            cx.update(|window, app| plain.focus(window, app));
+            cx.run_until_parked();
+            check_copy(c, "selected", cx);
+            check_copy(copy, "selected", cx);
+        }
+    }
+    check_copy("f8", "unchanged", cx);
+    check_copy("f9", "override", cx);
+}
+
 struct Staged(PathBuf);
 impl Staged {
     fn new() -> Self {
@@ -208,7 +303,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
         shared.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
-    for name in ["run", "playSound", "setAgentOrder", "setWindowTitle", "setBadge", "openOverlay", "closeOverlay", "notify", "presentUpdateNotes"] {
+    for name in ["run", "playSound", "setAgentOrder", "setWindowTitle", "setBadge", "systemNotify", "withdrawSystemNotification", "openOverlay", "closeOverlay", "notify", "presentUpdateNotes"] {
         let calls = calls.clone();
         module = module.function(name, move |a| {
             if name == "run" {
@@ -236,6 +331,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     module = module.async_function("pickFolder", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("pickFiles", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("nextCommand", |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
+    module = module.async_function("nextSystemNotificationClick", |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
     module = module.cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
     for name in ["exec", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
         let calls = calls.clone();
@@ -243,6 +339,16 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
             let reply = match name {
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
+                // The Phones list under Settings > Alerts (push.rs writes it).
+                "readTextFile" if first == "/fixture/app/phones-status.json" => Some(json!(json!({
+                    "v": 1, "core": "studio",
+                    "phones": [
+                        { "id": "p1", "name": "Kyle's iPhone", "route": "relay", "registered_ms": 1700000000000u64, "ok_ms": 1700000000000u64, "alerts": true, "status": "getting", "detail": "" },
+                        { "id": "p2", "name": "iPad", "route": "relay", "registered_ms": 1700000000000u64, "alerts": true, "status": "cant_reach", "error": "failed", "detail": "The last alert didn't go through. This Mac tries again with the next one." },
+                    ],
+                    "removed": [{ "id": "p3", "name": "Old phone", "at_ms": 1700000000000u64 }],
+                    "test": { "id": "p1", "ok": true, "at_ms": 1700000000000u64, "error": null },
+                }).to_string())),
                 "writeTextFile" if first == "/fixture/app/settings.json" => Some(Value::Null),
                 "readTextFile" => first
                     .as_str()
@@ -255,6 +361,15 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 }
                 "hc" if first == json!(["machine", "add", "host", "--json"]) => {
                     Some(json!({"code":1,"stdout":"{\"error\":{\"kind\":\"host_key\",\"message\":\"unknown host key\"}}","stderr":""}))
+                }
+                "hc" if first == json!(["--json", "network", "status"]) => {
+                    Some(json!({"code":0,"stdout":"{\"joined\":false,\"admin\":false}","stderr":""}))
+                }
+                "exec" if first == "hc" && a.get(1).map(from_host) == Some(json!(["--json", "network", "status"])) => {
+                    Some(json!({"code":0,"stdout":"{\"joined\":false,\"admin\":false}","stderr":""}))
+                }
+                "exec" if first == "hc" && a.get(1).map(from_host) == Some(json!(["--json", "server", "status"])) => {
+                    Some(json!({"code":0,"stdout":"{\"core\":{\"name\":\"desktop\"}}","stderr":""}))
                 }
                 // The files panel lists a folder with sh: kind and name pairs.
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
@@ -1289,7 +1404,7 @@ fn machine_logout_warning_tracks_current_remote_state(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     for state in ["false", "true", "null", "undefined"] {
-        let setup = format!("this.hosts = []; this.added = [{{name:'cloud', target:'host', keeps_running_after_logout:{state}, logout_linger_user:'-alice'}}];");
+        let setup = format!("this.tab = 'ssh'; this.hosts = []; this.added = [{{name:'cloud', target:'host', keeps_running_after_logout:{state}, logout_linger_user:'-alice'}}];");
         let tree = describe(cx, &staged, "mods/machine-add", false, props(), updates("current", "current"), Some(&setup)).unwrap();
         assert_eq!(tree.contains("Agents on cloud stop when you disconnect"), state == "false", "{tree}");
         assert_eq!(tree.contains("ma-logout-copy-cloud"), state == "false", "{tree}");
@@ -1306,7 +1421,7 @@ fn machine_picker_keeps_long_lists_scrollable(cx: &mut TestAppContext) {
     let staged = Staged::new();
     let tree = describe(
         cx, &staged, "mods/machine-add", false, props(), updates("current", "current"),
-        Some("this.hosts = Array.from({length: 30}, (_, i) => ({alias: `host-${i}`, aliases: []}));"),
+        Some("this.tab = 'ssh'; this.hosts = Array.from({length: 30}, (_, i) => ({alias: `host-${i}`, aliases: []}));"),
     ).unwrap();
     let scroll = tree.lines().find(|line| line.contains("ma-hosts")).unwrap();
     assert!(scroll.contains("overflow_y_scroll") && !scroll.contains("overflow_y_scrollbar"), "{tree}");
@@ -1397,6 +1512,22 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
         let mut p = props();
         p["section"] = json!(section);
         describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();
+    }
+    // The Phones list, as read from phones-status.json (the read itself lands after describing).
+    let mut p = props();
+    p["section"] = json!("alerts");
+    let phones = json!({
+        "phones": [
+            { "id": "p1", "name": "Kyle's iPhone", "route": "relay", "registered_ms": 1700000000000u64, "ok_ms": 1700000000000u64, "alerts": true, "status": "getting", "detail": "" },
+            { "id": "p2", "name": "iPad", "route": "direct", "alerts": false, "status": "paused", "detail": "Send alerts is off for this phone on this Mac." },
+        ],
+        "removed": [{ "id": "p3", "name": "Old phone", "at_ms": 1700000000000u64 }],
+        "test": { "id": "p1", "ok": true, "at_ms": 1700000000000u64 },
+    });
+    let setup = format!("this.phones = {phones}; this.removingPhone = 'p1';");
+    let tree = describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), Some(&setup)).unwrap();
+    for shown in ["Kyle's iPhone", "Getting alerts", "Alerts paused", "Removed phones", "Allow again", "Test alert sent", "st-phone-p2-alerts", "st-phone-p2-test", "st-phone-p1-remove-confirm", "authorized_keys"] {
+        assert!(tree.contains(shown), "Phones list misses {shown}: {tree}");
     }
     for app in ["source", "current", "ready"] {
         for core in ["current", "ready", "error", "managed", "updating"] {

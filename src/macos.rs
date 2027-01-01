@@ -74,6 +74,7 @@ pub(crate) fn menus(layouts: &[String], shown: Option<&str>) -> Vec<Menu> {
             command("Check for Updates…", "app.settings:updates"),
             MenuItem::separator(),
             command("Settings…", "app.settings"),
+            command("Pair a Phone…", "app.pair_phone"),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),

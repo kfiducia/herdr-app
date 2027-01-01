@@ -4,7 +4,10 @@
 set -euo pipefail
 
 app=${1:?usage: mac-sign app-or-dmg}
+# Nested code is signed before the app that holds it (kelpie-pair, src/pair.rs).
+helper="$app/Contents/MacOS/kelpie-pair"
 if [[ $app != *.dmg && -z ${APPLE_CERTIFICATE_P12:-} && -z ${APPLE_CERTIFICATE_PASSWORD:-} ]]; then
+  if [[ -f $helper ]]; then codesign --force --sign - "$helper"; fi
   codesign --force --sign - "$app"
   exit 0
 fi
@@ -40,6 +43,10 @@ identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Develop
 if [[ $app == *.dmg ]]; then
   codesign --force --timestamp --keychain "$keychain" --sign "$identity" "$app"
 else
+  # The helper needs no entitlements: the hardened runtime as is.
+  if [[ -f $helper ]]; then
+    codesign --force --options runtime --timestamp --identifier dev.herdr.app.kelpie-pair --keychain "$keychain" --sign "$identity" "$helper"
+  fi
   # QuickJS uses MAP_JIT; hardened runtime otherwise blocks hot mod code.
   codesign --force --options runtime --timestamp --entitlements "$(dirname "$0")/macos-entitlements.plist" --keychain "$keychain" --sign "$identity" "$app"
 fi

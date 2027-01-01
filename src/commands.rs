@@ -94,7 +94,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("mod.open", &[req("name")], "Toggle a mod as the overlay its mod.json describes; calling again closes it."),
     cmd("overlay.close", &[opt("id")], "Close an overlay (default: the top dialog or popup)."),
     cmd("notification.show", &[req("title"), opt("body"), opt("level"), opt("icon"), opt("timeout"), opt("action"), opt("system"), opt("sound")],
-        "Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: \"done\" or \"blocked\"; default \"blocked\" for level error or warning, else \"done\"; false for none; off when settings turn sounds off, in quiet hours, or on a Mac that isn't the one used last) and, while Herdr is behind other apps, a system notification (system false: the toast only). level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id."),
+        "Post a notification as Herdr's own alerts do: a toast drawn by the layout's notification mod (as notify() in a mod), the attention sound (sound: \"done\" or \"blocked\"; default \"blocked\" for level error or warning, else \"done\"; false for none; off when settings turn sounds off, in quiet hours, or on a Mac that isn't the one used last) and, while Herdr is behind other apps, a system notification on the Mac used last (system false: the toast only); with Settings > Alerts on System, the system notification instead of the toast there. level is info (default), success, warning or error; timeout is milliseconds; action {name, args} runs when it's clicked. Says the toast's overlay id."),
     // The app.
     cmd("app.help", &[], "Toggle the keys dialog."),
     cmd("app.welcome", &[], "Show the welcome again."),
@@ -104,6 +104,15 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.settings", &[opt("section")], "Open Settings. Sections are look, machines, alerts, updates, privacy, and keyboard (macOS only)."),
     cmd("app.check_updates", &[], "Look for a newer Herdr and herdr-core now, even when automatic checks are off."),
     cmd("app.download_update", &[], "Download an available Herdr update and stage it for restart."),
+    cmd("app.test_notification", &[], "Send a test system notification now (macOS asks for permission the first time)."),
+    cmd("push.phones_refresh", &[], "Rewrite phones-status.json (the Phones list under Settings > Alerts) now."),
+    cmd("push.phone_alerts", &[req("phone"), req("on")], "Turn alerts from this Mac to one phone (its device id in phones-status.json) on (on true) or off (false); the phone stays listed."),
+    cmd("push.phone_test", &[req("phone")], "Send one phone a harmless test alert from this Mac now (at most once per 5 s per phone); the result shows under it in Settings > Alerts."),
+    cmd("push.phone_remove", &[req("phone")], "Stop alerts to a phone from this Mac: deletes its push record here and ignores it if it registers again, until push.phone_allow. Its relay token isn't revoked (this Mac just stops sending), and it doesn't stop the phone connecting; remove its key from ~/.ssh/authorized_keys for that."),
+    cmd("push.phone_allow", &[req("phone")], "Let a phone removed with push.phone_remove get alerts again; it registers again when it next connects."),
+    // Only on macOS, where Herdr.app bundles kelpie-pair.
+    #[cfg(target_os = "macos")]
+    cmd("app.pair_phone", &[], "Open the Pair a Phone window (macOS): it runs the kelpie-pair bundled in Herdr.app and shows its QR code for Kelpie on a phone to scan, then asks the person to type the code the phone shows before its keys are added to this Mac's ~/.ssh/authorized_keys. The person answers in the window; nothing is paired without them. One window at a time: running it again brings that window forward."),
     cmd("app.update_core", &[], "Update herdr-core to its latest release of this generation; terminals keep running."),
     cmd("app.reset", &[], "The escape hatch: set the shown layout and keys aside, back to the default screen."),
     cmd("app.theme", &[req("name")], "Use a theme (a preset or themes/<name>.json)."),

@@ -1,0 +1,12 @@
+libcrux_internal.h is copied unmodified from OpenSSH portable, tag V_10_5_P1
+(https://github.com/openssh/openssh-portable/blob/V_10_5_P1/libcrux_internal.h),
+which extracted it from libcrux revision c46481ce3cd1cc8315e90db114581d8c992c3d7d.
+SHA-256: 4e5d912e00ac0f585f29d7735fc547d0b7d2ceb134129c1074d3bc4892f79290
+
+libcrux is Copyright (c) 2024 Cryspen and released under the MIT License; the
+full licence text is at the top of libcrux_internal.h.
+
+mldsa44.c follows OpenSSH's libcrux-mlkem-mldsa.c (Copyright (c) 2026 Damien
+Miller, ISC licence: "Permission to use, copy, modify, and distribute this
+software for any purpose with or without fee is hereby granted, provided that
+the above copyright notice and this permission notice appear in all copies.").
