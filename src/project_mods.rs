@@ -1,5 +1,6 @@
 //! Repository files are only data until a person approves the captured bytes.
 use crate::{mods, persist};
+use herdr_shell::plugin::{MANIFEST_FILE, has_moving_dependencies, pin_dependencies};
 use anyhow::{Result, ensure, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,6 +18,9 @@ pub type Records = BTreeMap<String, Record>;
 pub struct Record {
     pub approved: Option<String>,
     declined: Option<String>,
+    /// Git dependencies were recorded by commit when this was approved.
+    #[serde(default)]
+    pinned: bool,
     mods: BTreeMap<String, String>,
 }
 
@@ -34,6 +38,8 @@ pub struct View {
 pub struct Offer {
     pub repo: String,
     pub names: Vec<String>,
+    /// Approving fetches Git dependencies.
+    pub fetches: bool,
     digest: String,
     files: Files,
 }
@@ -83,7 +89,9 @@ pub fn views(home: &Path, records: &Records) -> BTreeMap<String, View> {
         for name in record.mods.keys() {
             let id = mod_id(repo, name);
             let dir = generation(home, repo, digest).join(&id);
-            if dir.join("main.js").is_file() {
+            // Approved before commits were recorded: `offer` asks again.
+            let moving = !record.pinned && fs::read_to_string(dir.join(MANIFEST_FILE)).is_ok_and(|s| has_moving_dependencies(&s));
+            if dir.join("main.js").is_file() && !moving {
                 let manifest = fs::read(dir.join("mod.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
                 out.insert(id, View { dir, manifest, repo: repo.clone(), name: name.clone() });
             }
@@ -194,10 +202,13 @@ pub fn offer(repo: &str, record: &Record) -> Result<Option<Offer>> {
         }
     }
     let digest = hash(&files);
-    if (names.is_empty() && record.mods.is_empty()) || record.approved.as_ref() == Some(&digest) || record.declined.as_ref() == Some(&digest) {
+    let fetches = names.iter().filter_map(|name| files.get(&Path::new(name).join(MANIFEST_FILE)))
+        .any(|manifest| std::str::from_utf8(&manifest.bytes).is_ok_and(has_moving_dependencies));
+    let approved = record.approved.as_ref() == Some(&digest) && (record.pinned || !fetches);
+    if (names.is_empty() && record.mods.is_empty()) || approved || record.declined.as_ref() == Some(&digest) {
         return Ok(None);
     }
-    Ok(Some(Offer { repo: repo.into(), names, files, digest }))
+    Ok(Some(Offer { repo: repo.into(), names, fetches, files, digest }))
 }
 
 fn installed_hash(path: &Path) -> Result<String> {
@@ -206,7 +217,7 @@ fn installed_hash(path: &Path) -> Result<String> {
 }
 
 impl Offer {
-    fn stage(&self, tmp: &Path, record: &mut Record) -> Result<()> {
+    fn stage(&self, tmp: &Path, record: &mut Record, pin: impl Fn(&str) -> Result<Option<String>>) -> Result<()> {
         let repo = key(&self.repo);
         for name in &self.names {
             let id = mod_id(&self.repo, name);
@@ -234,6 +245,9 @@ impl Offer {
                         }
                         text = serde_json::to_string(&manifest)?;
                     }
+                    if rel == Path::new(MANIFEST_FILE) && let Some(pinned) = pin(&text)? {
+                        text = pinned;
+                    }
                     file.write_all(text.as_bytes())?;
                 } else {
                     file.write_all(bytes)?;
@@ -251,12 +265,17 @@ impl Offer {
         Ok(())
     }
 
+    /// Approving fetches the mods' Git dependencies, to record which commits were approved.
     pub fn decide(&self, home: &Path, approve: bool) -> Result<(Records, Option<PathBuf>)> {
+        self.decide_with(home, approve, pin_dependencies)
+    }
+
+    fn decide_with(&self, home: &Path, approve: bool, pin: impl Fn(&str) -> Result<Option<String>>) -> Result<(Records, Option<PathBuf>)> {
         let mut all = records(home)?;
         let record = all.entry(self.repo.clone()).or_default();
         let mut kept = None;
         if approve {
-            *record = Record { approved: Some(self.digest.clone()), ..Default::default() };
+            *record = Record { approved: Some(self.digest.clone()), pinned: true, ..Default::default() };
             if !self.names.is_empty() {
                 let dest = generation(home, &self.repo, &self.digest);
                 let parent = dest.parent().unwrap();
@@ -265,7 +284,7 @@ impl Offer {
                 let tmp = parent.join(format!("tmp-{nonce}"));
                 fs::create_dir(&tmp)?;
                 let result = (|| -> Result<()> {
-                    self.stage(&tmp, record)?;
+                    self.stage(&tmp, record, pin)?;
                     if dest.try_exists()? {
                         if checked(&dest)?.is_dir() && record.mods.iter().all(|(name, expected)| {
                             installed_hash(&dest.join(mod_id(&self.repo, name))).is_ok_and(|h| &h == expected)
@@ -361,6 +380,44 @@ mod tests {
         assert!(!installed[&mod_id(repo, "other")].dir.exists());
         let (_, backup) = second.decide(&home, true)?;
         assert_eq!(fs::read_to_string(backup.unwrap().join(id).join("main.js"))?, "edited");
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn approval_records_the_commits_of_git_dependencies() -> Result<()> {
+        let home = scratch("commits");
+        let repo = home.join("repo");
+        let dir = repo.join(".herdr/mods/demo");
+        let repo = repo.to_str().unwrap();
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("main.js"), "v1")?;
+        let manifest = |reference: &str| json!({
+            "id": "com.example.demo", "name": "Demo", "entry": "main.js",
+            "dependencies": { "ui": format!("https://example.invalid/ui#{reference}") }
+        }).to_string();
+        let commit = "a".repeat(40);
+        fs::write(dir.join(MANIFEST_FILE), manifest("main"))?;
+        let first = offer(repo, &Record::default())?.unwrap();
+
+        // A dependency that can't be fetched approves nothing.
+        assert!(first.decide_with(&home, true, |_| anyhow::bail!("offline")).is_err());
+        assert!(records(&home)?.is_empty());
+
+        let (approved, _) = first.decide_with(&home, true, |_| Ok(Some(manifest(&commit))))?;
+        let installed = views(&home, &approved).remove(&mod_id(repo, "demo")).unwrap().dir;
+        assert!(fs::read_to_string(installed.join(MANIFEST_FILE))?.contains(&commit));
+        assert!(offer(repo, &approved[repo])?.is_none());
+
+        // An approval from before commits were recorded asks once more, and waits for the answer.
+        fs::write(installed.join(MANIFEST_FILE), manifest("main"))?;
+        let mut old = approved;
+        old.get_mut(repo).unwrap().pinned = false;
+        assert!(views(&home, &old).is_empty());
+        assert!(offer(repo, &old[repo])?.is_some());
+        // Without dependencies nothing is asked.
+        fs::write(installed.join(MANIFEST_FILE), manifest(&commit))?;
+        assert_eq!(views(&home, &old).len(), 1);
         fs::remove_dir_all(home)?;
         Ok(())
     }

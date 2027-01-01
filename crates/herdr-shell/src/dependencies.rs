@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, bail};
 use sha2::{Digest as _, Sha256};
 use wait_timeout::ChildExt as _;
 
-use crate::plugin::{GitDependency, PluginManifest};
+use crate::plugin::{GitDependency, PluginManifest, is_commit_id};
 
 /// Materializes Git-backed JavaScript packages in gpui-shell's user cache.
 pub(crate) struct GitDependencyStore {
@@ -20,6 +20,7 @@ pub(crate) struct GitDependencyStore {
 
 #[derive(Clone, Debug)]
 pub(crate) struct MaterializedDependency {
+    /// The checkout, in a folder named after its commit.
     pub(crate) root: PathBuf,
     pub(crate) entry: PathBuf,
 }
@@ -70,6 +71,14 @@ impl GitDependencyStore {
         std::fs::create_dir_all(&checkouts)?;
         let _lock = CacheLock::acquire(&locks.join(format!("{remote_key}.lock")), name)?;
 
+        // A commit never changes: once checked out it needs neither the remote nor the mirror.
+        let wanted = dependency.commit().map(str::to_ascii_lowercase);
+        if let Some(checkout) = wanted.as_ref().map(|commit| checkouts.join(commit))
+            && checkout.join(".git").is_dir()
+        {
+            return materialized(name, dependency, &checkout);
+        }
+
         let mirror = mirrors.join(format!("{remote_key}.git"));
         if !mirror.is_dir() {
             let temporary = temporary_path(&mirrors, &remote_key);
@@ -103,15 +112,17 @@ impl GitDependencyStore {
         }
 
         let reference = match (
+            wanted.is_some(),
             dependency.uses_package_entry(),
             dependency.reference(),
             dependency.branch(),
             dependency.tag(),
         ) {
-            (true, Some(reference), None, None) => reference.to_owned(),
-            (true, None, None, None) => "HEAD".to_owned(),
-            (false, None, Some(branch), None) => format!("refs/heads/{branch}"),
-            (false, None, None, Some(tag)) => format!("refs/tags/{tag}"),
+            (true, ..) => wanted.clone().unwrap_or_default(),
+            (_, true, Some(reference), None, None) => reference.to_owned(),
+            (_, true, None, None, None) => "HEAD".to_owned(),
+            (_, false, None, Some(branch), None) => format!("refs/heads/{branch}"),
+            (_, false, None, None, Some(tag)) => format!("refs/tags/{tag}"),
             _ => unreachable!("manifest validation requires one supported Git selector"),
         };
         let mut fetch = git_command();
@@ -124,14 +135,21 @@ impl GitDependencyStore {
         rev_parse.current_dir(&mirror);
         let commit = output_text(name, "resolve fetched commit", rev_parse)?;
         let commit = commit.trim();
-        if !(commit.len() == 40 || commit.len() == 64)
-            || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
+        if !is_commit_id(commit) {
             bail!("Git dependency `{name}` resolved an invalid commit id `{commit}`");
+        }
+        if let Some(wanted) = wanted.filter(|wanted| wanted != commit) {
+            bail!("Git dependency `{name}` resolved to {commit}, expected {wanted}");
         }
 
         let checkout = checkouts.join(commit);
         if !checkout.join(".git").is_dir() {
+            // Fetching HEAD or a commit moves no branch of the mirror, and a clone
+            // only brings what its branches reach.
+            let mut keep = git_command();
+            keep.args(["update-ref", &format!("refs/heads/commit-{commit}"), commit]);
+            keep.current_dir(&mirror);
+            run_command(name, "keep fetched commit", keep)?;
             let temporary = temporary_path(&checkouts, commit);
             let mut clone = git_command();
             clone
@@ -160,22 +178,28 @@ impl GitDependencyStore {
             }
         }
 
-        let root = checkout
-            .canonicalize()
-            .with_context(|| format!("resolving dependency checkout {}", checkout.display()))?;
-        let entry_name = dependency_entry_name(name, dependency, &root)?;
-        let entry = root
-            .join(&entry_name)
-            .canonicalize()
-            .with_context(|| format!("Git dependency `{name}` has no entry `{}`", entry_name))?;
-        if !entry.starts_with(&root) || !entry.is_file() {
-            bail!(
-                "Git dependency `{name}` entry `{}` is not a file inside its checkout",
-                entry_name
-            );
-        }
+        materialized(name, dependency, &checkout)
+    }
 
-        Ok(MaterializedDependency { root, entry })
+    /// See [`crate::plugin::pin_dependencies`].
+    pub(crate) fn pin(&self, source: &str) -> Result<Option<String>> {
+        let manifest = PluginManifest::parse(source)?;
+        let mut value: serde_json::Value = serde_json::from_str(source)?;
+        for (name, dependency) in manifest.dependencies() {
+            let root = self.materialize(name, dependency)?.root;
+            let commit = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| is_commit_id(name))
+                .with_context(|| format!("reading the commit of Git dependency `{name}`"))?;
+            let written = &mut value["dependencies"][name];
+            if dependency.uses_package_entry() {
+                *written = format!("{}#{commit}", dependency.git()).into();
+            } else {
+                written["commit"] = commit.into();
+            }
+        }
+        Ok(Some(serde_json::to_string_pretty(&value)?))
     }
 
     /// Materializes every dependency a manifest declares, in manifest order.
@@ -403,6 +427,24 @@ fn remove_directory_link(link: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn remove_directory_link(link: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(link)
+}
+
+fn materialized(name: &str, dependency: &GitDependency, checkout: &Path) -> Result<MaterializedDependency> {
+    let root = checkout
+        .canonicalize()
+        .with_context(|| format!("resolving dependency checkout {}", checkout.display()))?;
+    let entry_name = dependency_entry_name(name, dependency, &root)?;
+    let entry = root
+        .join(&entry_name)
+        .canonicalize()
+        .with_context(|| format!("Git dependency `{name}` has no entry `{}`", entry_name))?;
+    if !entry.starts_with(&root) || !entry.is_file() {
+        bail!(
+            "Git dependency `{name}` entry `{}` is not a file inside its checkout",
+            entry_name
+        );
+    }
+    Ok(MaterializedDependency { root, entry })
 }
 
 fn dependency_entry_name(name: &str, dependency: &GitDependency, root: &Path) -> Result<String> {
@@ -969,6 +1011,59 @@ mod tests {
             "export const version = 1;",
             "a refresh must not mutate a checkout retained by an older module generation"
         );
+    }
+
+    #[test]
+    fn a_pinned_manifest_loads_the_same_commit_after_the_branch_moves() {
+        let fixture = GitFixture::new();
+        fixture.commit("export const version = 1;", "first");
+        let first = fixture.head();
+        let store = GitDependencyStore::new(fixture.cache.clone());
+        let manifest = |dependency: serde_json::Value| {
+            serde_json::json!({
+                "id": "com.example.fixture", "name": "Fixture", "entry": "main.js",
+                "dependencies": { "omarchy-ui": dependency }
+            }).to_string()
+        };
+        let file = format!("file://{}", fixture.remote.display());
+        for dependency in [
+            serde_json::json!({ "git": fixture.remote.to_string_lossy(), "branch": "main" }),
+            serde_json::json!(file),
+            serde_json::json!(format!("{file}#main")),
+        ] {
+            git(&fixture.remote, &["reset", "--hard", &first]);
+            let source = manifest(dependency);
+            assert!(crate::plugin::has_moving_dependencies(&source));
+            let pinned = store.pin(&source).unwrap().unwrap();
+            assert!(!crate::plugin::has_moving_dependencies(&pinned), "{pinned}");
+            let pinned = PluginManifest::parse(&pinned).unwrap();
+            assert_eq!(pinned.dependencies()["omarchy-ui"].commit(), Some(first.as_str()));
+
+            fixture.commit("export const version = 2;", "second");
+            let version = |manifest: &PluginManifest| {
+                std::fs::read_to_string(&store.materialize_all(manifest).unwrap()["omarchy-ui"].entry).unwrap()
+            };
+            assert_eq!(version(&PluginManifest::parse(&source).unwrap()), "export const version = 2;");
+            assert_eq!(version(&pinned), "export const version = 1;");
+
+            // Without its checkout, or the whole cache, it is fetched again by commit.
+            std::fs::remove_dir_all(fixture.cache.join("checkouts")).unwrap();
+            assert_eq!(version(&pinned), "export const version = 1;");
+            std::fs::remove_dir_all(&fixture.cache).unwrap();
+            assert_eq!(version(&pinned), "export const version = 1;");
+            std::fs::remove_dir_all(&fixture.cache).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_checked_out_commit_loads_without_its_remote() {
+        let fixture = GitFixture::new();
+        fixture.commit("export const version = 1;", "first");
+        let store = GitDependencyStore::new(fixture.cache.clone());
+        let dependency = fixture.dependency(&format!(r#""branch": "main", "commit": "{}""#, fixture.head()));
+        store.materialize("omarchy-ui", &dependency).unwrap();
+        std::fs::remove_dir_all(&fixture.remote).unwrap();
+        store.materialize("omarchy-ui", &dependency).unwrap();
     }
 
     #[test]

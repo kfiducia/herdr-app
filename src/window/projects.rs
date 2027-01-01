@@ -315,7 +315,9 @@ impl AppWindow {
                 this.projects.busy = false;
                 match result {
                     Ok((records, Some(views), saved)) => {
-                        let old = this.projects.records.remove(&repo);
+                        // The same files approved again replaced their copies in place.
+                        let old = this.projects.records.remove(&repo)
+                            .filter(|old| old.approved != records.get(&repo).and_then(|r| r.approved.clone()));
                         let closing = this.apply_projects(Some(&repo), records, views, window, cx);
                         if let Some(path) = saved { this.layout_notice("Kept previous project mods", &path.display().to_string(), window, cx); }
                         this.projects.busy = true;
@@ -396,6 +398,7 @@ impl AppWindow {
             .child(title).child(div().text_color(c("dim")).child(offer.repo.clone()))
             .child(if count == 0 { "Remove all project mods".into() } else { offer.names.join(", ") })
             .child("These mods can run programs as you.")
+            .children(offer.fetches.then_some("They also use code from Git: Herdr fetches it now and keeps that version."))
             .child(div().flex().justify_end().gap(settings::z(8.0)).child(button("Not now", false))
                 .child(button(if update { "Update" } else { "Use mods" }, true))).into_any_element())
     }

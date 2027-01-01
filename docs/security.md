@@ -15,6 +15,8 @@ A local Git repository can offer views from `.herdr/mods/<name>/` in the main ch
 
 Herdr reads up to 1,024 entries, 16 levels and 16 MiB, rejects links, and hashes the captured files with SHA-256. Approval installs that snapshot under `mods/.projects/` in the app home. Only installed views run. Project link handlers are disabled. Herdr records the checkout path, approval, installed names and hashes, and last declined version in `project-mods.json`. “Not now” leaves the installed version working. Changes, including removals, require approval. Edited copies stay on disk when replaced.
 
+Approving also fetches the Git dependencies that a mod's `gpui-shell.json` names, and records the commit of each. The mod loads those commits from then on, even if a branch or tag moves; approving changed project files records them anew. If a dependency can't be fetched, nothing is approved. A mod with such dependencies that was approved before commits were recorded stops until you approve it once more.
+
 ## What stays on disk
 
 The default app home is `~/.config/herdr-app`, including on macOS and Windows (under your user home).
