@@ -187,6 +187,7 @@ impl GitDependencyStore {
     pub(crate) fn pin(&self, source: &str) -> Result<Option<String>> {
         let manifest = PluginManifest::parse(source)?;
         let mut value: serde_json::Value = serde_json::from_str(source)?;
+        let given = value.clone();
         for (name, dependency) in manifest.dependencies() {
             let root = self.materialize(name, dependency)?.root;
             let commit = root
@@ -200,6 +201,9 @@ impl GitDependencyStore {
             } else {
                 written["commit"] = commit.into();
             }
+        }
+        if value == given {
+            return Ok(None);
         }
         Ok(Some(serde_json::to_string_pretty(&value)?))
     }
@@ -1114,11 +1118,18 @@ mod tests {
                 std::fs::read_to_string(&store.materialize_all(&manifest).unwrap()["omarchy-ui"].entry).unwrap()
             };
             assert_eq!(version(&source), "export const version = 1;");
-            let pinned = store.pin(&source).unwrap().unwrap();
-            assert!(pinned.contains(&commit), "{pinned}");
+            let pin = |source: &str| crate::plugin::pin_with(source, || Ok(GitDependencyStore::new(fixture.cache.clone()))).unwrap();
+            let pinned = pin(&source).unwrap();
+            assert!(pinned.contains(&commit) && !pinned.contains(tag), "{pinned}");
+            assert_eq!(pin(&pinned), None);
             assert_eq!(version(&pinned), "export const version = 1;");
             std::fs::remove_dir_all(&fixture.cache).unwrap();
             assert_eq!(version(&pinned), "export const version = 1;");
+            // Checked out, it needs the remote no more.
+            let away = fixture.remote.with_extension("away");
+            std::fs::rename(&fixture.remote, &away).unwrap();
+            assert_eq!(version(&pinned), "export const version = 1;");
+            std::fs::rename(&away, &fixture.remote).unwrap();
             std::fs::remove_dir_all(&fixture.cache).unwrap();
         }
     }

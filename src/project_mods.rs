@@ -1,6 +1,6 @@
 //! Repository files are only data until a person approves the captured bytes.
 use crate::{mods, persist};
-use herdr_shell::plugin::{MANIFEST_FILE, has_moving_dependencies, pin_dependencies};
+use herdr_shell::plugin::{MANIFEST_FILE, has_dependencies, has_moving_dependencies, pin_dependencies};
 use anyhow::{Result, ensure, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -218,7 +218,7 @@ pub fn offer(home: &Path, repo: &str, record: &Record) -> Result<Option<Offer>> 
     }
     let digest = hash(&files);
     let fetches = names.iter().filter_map(|name| files.get(&Path::new(name).join(MANIFEST_FILE)))
-        .any(|manifest| std::str::from_utf8(&manifest.bytes).is_ok_and(has_moving_dependencies));
+        .any(|manifest| std::str::from_utf8(&manifest.bytes).is_ok_and(has_dependencies));
     let same = record.approved.as_ref() == Some(&digest);
     // "Not now" keeps the installed version working; mods that wait have none.
     let settled = (same || record.declined.as_ref() == Some(&digest)) && !waits(home, repo, record);
@@ -475,6 +475,10 @@ mod tests {
         fs::write(dir.join("lib/GPUI-Shell.json"), &manifest)?;
         let plain = offer(&home, repo, &Record::default())?.unwrap();
         assert!(!plain.fetches);
+        // One that names its commit is fetched on approval as well.
+        fs::write(dir.join(MANIFEST_FILE), manifest.replace("#main", &format!("#{}", "1".repeat(40))))?;
+        assert!(offer(&home, repo, &Record::default())?.unwrap().fetches);
+        fs::remove_file(dir.join(MANIFEST_FILE))?;
         fs::write(dir.join("GPUI-Shell.json"), &manifest)?;
         let error = offer(&home, repo, &Record::default()).err().unwrap().to_string();
         assert!(error.contains("Rename"), "{error}");

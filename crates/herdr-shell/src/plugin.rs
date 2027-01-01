@@ -234,14 +234,27 @@ pub fn has_moving_dependencies(source: &str) -> bool {
         .is_ok_and(|manifest| manifest.dependencies.values().any(|d| d.commit().is_none()))
 }
 
+/// Whether a manifest's source names Git dependencies at all.
+pub fn has_dependencies(source: &str) -> bool {
+    PluginManifest::parse(source).is_ok_and(|manifest| !manifest.dependencies.is_empty())
+}
+
 /// Fetches a manifest's Git dependencies and returns its source with the
 /// commit each one resolved to, so every later load gets the same code. `None`
 /// when there is nothing to record.
 pub fn pin_dependencies(source: &str) -> anyhow::Result<Option<String>> {
-    if !has_moving_dependencies(source) {
+    pin_with(source, crate::dependencies::GitDependencyStore::for_user)
+}
+
+pub(crate) fn pin_with(
+    source: &str,
+    store: impl FnOnce() -> anyhow::Result<crate::dependencies::GitDependencyStore>,
+) -> anyhow::Result<Option<String>> {
+    // An id may be a tag's own: only fetching it tells its commit.
+    if !has_dependencies(source) {
         return Ok(None);
     }
-    crate::dependencies::GitDependencyStore::for_user()?.pin(source)
+    store()?.pin(source)
 }
 
 impl GitDependency {
