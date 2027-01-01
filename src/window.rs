@@ -9824,6 +9824,7 @@ export default class extends View {
         // A press anywhere takes the keyboard there; then its button, under the note.
         let press = |cx: &mut gpui::VisualTestContext, pane: &str| {
             let at = view.update(cx, |this, _| this.bounds.borrow()[&format!("vps/{pane}")]);
+            view.update(cx, |this, _| this.focused_pane = None);
             cx.simulate_click(at.origin + gpui::point(at.size.width / 2., at.size.height - gpui::px(4.)), Default::default());
             view.update(cx, |this, _| assert_eq!(this.focused_pane, Some(format!("vps/{pane}"))));
             for y in 0..140 {
