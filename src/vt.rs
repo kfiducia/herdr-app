@@ -1800,9 +1800,12 @@ impl Vt {
     }
 
     /// Wraps pasted text the way the program asked (bracketed paste or not).
+    /// A bracketed paste is text only: control characters a shell or the tty acts
+    /// on become spaces, as in Ghostty (`PASTE_CONTROLS`), and ESC's one-character
+    /// CSI form is left out.
     pub fn paste_bytes(&self, text: &str) -> Vec<u8> {
         if self.mode(BRACKETED_PASTE) {
-            let clean = text.replace("\x1b[201~", "");
+            let clean = text.replace('\u{9b}', "").replace(PASTE_CONTROLS, " ");
             [b"\x1b[200~".as_slice(), clean.as_bytes(), b"\x1b[201~"].concat()
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
@@ -2199,9 +2202,128 @@ fn cell_grapheme(reference: &GhosttyGridRef) -> String {
     }
 }
 
+/// The bytes vendor/ghostty/src/input/paste.zig replaces (NUL, ENQ, EOT, BS, ESC,
+/// DEL and the tty's own keys, such as Ctrl+C). Tab and newlines stay.
+const PASTE_CONTROLS: &[char] = &[
+    '\x00', '\x03', '\x04', '\x05', '\x08', '\x0f', '\x11', '\x12', '\x13', '\x15', '\x16', '\x17', '\x1a', '\x1b', '\x1c', '\x7f',
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_controls_match_ghosttys() {
+        let source = include_str!("../vendor/ghostty/src/input/paste.zig");
+        let list = source.split_once("const strip: []const u8 = &.{").unwrap().1.split_once("};").unwrap().0;
+        let mut theirs: Vec<char> = list.lines().filter_map(|l| u8::from_str_radix(l.trim().strip_prefix("0x")?.get(..2)?, 16).ok()).map(char::from).collect();
+        theirs.sort();
+        assert_eq!(PASTE_CONTROLS, theirs);
+    }
+
+    /// Pasted lines wait for Enter in a real shell, whatever they contain.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_keeps_a_paste_as_text() {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("herdr-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tried = 0;
+        for shell in [&["zsh", "-f", "-i"][..], &["bash", "--norc", "--noprofile", "-i"]] {
+            let (mut master, mut slave) = (0, 0);
+            let none = std::ptr::null_mut();
+            assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, none, none.cast(), none.cast()) }, 0);
+            let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+            let mut command = std::process::Command::new(shell[0]);
+            command.args(&shell[1..]).current_dir(&dir).env("HOME", &dir).env("ZDOTDIR", &dir).env("TERM", "xterm-256color").env("INPUTRC", "/dev/null").env("PS1", "ready> ")
+                .stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
+            unsafe {
+                command.pre_exec(|| {
+                    libc::setsid();
+                    // A test run in the background may have them ignored.
+                    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
+                        libc::signal(signal, libc::SIG_DFL);
+                    }
+                    libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                    Ok(())
+                });
+            }
+            let Ok(mut child) = command.spawn() else { continue };
+            drop(command);
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+            let mut tty = std::fs::File::from(master);
+            let mut vt = Vt::new(80, 24);
+            // Draws what the shell writes until `done`, given that output.
+            let until = |tty: &mut std::fs::File, vt: &mut Vt, done: &dyn Fn(&str) -> bool| {
+                let start = Instant::now();
+                let mut seen = String::new();
+                let mut buf = [0; 4096];
+                while !done(&seen) && start.elapsed() < Duration::from_secs(10) {
+                    match tty.read(&mut buf) {
+                        Ok(n) if n > 0 => {
+                            vt.write(&buf[..n]);
+                            seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        }
+                        _ => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+                done(&seen)
+            };
+            // A prompt is ready once the shell reads keys itself; input sent earlier can get lost.
+            let fd = tty.as_raw_fd();
+            let prompt = |seen: &str| {
+                let mut mode: libc::termios = unsafe { std::mem::zeroed() };
+                let last = seen.rsplit("\x1b[?2004l").next().unwrap();
+                let ready = last.contains("\x1b[?2004h") && last.contains("ready> ") && unsafe { libc::tcgetattr(fd, &mut mode) } == 0 && mode.c_lflag & (libc::ICANON | libc::ECHO) == 0;
+                if ready {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                ready
+            };
+            // Old shells (macOS's own bash) have no bracketed paste.
+            if until(&mut tty, &mut vt, &|seen| prompt(seen)) {
+                tried += 1;
+                for (i, control) in ["\x03", "\x04", "\x1c", "\x1a", "\x15", "\x1b[201~", "\x1b[20\x1b[201~1~", "\u{9b}201~"].iter().enumerate() {
+                    let (ran, next) = (dir.join(format!("ran-{i}")), dir.join(format!("next-{i}")));
+                    tty.write_all(&vt.paste_bytes(&format!("echo hi{control}\ntouch ran-{i}\n"))).unwrap();
+                    // Once it has read all of it, Ctrl+C drops the pasted lines and it prompts again.
+                    until(&mut tty, &mut vt, &|seen| seen.contains(&format!("ran-{i}")));
+                    std::thread::sleep(Duration::from_millis(50));
+                    tty.write_all(b"\x03").unwrap();
+                    until(&mut tty, &mut vt, &|seen| prompt(seen));
+                    tty.write_all(format!("touch next-{i}\r").as_bytes()).unwrap();
+                    assert!(until(&mut tty, &mut vt, &|seen| next.exists() && prompt(seen)), "{shell:?} answers after {control:?}");
+                    assert!(!ran.exists(), "{shell:?} ran a pasted line after {control:?}");
+                }
+            }
+            let _ = child.kill();
+            drop(tty); // macOS: an ending program waits until its output is read or its terminal goes
+            let _ = child.wait();
+            for file in std::fs::read_dir(&dir).unwrap().flatten() {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(tried > 0 || cfg!(not(target_os = "macos")), "no shell with bracketed paste");
+    }
+
+    #[test]
+    fn a_bracketed_paste_holds_only_text() {
+        let mut vt = Vt::new(20, 3);
+        let text = "a \x1b[1;31mred\x1b[0m word\r\n\ttab \u{9b}7m中文";
+        assert_eq!(vt.paste_bytes(text), text.replace("\r\n", "\r").into_bytes(), "as typed without bracketed paste");
+        vt.write(b"\x1b[?2004h");
+        assert_eq!(vt.paste_bytes(text), "\x1b[200~a  [1;31mred [0m word\r\n\ttab 7m中文\x1b[201~".as_bytes());
+        // Characters whose UTF-8 holds those bytes' values or a zero-width joiner.
+        let emoji = "👩\u{200d}💻 🛠\u{fe0f} 👍🏽 é ě ś\n";
+        assert_eq!(vt.paste_bytes(emoji), format!("\x1b[200~{emoji}\x1b[201~").into_bytes());
+        for control in PASTE_CONTROLS {
+            assert_eq!(vt.paste_bytes(&format!("a{control}b")), b"\x1b[200~a b\x1b[201~", "{control:?}");
+        }
+    }
 
     #[test]
     fn viewport_row_matches_rendered_graphemes() {
