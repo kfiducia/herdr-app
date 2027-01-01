@@ -75,28 +75,56 @@ fn changes(name: &str, rest: &[String]) -> bool {
     }
 }
 
-/// Whether `git branch` or `git tag` only lists: it's told to, or nothing but
-/// how to show the list is given.
+/// Whether `git branch` or `git tag` only lists: it's told to, or it names
+/// nothing to make or change. An option not known here doesn't decide.
 fn lists(tag: bool, rest: &[String]) -> bool {
-    const LIST: &[&str] = &["--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--show-current", "--verify"];
-    const SHOW: &[&str] = &["--all", "--remotes", "--verbose", "--quiet", "--color", "--no-color", "--column", "--no-column", "--abbrev", "--no-abbrev", "--ignore-case", "--omit-empty"];
-    let mut only_shows = true;
+    // Git takes the start of a long option for the whole.
+    let any = |arg: &str, options: &[&str]| {
+        let long = arg.split('=').next().unwrap_or(arg);
+        long.len() > 2 && options.iter().any(|option| option.starts_with(long))
+    };
+    let list: &[&str] = if tag {
+        &["--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--verify"]
+    } else {
+        &["--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--show-current"]
+    };
+    // The next argument is theirs.
+    let valued: &[&str] = if tag { &["--sort", "--format", "--message", "--file", "--local-user", "--cleanup", "--trailer"] } else { &["--sort", "--format"] };
+    let mut names = false;
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
-        let long = arg.split('=').next().unwrap_or(arg);
-        let short = arg.strip_prefix('-').filter(|s| !s.is_empty() && !s.starts_with('-'));
-        if LIST.contains(&long) || short.is_some_and(|s| if tag { s.trim_start_matches('i').starts_with(['l', 'n', 'v']) } else { s.contains('l') && s.chars().all(|c| "larvqi".contains(c)) }) {
-            return true;
-        }
-        if long == "--sort" || long == "--format" {
-            if long == arg {
+        if arg == "--" {
+            names |= rest.next().is_some();
+            break;
+        } else if arg.starts_with("--") {
+            if any(arg, list) {
+                return true;
+            }
+            names |= !tag && any(arg, &["--edit-description", "--set-upstream-to", "--unset-upstream"]);
+            if any(arg, valued) && !arg.contains('=') {
                 rest.next();
             }
-            continue;
+        } else if let Some(flags) = arg.strip_prefix('-') {
+            for (at, flag) in flags.char_indices() {
+                match flag {
+                    'l' => return true,
+                    'n' | 'v' if tag => return true,
+                    // The rest of it, or the next argument, is a message, file or name.
+                    'm' | 'F' | 'u' if tag || flag == 'u' => {
+                        names = true;
+                        if at + 1 == flags.len() {
+                            rest.next();
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            names = true;
         }
-        only_shows &= SHOW.contains(&long) || short.is_some_and(|s| s.chars().all(|c| if tag { c == 'i' } else { "arvqi".contains(c) }));
     }
-    only_shows
+    !names
 }
 
 /// It never looks at file contents or signatures, so no helper can apply.
@@ -138,8 +166,9 @@ pub fn plan(args: &[String], read: impl Fn(&Plan) -> Result<(i32, String, String
             return found.plan(&args, at, &read);
         }
         let (theirs, own) = found.alias(&name);
-        // A shell alias runs as it is.
-        if let Some(words) = theirs.filter(|words| !words.starts_with('!')).and_then(split) {
+        // A shell alias runs as it is. One that starts with its own name is for a
+        // command git has, which git prefers.
+        if let Some(words) = theirs.filter(|words| !words.starts_with('!')).and_then(split).filter(|words| words[0] != name) {
             // Its own options, such as `-C folder`, may name another repository.
             let elsewhere = words[0].starts_with('-');
             args.splice(at..=at, words);
@@ -372,7 +401,7 @@ impl Settings {
 
 /// Whether `git status` also shows the changes themselves.
 fn verbose(rest: &[String]) -> bool {
-    rest.iter().take_while(|a| *a != "--").any(|a| a.starts_with("--verb") || (a.starts_with('-') && !a.starts_with("--") && a.contains('v')))
+    rest.iter().take_while(|a| *a != "--").any(|a| (a.len() > 2 && "--verbose".starts_with(a.as_str())) || (a.starts_with('-') && !a.starts_with("--") && a.contains('v')))
 }
 
 /// Git on this computer, for reads that never look at file contents.
@@ -425,6 +454,8 @@ mod tests {
             &["add", "-A"][..], &["commit", "-m", "x"], &["-C", "/r", "fetch"], &["clone", "u"], &["subtree", "pull"],
             &["worktree", "add", "/w", "b"], &["worktree", "remove", "/w"], &["-c", "a.b=c", "stash"], &["tag", "-s", "v1"],
             &["tag", "--sort", "refname", "v1"], &["branch", "new"], &["branch", "-v", "new"], &["branch", "-D", "old"], &["branch", "--sort=refname", "new"],
+            &["branch", "--verb", "new"], &["branch", "-u", "origin/b"], &["branch", "--edit-description"], &["branch", "-m", "-q", "new"], &["branch", "--", "new"],
+            &["tag", "-m", "-n is a flag", "v1"], &["tag", "-am", "-l", "v1"], &["tag", "-mlist", "v1"], &["tag", "--message", "--list", "v1"], &["tag", "--mess=-v", "v1"],
             &["symbolic-ref", "HEAD", "refs/heads/b"], &["symbolic-ref", "-d", "refs/x"], &["reflog", "expire", "--all"],
         ] {
             assert_eq!(run(plan(&strings(args), NEVER).unwrap()), Plan { env: &[], args: strings(args) });
@@ -444,6 +475,7 @@ mod tests {
         for args in [
             &["for-each-ref", "--format=%(signature)"][..], &["rev-list", "--pretty=x", "HEAD"], &["rev-list", "--alternate-refs"],
             &["branch"], &["branch", "-avv"], &["branch", "--sort", "refname"], &["branch", "--list", "a*"], &["branch", "--contains", "HEAD"],
+            &["branch", "--form=%(signature:grade)"], &["branch", "--no-sort"], &["branch", "--so", "refname"], &["branch", "--later-option"], &["branch", "--li", "a*"], &["tag", "--form", "%(signature)"], &["tag", "-in2"],
             &["tag"], &["tag", "-n5"], &["tag", "-l", "v*"], &["tag", "-i", "--sort=refname"], &["tag", "-v", "v1"],
         ] {
             assert!(planned(args, "local\0gpg.program\nx\0").contains(&"gpg.program=gpg".to_owned()), "{args:?}");
@@ -471,7 +503,7 @@ mod tests {
             assert_eq!(planned(args, "local\0diff.a.textconv\nx\0"), strings(&expected));
         }
         // Views that can't leave a converter out.
-        for args in [&["range-diff", "a...b"][..], &["status", "-v"], &["status", "-sbv"]] {
+        for args in [&["range-diff", "a...b"][..], &["status", "-v"], &["status", "-sbv"], &["status", "--v"], &["status", "--verbos"]] {
             assert!(matches!(step(args, "local\0diff.a.textconv\nx\0"), Step::Fail(128, _)), "{args:?}");
             assert!(matches!(step(args, "global\0diff.a.textconv\nx\0"), Step::Run(_)), "{args:?}");
         }
@@ -504,10 +536,12 @@ mod tests {
         let both = "global\0alias.st\nstatus -s\0global\0alias.sh\n!x\0local\0alias.st\nlog\0local\0alias.sh\n!y\0";
         assert!(planned(&["st"], both).ends_with(&strings(&["status", "--ignore-submodules=dirty", "-s"])));
         assert_eq!(run(step(&["sh"], both)), given(&["-c", "alias.sh=!x"], &["sh"]));
+        // Nor does git use one for a command it has.
+        assert_eq!(run(step(&["fsck"], "global\0alias.fsck\nfsck --full\0")), given(&[], &["fsck"]));
         // Git has the command itself: the repository's alias doesn't matter.
         let fsck = plan(&strings(&["fsck"]), |p| Ok((0, if p.args[0] == "--list-cmds=main,others" { "add\nfsck\n" } else { "local\0alias.fsck\nlog\0" }.into(), String::new()))).unwrap();
         assert_eq!(run(fsck), given(&["-c", "alias.fsck="], &["fsck"]));
-        for (name, settings) in [("LG", settings), ("a", "global\0alias.a\na\0")] {
+        for (name, settings) in [("LG", settings), ("a", "global\0alias.a\nb\0global\0alias.b\na\0")] {
             assert!(matches!(step(&[name], settings), Step::Fail(128, _)), "{name}");
         }
     }

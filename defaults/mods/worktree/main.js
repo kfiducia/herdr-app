@@ -129,37 +129,45 @@ async function submodules(top, on) {
 // The paths of a checkout's submodules, for one with nothing staged.
 async function submodulePaths(top, on) {
   const paths = (list) => list.out.split("\0").filter((e) => e.startsWith("160000 ")).map((e) => e.slice(e.indexOf("\t") + 1));
+  // The folders and submodules of the last commit: far shorter than every file.
   // Another machine's answer is an error when it's too long.
-  const index = await git(top, ["ls-files", "-s", "-z"], on).catch(() => null);
-  if (index?.ok && !index.cut) return paths(index);
-  // Too many files to list: only the folders and submodules of the last commit.
-  const tree = await git(top, ["ls-tree", "-r", "-d", "-z", "HEAD"], on);
-  if (!tree.ok) throw new Error(tree.err || "git ls-tree failed.");
-  if (tree.cut) throw new Error("This worktree has too many folders to check its submodules.");
-  return paths(tree);
+  const tree = await git(top, ["ls-tree", "-r", "-d", "-z", "HEAD"], on).catch(() => null);
+  if (tree?.ok && !tree.cut) return paths(tree);
+  // No commit yet, or a partial clone without some of the folders.
+  const index = await git(top, ["ls-files", "-s", "-z"], on);
+  if (!index.ok) throw new Error(index.err || "git ls-files failed.");
+  if (index.cut) throw new Error("This worktree has too many files to check its submodules.");
+  return paths(index);
 }
 
-// What a submodule's folder holds: files the system adds by itself don't count.
-async function holdsFiles(top, name, on) {
-  const path = `${top}/${name}`;
-  const gitDir = await git(top, ["rev-parse", "--absolute-git-dir"], on);
-  const [folder, file, lines, others] = await Promise.all([
-    git(top, ["-C", `${path}/.git`, "rev-parse", "--show-prefix"], on),
-    git(top, ["hash-object", "--no-filters", "--", `${name}/.git`], on),
-    // Files with a line in them, then any file with a name this checkout has none of.
-    git(top, ["--literal-pathspecs", "grep", "--no-index", "--no-exclude-standard", "-l", "-z", "-e", "", "--", name], on),
-    git(top, ["-C", path, "--git-dir", gitDir.out, "--work-tree", path, "ls-files", "--others", "-z"], on),
-  ]);
-  if (folder.ok || file.ok) return true;
-  if (lines.code > 1 || lines.err) throw new Error(lines.err || "git grep failed.");
-  return [lines, others].some((list) => list.ok && list.out.split("\0").some((f) => f && !/(^|\/)(\.DS_Store|Thumbs\.db|desktop\.ini)$/i.test(f)));
+// Lists a .git of any kind in a folder, and every file but the system's own.
+// Git's shell runs it, so it's the same on every system.
+const HOLDS = `!f() { [ -e "./$1" ] || exit 0; find "./$1" \\( -name .git -prune -o ! -type d ! -name .DS_Store ! -name Thumbs.db ! -name desktop.ini \\) -print; }; f`;
+
+// Why a submodule's folder can't be taken for one never checked out, which is
+// empty or not there. "" if it can.
+async function holds(top, name, on) {
+  const found = await git(top, ["-c", `alias.herdr-holds=${HOLDS}`, "herdr-holds", name], on);
+  return found.ok ? found.out && "It has files." : found.err || "Its folder can't be read.";
 }
+
+// Files git ignores, which go with the worktree: the first few names, files
+// before folders. null: git couldn't say.
+async function ignoredFiles(top, on) {
+  const list = await git(top, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], on).catch(() => null);
+  if (!list?.ok) return null;
+  const names = list.out.split("\0").filter((f) => f && !/(^|\/)\.DS_Store$/.test(f));
+  return [...names.filter((f) => !f.endsWith("/")), ...names.filter((f) => f.endsWith("/"))];
+}
+const ignoredNote = (names) => names === null
+  ? "It may have files Git ignores: they will be deleted."
+  : `It has files Git ignores, such as ${names.slice(0, 3).join(", ")}: they will be deleted.`;
 
 // Uncommitted work in a checkout or its submodules (nested ones too). Herdr's
 // git leaves submodule contents out of a status, so each is asked itself. One
 // that can't be checked is an error: removing the worktree would delete it.
 async function uncommitted(top, on) {
-  const status = await git(top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], on);
+  const status = await git(top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"], on);
   if (!status.ok) throw new Error(status.err || "git status failed.");
   if (status.out) return true;
   for (const name of await submodulePaths(top, on)) {
@@ -170,7 +178,8 @@ async function uncommitted(top, on) {
       continue;
     }
     // One never checked out is an empty folder, or none.
-    if (name.includes("\ufffd") || await holdsFiles(top, name, on)) throw new Error(`Couldn't check submodule ${name} for changes. ${own.err}`.trim());
+    const why = name.includes("\ufffd") ? "Its name isn't text." : await holds(top, name, on);
+    if (why) throw new Error(`Couldn't check submodule ${name} for changes. ${own.err || why}`);
   }
   return false;
 }
@@ -214,6 +223,7 @@ export default class Worktree extends View {
     this.error = "";
     this.repo = undefined; // undefined: looking, null: not in git
     this.dirty = false;
+    this.ignored = [];
     this.unpushed = [];
     cx.spawn(async (cx) => {
       try {
@@ -230,6 +240,7 @@ export default class Worktree extends View {
         const repo = await repoOf(this.folder, this.on);
         if (repo && props().action === "remove") {
           this.dirty = await uncommitted(repo.top, this.on);
+          if (repo.linked) this.ignored = await ignoredFiles(repo.top, this.on);
           this.unpushed = (await submodules(repo.top, this.on)).unpushed;
         }
         if (repo && this.opening) this.list = await checkouts(repo, this.on);
@@ -444,6 +455,7 @@ export default class Worktree extends View {
       .child(div().font_semibold().text_color(t.foreground).child(title))
       .when(r !== null || !this.error, (el) => el.child(div().text_color(t.muted).child(detail)))
       .when(remove && this.dirty, (el) => el.child(div().text_color(t.blocked).child("It has uncommitted changes: they will be lost.")))
+      .when(remove && this.ignored?.length !== 0, (el) => el.child(div().text_color(t.blocked).child(ignoredNote(this.ignored))))
       .when(remove && this.unpushed.length > 0, (el) => el.child(div().text_color(t.blocked).child(`Submodule ${this.unpushed.join(", ")} has commits that aren't pushed anywhere: they will be lost.`)))
       .when(!remove && !blocked, (el) =>
         el.child(

@@ -1592,9 +1592,9 @@ All of it is in `herdr.d.ts`. In short:
   `status` and `diff` leave out edits inside submodules and don't take a bare repository from `cwd`
   (pass `--git-dir`). Options that ask for more get it with the repository's or submodule's settings:
   `--textconv`, `--ext-diff`, `--ignore-submodules=none`, `--submodule=diff`, `--recurse-submodules`,
-  `describe --dirty`. `range-diff` and `status -v` stop with an error where the repository sets a
+  `describe --dirty`, `range-diff --ext-diff`. `range-diff` and `status -v` stop with an error where the repository sets a
   `textconv` program. The person's aliases work; the repository's don't. Everything else (`add`,
-  `commit`, `worktree add`, `fetch`, `archive`, `git` inside `sh -c`…) runs as in a terminal.
+  `commit`, `worktree add`, `fetch`, `archive`, `fsck`, `format-patch`, `whatchanged`, `git` inside `sh -c`…) runs as in a terminal.
   Output past 8 MiB is dropped; from another machine, output past about 6 MiB is an error.
   `hc(args)` (`hc read <t>` gives a terminal's text),
   `home()`, `appHome()`, `playSound("done" | "blocked" | file, { always? })` (silent in quiet hours unless `always`).

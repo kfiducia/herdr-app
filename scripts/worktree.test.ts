@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -427,18 +427,32 @@ test("remove leaves out submodules that were never checked out", async () => {
 
 for (const [what, settle, stops] of [
   ["a broken .git folder", async (lib: string) => { await mkdir(join(lib, ".git", "objects"), { recursive: true }); await writeFile(join(lib, ".git", "HEAD"), "broken\n"); }, true],
+  ["a .git folder that can't be opened", async (lib: string) => { await mkdir(join(lib, ".git", "objects"), { recursive: true }); await chmod(join(lib, ".git"), 0); }, true],
+  ["a folder that can't be opened", async (lib: string) => { await mkdir(join(lib, "src")); await chmod(join(lib, "src"), 0); }, true],
+  ["a .git link to nowhere", (lib: string) => symlink("/nowhere", join(lib, ".git")), true],
+  ["a link named like one of the worktree's files", (lib: string) => symlink("/nowhere", join(lib, "top.txt")), true],
+  ["an empty file named like one of the worktree's", (lib: string) => writeFile(join(lib, "top.txt"), ""), true],
   ["an empty .git file", (lib: string) => writeFile(join(lib, ".git"), ""), true],
   ["an empty file", (lib: string) => writeFile(join(lib, "__init__.py"), ""), true],
   ["a file named like one of the worktree's", (lib: string) => writeFile(join(lib, "top.txt"), "work"), true],
   ["the system's own files", async (lib: string) => { await mkdir(join(lib, "src")); await writeFile(join(lib, ".DS_Store"), "x"); await writeFile(join(lib, "src", "Thumbs.db"), "x"); }, false],
 ] as const) {
-  test(`remove ${stops ? "stops at" : "accepts"} a submodule folder with only ${what}`, async () => {
-    await withLinkedCheckout(async (_main, linked) => {
+  // Windows has neither these links nor folders closed to their owner.
+  test.skipIf(process.platform === "win32" && /link|opened/.test(what))(`remove ${stops ? "stops at" : "accepts"} a submodule folder with only ${what}`, async () => {
+    await withLinkedCheckout(async (main, linked) => {
       await writeFile(join(linked, "top.txt"), "top");
       fixtureGit(linked, "add", "top.txt");
       fixtureGit(linked, "update-index", "--add", "--cacheinfo", `160000,${fixtureGit(linked, "rev-parse", "HEAD")},my lib`);
       record(linked);
       await mkdir(join(linked, "my lib"));
+      // Another submodule, in order, makes the removal a forced one.
+      const library = join(main, "..", "library");
+      fixtureGit(main, "init", "--initial-branch=main", library);
+      await writeFile(join(library, "a.txt"), "one");
+      fixtureGit(library, "add", ".");
+      record(library);
+      fixtureGit(linked, "-c", "protocol.file.allow=always", "submodule", "add", library, "other");
+      record(linked);
       await settle(join(linked, "my lib"));
       // A status leaves out what's inside submodules.
       const dialog = removeDialog(linked, { exec: (program, args, options) => execute(program, args.flatMap(a => a === "status" ? [a, "--ignore-submodules=dirty"] : [a]), options) });
@@ -447,6 +461,7 @@ for (const [what, settle, stops] of [
       expect(dialog.worktree.error).toContain(stops ? "Couldn't check submodule my lib" : "");
       if (!stops) expect(dialog.worktree.error).toBe("");
       expect(existsSync(linked)).toBe(stops);
+      if (/opened/.test(what)) for (const name of [".git", "src"]) await chmod(join(linked, "my lib", name), 0o700).catch(() => {});
     });
   });
 }
@@ -470,13 +485,51 @@ test("remove handles a checkout with too many files to list", async () => {
         record(linked);
         if (edited) await writeFile(join(linked, "deep", "lib", "a.txt"), "two");
         const dialog = removeDialog(linked, { exec: async (program, args, options) =>
-          args[0] === "ls-files" && args[1] === "-s" && options?.cwd === linked ? cutOff() : execute(program, args.flatMap(a => a === "status" ? [a, "--ignore-submodules=dirty"] : [a]), options) });
+          args[0] === "ls-files" && args[1] === "-s" ? cutOff() : execute(program, args.flatMap(a => a === "status" ? [a, "--ignore-submodules=dirty"] : [a]), options) });
         await dialog.ready;
         expect(dialog.worktree.error).toBe("");
         expect(dialog.worktree.dirty).toBe(edited);
       });
     }
   }
+});
+
+test("remove asks for the file list only without a folder list", async () => {
+  for (const noTree of [false, true]) {
+    await withLinkedCheckout(async (_main, linked) => {
+      const asked: string[] = [];
+      const dialog = removeDialog(linked, { exec: (program, args, options) => {
+        asked.push(args[0]);
+        return noTree && args[0] === "ls-tree" ? { code: 128, stdout: "", stderr: "fatal: missing tree" } : execute(program, args, options);
+      } });
+      await dialog.ready;
+      expect(dialog.worktree.error).toBe("");
+      expect(asked.filter((a) => a === "ls-files")).toHaveLength(noTree ? 2 : 1); // one is for ignored files
+    });
+  }
+});
+
+test("remove names files git ignores, and counts new files whatever the settings", async () => {
+  await withLinkedCheckout(async (_main, linked) => {
+    await writeFile(join(linked, ".gitignore"), "*.env\nout/\n");
+    fixtureGit(linked, "add", ".");
+    record(linked);
+    const none = removeDialog(linked);
+    await none.ready;
+    expect(textOf(none.worktree.render({}).node)).not.toContain("Git ignores");
+    await mkdir(join(linked, "out"));
+    await writeFile(join(linked, "out", "a.js"), "x");
+    await writeFile(join(linked, "secret.env"), "x");
+    const dialog = removeDialog(linked);
+    await dialog.ready;
+    expect(dialog.worktree.dirty).toBe(false);
+    expect(textOf(dialog.worktree.render({}).node)).toContain("It has files Git ignores, such as secret.env, out/: they will be deleted.");
+    fixtureGit(linked, "config", "status.showUntrackedFiles", "no");
+    await writeFile(join(linked, "new.txt"), "x");
+    const hidden = removeDialog(linked);
+    await hidden.ready;
+    expect(hidden.worktree.dirty).toBe(true);
+  });
 });
 
 test("remove stops when .gitmodules can't be read", async () => {
@@ -493,7 +546,7 @@ test("remove stops when .gitmodules can't be read", async () => {
 });
 
 test("remove stops when a list of folders or submodules was cut off", async () => {
-  for (const [command, message] of [["ls-tree", "too many folders"], ["--get-regexp", "too many submodules"]]) {
+  for (const [command, message] of [["ls-tree", "too many files"], ["--get-regexp", "too many submodules"]]) {
     await withLinkedCheckout(async (_main, linked) => {
       const dialog = removeDialog(linked, {
         exec: async (program, args, options) => args.includes(command) || (command === "ls-tree" && args[0] === "ls-files") ? { code: 0, stdout: keptOutput, stderr: "" } : execute(program, args, options),
