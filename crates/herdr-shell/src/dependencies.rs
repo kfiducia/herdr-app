@@ -131,7 +131,8 @@ impl GitDependencyStore {
         run_command(name, "fetch", fetch)?;
 
         let mut rev_parse = git_command();
-        rev_parse.args(["rev-parse", "FETCH_HEAD"]);
+        // An annotated tag names a commit.
+        rev_parse.args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
         rev_parse.current_dir(&mirror);
         let commit = output_text(name, "resolve fetched commit", rev_parse)?;
         let commit = commit.trim();
@@ -1082,6 +1083,37 @@ mod tests {
             std::fs::read_to_string(&package.entry).unwrap(),
             "export const version = 1;"
         );
+    }
+
+    #[test]
+    fn an_annotated_tag_loads_and_is_recorded_as_its_commit() {
+        let fixture = GitFixture::new();
+        fixture.commit("export const version = 1;", "tagged");
+        let commit = fixture.head();
+        git(&fixture.remote, &["tag", "--annotate", "--message", "v1", "v1"]);
+        fixture.commit("export const version = 2;", "later");
+        let file = format!("file://{}", fixture.remote.display());
+        for dependency in [
+            serde_json::json!({ "git": fixture.remote.to_string_lossy(), "tag": "v1" }),
+            serde_json::json!(format!("{file}#v1")),
+        ] {
+            let source = serde_json::json!({
+                "id": "com.example.fixture", "name": "Fixture", "entry": "main.js",
+                "dependencies": { "omarchy-ui": dependency }
+            }).to_string();
+            let store = GitDependencyStore::new(fixture.cache.clone());
+            let version = |source: &str| {
+                let manifest = PluginManifest::parse(source).unwrap();
+                std::fs::read_to_string(&store.materialize_all(&manifest).unwrap()["omarchy-ui"].entry).unwrap()
+            };
+            assert_eq!(version(&source), "export const version = 1;");
+            let pinned = store.pin(&source).unwrap().unwrap();
+            assert!(pinned.contains(&commit), "{pinned}");
+            assert_eq!(version(&pinned), "export const version = 1;");
+            std::fs::remove_dir_all(&fixture.cache).unwrap();
+            assert_eq!(version(&pinned), "export const version = 1;");
+            std::fs::remove_dir_all(&fixture.cache).unwrap();
+        }
     }
 
     #[test]

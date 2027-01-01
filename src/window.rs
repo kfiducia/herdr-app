@@ -8025,6 +8025,59 @@ mod tests {
     }
 
     #[test]
+    fn project_mods_that_wait_are_offered_again() {
+        in_own_process("project_mods_offered_again");
+    }
+
+    #[gpui::test]
+    fn project_mods_offered_again(cx: &mut gpui::TestAppContext) {
+        if !running_alone("project_mods_offered_again") { return; }
+        use serde_json::json;
+        use super::Tab;
+        let home = crate::mods::app_dir();
+        let repo = home.join("repo");
+        let dir = repo.join(".herdr/mods/probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(crate::spawn::command("git").arg("init").arg(&repo).status().unwrap().success());
+        std::fs::write(dir.join("main.js"), "export default () => null;").unwrap();
+        let repo = crate::project_mods::main_checkout(repo.to_str().unwrap()).unwrap().unwrap();
+        // Approved before commits were recorded.
+        let (records, _) = crate::project_mods::offer(&home, &repo, &Default::default()).unwrap().unwrap().decide(&home, true).unwrap();
+        let installed = crate::project_mods::views(&home, &records).into_values().next().unwrap().dir;
+        std::fs::write(installed.join("gpui-shell.json"), json!({
+            "id": "com.example.probe", "name": "Probe", "entry": "main.js", "dependencies": { "ui": "https://example.invalid/ui#main" }
+        }).to_string()).unwrap();
+
+        let (view, cx) = open_window(cx, "side", "export default () => null;", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        cx.run_until_parked();
+        view.update_in(cx, |this, window, cx| {
+            this.model.add_space("a", "A", &repo, Tab::new("ta", "", "pa", "t1"));
+            this.model.add_space_unshown("b", "B", home.to_str().unwrap(), Tab::new("tb", "", "pb", "t2"));
+            this.sync(window, cx);
+            this.track_projects(window, cx, true);
+        });
+        cx.run_until_parked();
+        for _ in 0..2 {
+            view.update_in(cx, |this, window, cx| {
+                let offer = this.project_offer().expect("offered");
+                assert!(offer.again);
+                this.decide_project(&offer, false, window, cx);
+            });
+            cx.run_until_parked();
+            view.update_in(cx, |this, window, cx| this.track_projects(window, cx, true));
+            cx.run_until_parked();
+            view.update_in(cx, |this, _, _| assert!(this.project_offer().is_none(), "not while the person stays"));
+            for space in ["b", "a"] {
+                view.update_in(cx, |this, window, cx| {
+                    this.run("space.select", json!({ "id": space }), window, cx);
+                    this.track_projects(window, cx, false);
+                });
+                cx.run_until_parked();
+            }
+        }
+    }
+
+    #[test]
     fn project_input_survives_space_switches() {
         in_own_process("project_input_focus");
     }
@@ -8045,7 +8098,7 @@ mod tests {
                 render() { return div().w(180).h(60).track_focus(this.input); }
             }"#).unwrap();
         let repo = crate::project_mods::main_checkout(repo.to_str().unwrap()).unwrap().unwrap();
-        let offer = crate::project_mods::offer(&repo, &Default::default()).unwrap().unwrap();
+        let offer = crate::project_mods::offer(&crate::mods::app_dir(), &repo, &Default::default()).unwrap().unwrap();
         let (records, _) = offer.decide(&home, true).unwrap();
         let id = crate::project_mods::views(&home, &records).into_keys().next().unwrap();
         let sidebar = r#"import { View, div } from "gpui-kit";
@@ -8129,7 +8182,7 @@ mod tests {
         run(cx, "space.select", json!({"id":"b"}));
         let source = std::fs::read_to_string(dir.join("main.js")).unwrap();
         std::fs::write(dir.join("main.js"), source.replace("this.input.focus();", "")).unwrap();
-        let update = crate::project_mods::offer(&repo, &records[&repo]).unwrap().unwrap();
+        let update = crate::project_mods::offer(&crate::mods::app_dir(), &repo, &records[&repo]).unwrap().unwrap();
         let (records, _) = update.decide(&home, true).unwrap();
         view.update_in(cx, |this, window, cx| {
             let views = crate::project_mods::views(&home, &records);
@@ -8201,7 +8254,7 @@ mod tests {
         let cwd = repo.to_str().unwrap();
         let checkout = crate::project_mods::main_checkout(cwd).unwrap().unwrap();
         let repo = checkout.as_str();
-        let offer = crate::project_mods::offer(repo, &Default::default()).unwrap().unwrap();
+        let offer = crate::project_mods::offer(&crate::mods::app_dir(), repo, &Default::default()).unwrap().unwrap();
         let (records, _) = offer.decide(&home, true).unwrap();
         let id = crate::project_mods::views(&home, &records).into_keys().next().unwrap();
         let (view, cx) = open_heavy(cx, 1);
@@ -8264,7 +8317,7 @@ mod tests {
         }));
         cx.run_until_parked();
         std::fs::write(dir.join("main.js"), heavy_mod(1, 1)).unwrap();
-        let update = crate::project_mods::offer(repo, &records[repo]).unwrap().unwrap();
+        let update = crate::project_mods::offer(&crate::mods::app_dir(), repo, &records[repo]).unwrap().unwrap();
         let (records, _) = update.decide(&home, true).unwrap();
         cx.update(|window, cx| view.update(cx, |this, cx| {
             let views = crate::project_mods::views(&home, &records);
