@@ -39,7 +39,8 @@
     "vendor/ghostty/pkg/wuffs/build.zig.zon",
     "vendor/ghostty/pkg/wuffs/build.zig",
     "vendor/ghostty/pkg/simdutf/vendor/simdutf.h",
-    "vendor/ghostty/pkg/simdutf/vendor/simdutf.cpp"
+    "vendor/ghostty/pkg/simdutf/vendor/simdutf.cpp",
+    "distribution/kelpie-pair-commit"
   ],
   "components": [
     {
@@ -59,7 +60,9 @@
     {
       "name": "LLRT (bundled by quickjs-jit-stdlib)",
       "source": "https://github.com/longbridge/quickjs-jit/tree/84f0856f704b515aba7e08905abc6666efd7bac1/stdlib",
-      "files": ["licenses/LLRT-NOTICE.txt"]
+      "files": [
+        "licenses/LLRT-NOTICE.txt"
+      ]
     },
     {
       "name": "QuickJS / quickjs-ng (embedded by quickjs-jit-sys)",
@@ -207,6 +210,81 @@
       "source": "Ram path adapted from https://github.com/herdrdev/herdr/blob/HEAD/assets/logo.svg (Apache-2.0). Herdr 98 artwork is drawn by defaults/mods/win98/art/generate.ts, under the app's Apache-2.0 license.",
       "files": [
         "LICENSE"
+      ]
+    },
+    {
+      "name": "kelpie-pair (Herdr.app's Pair a Phone helper, macOS)",
+      "source": "https://github.com/kfiducia/kelpie/tree/91aedb573973e5a93ba3adfc91cd8f86edaae681",
+      "files": [
+        "licenses/kelpie-pair/Kelpie-LICENSE.txt",
+        "licenses/kelpie-pair/Kelpie-NOTICE.txt"
+      ]
+    },
+    {
+      "name": "libcrux ML-DSA-44 (kelpie-pair)",
+      "source": "https://github.com/kfiducia/kelpie/tree/91aedb573973e5a93ba3adfc91cd8f86edaae681/Sources/CLibcrux",
+      "files": [
+        "licenses/kelpie-pair/libcrux-LICENSE.txt",
+        "licenses/kelpie-pair/libcrux-NOTICE.txt"
+      ]
+    },
+    {
+      "name": "SwiftNIO (kelpie-pair)",
+      "source": "https://github.com/apple/swift-nio/tree/7934ad32eaff7925ae07ec4eb1b06e7cfaabd0c8",
+      "files": [
+        "licenses/kelpie-pair/Apache-2.0.txt",
+        "licenses/kelpie-pair/swift-nio-NOTICE.txt"
+      ]
+    },
+    {
+      "name": "SwiftNIO SSH, Kelpie's fork (kelpie-pair)",
+      "source": "https://github.com/kfiducia/swift-nio-ssh/tree/81820f4dac2264d273b761f6fd9455ff0d11b84a",
+      "files": [
+        "licenses/kelpie-pair/Apache-2.0.txt"
+      ]
+    },
+    {
+      "name": "SwiftNIO Transport Services (kelpie-pair)",
+      "source": "https://github.com/apple/swift-nio-transport-services/tree/67787bb645a5e67d2edcdfbe48a216cc549222d5",
+      "files": [
+        "licenses/kelpie-pair/Apache-2.0.txt"
+      ]
+    },
+    {
+      "name": "Swift Crypto (kelpie-pair)",
+      "source": "https://github.com/apple/swift-crypto/tree/b0b1963823fe828065ef49c09c8c9489f43cf7be",
+      "files": [
+        "licenses/kelpie-pair/Apache-2.0.txt",
+        "licenses/kelpie-pair/swift-crypto-NOTICE.txt"
+      ]
+    },
+    {
+      "name": "SwiftASN1 (kelpie-pair)",
+      "source": "https://github.com/apple/swift-asn1/tree/811e7af3a1829600a9bc34e03ff70d2e849c28c7",
+      "files": [
+        "licenses/kelpie-pair/swift-asn1-LICENSE.txt",
+        "licenses/kelpie-pair/swift-asn1-NOTICE.txt"
+      ]
+    },
+    {
+      "name": "Swift Atomics (kelpie-pair)",
+      "source": "https://github.com/apple/swift-atomics/tree/0442cb5a3f98ab802acb777929fdb446bda11a34",
+      "files": [
+        "licenses/kelpie-pair/Apache-2.0-runtime-exception.txt"
+      ]
+    },
+    {
+      "name": "Swift Collections (kelpie-pair)",
+      "source": "https://github.com/apple/swift-collections/tree/1fafba0208bc3daf47ecd707fc41d2f40c4337e7",
+      "files": [
+        "licenses/kelpie-pair/Apache-2.0-runtime-exception.txt"
+      ]
+    },
+    {
+      "name": "Swift System (kelpie-pair)",
+      "source": "https://github.com/apple/swift-system/tree/640e5755b5826f4437eaeedd366fd776737db62c",
+      "files": [
+        "licenses/kelpie-pair/swift-system-LICENSE.txt"
       ]
     }
   ]
