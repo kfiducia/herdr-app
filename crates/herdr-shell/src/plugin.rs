@@ -95,6 +95,7 @@ pub struct GitDependency {
     git: String,
     branch: Option<String>,
     tag: Option<String>,
+    commit: Option<String>,
     entry: String,
     reference: Option<String>,
     package_entry: bool,
@@ -115,6 +116,9 @@ struct GitDependencyObject {
     branch: Option<String>,
     #[serde(default)]
     tag: Option<String>,
+    /// The full commit to load, whatever the branch or tag names now.
+    #[serde(default)]
+    commit: Option<String>,
     #[serde(default = "default_dependency_entry")]
     entry: String,
 }
@@ -132,6 +136,7 @@ impl TryFrom<GitDependencyFile> for GitDependency {
                 git: object.git,
                 branch: object.branch,
                 tag: object.tag,
+                commit: object.commit,
                 entry: object.entry,
                 reference: None,
                 package_entry: false,
@@ -142,6 +147,7 @@ impl TryFrom<GitDependencyFile> for GitDependency {
                     git,
                     branch: None,
                     tag: None,
+                    commit: None,
                     entry: default_dependency_entry(),
                     reference,
                     package_entry: true,
@@ -217,6 +223,40 @@ fn valid_github_component(component: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
+pub(crate) fn is_commit_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether a manifest's source has Git dependencies that may load another
+/// commit next time. A manifest that doesn't parse loads nothing.
+pub fn has_moving_dependencies(source: &str) -> bool {
+    PluginManifest::parse(source)
+        .is_ok_and(|manifest| manifest.dependencies.values().any(|d| d.commit().is_none()))
+}
+
+/// Whether a manifest's source names Git dependencies at all.
+pub fn has_dependencies(source: &str) -> bool {
+    PluginManifest::parse(source).is_ok_and(|manifest| !manifest.dependencies.is_empty())
+}
+
+/// Fetches a manifest's Git dependencies and returns its source with the
+/// commit each one resolved to, so every later load gets the same code. `None`
+/// when there is nothing to record.
+pub fn pin_dependencies(source: &str) -> anyhow::Result<Option<String>> {
+    pin_with(source, crate::dependencies::GitDependencyStore::for_user)
+}
+
+pub(crate) fn pin_with(
+    source: &str,
+    store: impl FnOnce() -> anyhow::Result<crate::dependencies::GitDependencyStore>,
+) -> anyhow::Result<Option<String>> {
+    // An id may be a tag's own: only fetching it tells its commit.
+    if !has_dependencies(source) {
+        return Ok(None);
+    }
+    store()?.pin(source)
+}
+
 impl GitDependency {
     pub fn git(&self) -> &str {
         &self.git
@@ -228,6 +268,12 @@ impl GitDependency {
 
     pub fn tag(&self) -> Option<&str> {
         self.tag.as_deref()
+    }
+
+    /// The one commit this dependency always loads, if it names one: `commit`,
+    /// or a string dependency whose `#ref` is a full commit id.
+    pub fn commit(&self) -> Option<&str> {
+        self.commit.as_deref().or_else(|| self.reference().filter(|r| is_commit_id(r)))
     }
 
     pub fn entry(&self) -> &str {
@@ -437,6 +483,13 @@ fn validate_dependencies(
                 )));
             }
             continue;
+        }
+        if let Some(commit) = &dependency.commit
+            && !is_commit_id(commit)
+        {
+            return Err(ManifestProblem::Dependencies(format!(
+                "`{name}.commit` must be a full commit id, not `{commit}`"
+            )));
         }
         let reference = match (&dependency.branch, &dependency.tag) {
             (Some(branch), None) if !branch.trim().is_empty() => branch,

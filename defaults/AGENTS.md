@@ -1248,6 +1248,10 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   main checkout. All its worktrees use that copy. Git submodules do not
   offer project mods. Herdr asks before copying
   them into app-home `mods/.projects/` and again when the files change.
+  Git `dependencies` in a mod's `gpui-shell.json` are fetched then and recorded by
+  commit, so a moved branch or tag loads only after the project's files change and
+  are approved again. To update one sooner, name its `commit` in the project
+  (older Herdr versions refuse a `gpui-shell.json` with that field).
   Edit the project source and leave the installed copies and
   `project-mods.json` to Herdr. No links, link handlers, layouts or settings.
   The focused terminal determines which project entries appear in the

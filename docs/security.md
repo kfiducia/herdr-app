@@ -13,7 +13,11 @@ Layouts can load mods. Check those references too.
 
 A local Git repository can offer views from `.herdr/mods/<name>/` in the main checkout, including when you work in a linked worktree. Review all of them before accepting. These mods have the same privileges as personal mods. Switching projects hides their palette entries and floating views. Hidden views keep their state and can still run code. Remote and WSL terminals don't offer project mods.
 
-Herdr reads up to 1,024 entries, 16 levels and 16 MiB, rejects links, and hashes the captured files with SHA-256. Approval installs that snapshot under `mods/.projects/` in the app home. Only installed views run. Project link handlers are disabled. Herdr records the checkout path, approval, installed names and hashes, and last declined version in `project-mods.json`. “Not now” leaves the installed version working. Changes, including removals, require approval. Edited copies stay on disk when replaced.
+Herdr reads up to 1,024 entries, 16 levels and 16 MiB, rejects links, and hashes the captured files with SHA-256. Approval installs that snapshot under `mods/.projects/` in the app home. Only installed views run. Project link handlers are disabled. Herdr records the checkout path, approval, installed names and hashes, and last declined version in `project-mods.json`. “Not now” leaves the installed version working, except for mods that wait for a new approval (below). Changes, including removals, require approval. Edited copies stay on disk when replaced.
+
+Approving also fetches the Git dependencies that a mod's `gpui-shell.json` names, and records the commit of each. The mod loads those commits from then on, even if a branch or tag moves; approving changed project files records them anew. If a dependency can't be fetched, nothing is approved. A mod with such dependencies that was approved before commits were recorded stays off until you approve it once more; after “Not now”, Herdr asks again when you next come back to the project or start the app. The file must be named `gpui-shell.json`, in lower case.
+
+Installed copies name the commit in a `commit` field next to `branch` or `tag`. Herdr versions without this field refuse a `gpui-shell.json` that has it: after going back to one, close Herdr, take the project out of `project-mods.json` in the app home, and approve its mods again when Herdr asks. Add `commit` to a shared project only when everyone has updated.
 
 ## What stays on disk
 

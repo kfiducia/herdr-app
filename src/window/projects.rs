@@ -21,6 +21,8 @@ pub(super) struct Projects {
     cwd: Option<String>,
     repo: Option<String>,
     offer: Option<Arc<Offer>>,
+    /// Answered "Not now": not shown again until the person comes back to the project.
+    later: Option<Arc<Offer>>,
     busy: bool,
     check: bool,
 }
@@ -203,7 +205,7 @@ impl AppWindow {
             let answer = cx.background_executor().spawn(async move {
                 let Ok(repo) = project::main_checkout(&asked) else { return None };
                 let result = match &repo {
-                    Some(r) => project::offer(r, records.get(r).unwrap_or(&Default::default())),
+                    Some(r) => project::offer(&mods::app_dir(), r, records.get(r).unwrap_or(&Default::default())),
                     None => Ok(None),
                 };
                 Some((repo, result))
@@ -219,7 +221,8 @@ impl AppWindow {
                     match result {
                         Ok(offer) => {
                             this.projects.errors.remove(&repo);
-                            this.projects.offer = offer.map(Arc::new);
+                            let later = this.projects.later.as_ref();
+                            this.projects.offer = offer.filter(|o| later.is_none_or(|l| !l.is(o))).map(Arc::new);
                         }
                         Err(e) => {
                             let message = e.to_string();
@@ -241,6 +244,7 @@ impl AppWindow {
             self.remember_project_input(window, cx);
         }
         self.projects.repo = repo;
+        self.projects.later = None;
         if self.projects.views.is_empty() { return; }
         if self.copies.get("overlay:palette").is_some_and(|c| c.inst.props["projects"].as_array().is_some_and(|entries| !entries.is_empty())) {
             self.close_overlay("palette", window, cx);
@@ -296,9 +300,15 @@ impl AppWindow {
         mod_overlay(&folder.dir)
     }
 
-    fn decide_project(&mut self, offer: &Arc<Offer>, yes: bool, window: &mut Window, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(super) fn project_offer(&self) -> Option<Arc<Offer>> {
+        self.projects.offer.clone()
+    }
+
+    pub(super) fn decide_project(&mut self, offer: &Arc<Offer>, yes: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.project_cwd(window, cx) != self.projects.cwd || !self.projects.offer.as_ref().is_some_and(|o| Arc::ptr_eq(o, offer)) { return; }
         let offer = self.projects.offer.take().unwrap();
+        self.projects.later = (!yes).then(|| offer.clone());
         self.projects.busy = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -315,14 +325,16 @@ impl AppWindow {
                 this.projects.busy = false;
                 match result {
                     Ok((records, Some(views), saved)) => {
-                        let old = this.projects.records.remove(&repo);
+                        // The same files approved again replaced their copies in place.
+                        let old = this.projects.records.remove(&repo)
+                            .filter(|old| old.approved != records.get(&repo).and_then(|r| r.approved.clone()));
                         let closing = this.apply_projects(Some(&repo), records, views, window, cx);
                         if let Some(path) = saved { this.layout_notice("Kept previous project mods", &path.display().to_string(), window, cx); }
                         this.projects.busy = true;
                         return Some((old.unwrap_or_default(), closing));
                     }
                     Ok((records, None, _)) => this.projects.records = records,
-                    Err(e) => this.error_notice("Could not save project mods", &e.to_string(), window, cx),
+                    Err(e) => this.error_notice(if yes { "Could not install project mods" } else { "Could not save your answer" }, &format!("{e:#}"), window, cx),
                 }
                 None
             });
@@ -381,7 +393,8 @@ impl AppWindow {
         let offer = self.projects.offer.as_ref()?;
         let update = self.projects.records.get(&offer.repo).is_some_and(|r| r.approved.is_some());
         let count = offer.names.len();
-        let title = if update { "Project mods changed. Update?".into() }
+        let title = if offer.again { "Use this project's mods again?".into() }
+            else if update { "Project mods changed. Update?".into() }
             else if count == 1 { "This project has 1 mod. Use it?".into() }
             else { format!("This project has {count} mods. Use them?") };
         let button = |label: &'static str, yes| {
@@ -396,7 +409,9 @@ impl AppWindow {
             .child(title).child(div().text_color(c("dim")).child(offer.repo.clone()))
             .child(if count == 0 { "Remove all project mods".into() } else { offer.names.join(", ") })
             .child("These mods can run programs as you.")
+            .children(offer.fetches.then_some("They also use code from Git: Herdr fetches it now and keeps that version."))
+            .children(offer.again.then_some("You approved them before Herdr kept versions, so they stay off until you do it again."))
             .child(div().flex().justify_end().gap(settings::z(8.0)).child(button("Not now", false))
-                .child(button(if update { "Update" } else { "Use mods" }, true))).into_any_element())
+                .child(button(if update && !offer.again { "Update" } else { "Use mods" }, true))).into_any_element())
     }
 }

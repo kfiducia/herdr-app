@@ -1,5 +1,6 @@
 //! Repository files are only data until a person approves the captured bytes.
 use crate::{mods, persist};
+use herdr_shell::plugin::{MANIFEST_FILE, has_dependencies, has_moving_dependencies, pin_dependencies};
 use anyhow::{Result, ensure, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,6 +35,10 @@ pub struct View {
 pub struct Offer {
     pub repo: String,
     pub names: Vec<String>,
+    /// Approving fetches Git dependencies.
+    pub fetches: bool,
+    /// These files were approved before, but wait: see `waits`.
+    pub again: bool,
     digest: String,
     files: Files,
 }
@@ -83,13 +88,27 @@ pub fn views(home: &Path, records: &Records) -> BTreeMap<String, View> {
         for name in record.mods.keys() {
             let id = mod_id(repo, name);
             let dir = generation(home, repo, digest).join(&id);
-            if dir.join("main.js").is_file() {
+            if dir.join("main.js").is_file() && !moving(&dir) {
                 let manifest = fs::read(dir.join("mod.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
                 out.insert(id, View { dir, manifest, repo: repo.clone(), name: name.clone() });
             }
         }
     }
     out
+}
+
+/// Whether an installed mod has a Git dependency without its commit. It stays off.
+fn moving(dir: &Path) -> bool {
+    fs::read_to_string(dir.join(MANIFEST_FILE)).is_ok_and(|s| has_moving_dependencies(&s))
+}
+
+/// Whether approved mods stay off until approved again: they were approved
+/// before commits were recorded.
+fn waits(home: &Path, repo: &str, record: &Record) -> bool {
+    record.approved.as_ref().is_some_and(|digest| {
+        let root = generation(home, repo, digest);
+        record.mods.keys().any(|name| moving(&root.join(mod_id(repo, name))))
+    })
 }
 
 pub fn main_checkout(cwd: &str) -> Result<Option<String>> {
@@ -169,7 +188,7 @@ fn hash(files: &Files) -> String {
     format!("{:x}", h.finalize())
 }
 
-pub fn offer(repo: &str, record: &Record) -> Result<Option<Offer>> {
+pub fn offer(home: &Path, repo: &str, record: &Record) -> Result<Option<Offer>> {
     let mut root = PathBuf::from(repo);
     let mut files = Files::new();
     for part in [".herdr", "mods"] {
@@ -182,6 +201,10 @@ pub fn offer(repo: &str, record: &Record) -> Result<Option<Offer>> {
     }
     let mut names = Vec::new();
     for path in files.keys() {
+        // A disk that ignores case would load it all the same.
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| path.components().count() == 2 && *n != MANIFEST_FILE) {
+            ensure!(!name.eq_ignore_ascii_case(MANIFEST_FILE), "Rename {} to {MANIFEST_FILE}", path.display());
+        }
         if let Some(parent) = path.parent().filter(|p| p.components().count() == 1)
             && path.ends_with("main.js")
         {
@@ -194,10 +217,15 @@ pub fn offer(repo: &str, record: &Record) -> Result<Option<Offer>> {
         }
     }
     let digest = hash(&files);
-    if (names.is_empty() && record.mods.is_empty()) || record.approved.as_ref() == Some(&digest) || record.declined.as_ref() == Some(&digest) {
+    let fetches = names.iter().filter_map(|name| files.get(&Path::new(name).join(MANIFEST_FILE)))
+        .any(|manifest| std::str::from_utf8(&manifest.bytes).is_ok_and(has_dependencies));
+    let same = record.approved.as_ref() == Some(&digest);
+    // "Not now" keeps the installed version working; mods that wait have none.
+    let settled = (same || record.declined.as_ref() == Some(&digest)) && !waits(home, repo, record);
+    if (names.is_empty() && record.mods.is_empty()) || settled {
         return Ok(None);
     }
-    Ok(Some(Offer { repo: repo.into(), names, files, digest }))
+    Ok(Some(Offer { repo: repo.into(), names, fetches, again: same, files, digest }))
 }
 
 fn installed_hash(path: &Path) -> Result<String> {
@@ -206,7 +234,12 @@ fn installed_hash(path: &Path) -> Result<String> {
 }
 
 impl Offer {
-    fn stage(&self, tmp: &Path, record: &mut Record) -> Result<()> {
+    /// The same files of the same project.
+    pub fn is(&self, other: &Self) -> bool {
+        (&self.repo, &self.digest) == (&other.repo, &other.digest)
+    }
+
+    fn stage(&self, tmp: &Path, record: &mut Record, pin: impl Fn(&str) -> Result<Option<String>>) -> Result<()> {
         let repo = key(&self.repo);
         for name in &self.names {
             let id = mod_id(&self.repo, name);
@@ -234,6 +267,9 @@ impl Offer {
                         }
                         text = serde_json::to_string(&manifest)?;
                     }
+                    if rel == Path::new(MANIFEST_FILE) && let Some(pinned) = pin(&text)? {
+                        text = pinned;
+                    }
                     file.write_all(text.as_bytes())?;
                 } else {
                     file.write_all(bytes)?;
@@ -246,12 +282,19 @@ impl Offer {
                     file.set_permissions(permissions)?;
                 }
             }
+            // The disk decides which names are one file.
+            ensure!(!moving(&dir), "{name}/{MANIFEST_FILE} has another spelling or a dependency without its commit");
             record.mods.insert(name.clone(), installed_hash(&dir)?);
         }
         Ok(())
     }
 
+    /// Approving fetches the mods' Git dependencies, to record which commits were approved.
     pub fn decide(&self, home: &Path, approve: bool) -> Result<(Records, Option<PathBuf>)> {
+        self.decide_with(home, approve, pin_dependencies)
+    }
+
+    fn decide_with(&self, home: &Path, approve: bool, pin: impl Fn(&str) -> Result<Option<String>>) -> Result<(Records, Option<PathBuf>)> {
         let mut all = records(home)?;
         let record = all.entry(self.repo.clone()).or_default();
         let mut kept = None;
@@ -265,7 +308,7 @@ impl Offer {
                 let tmp = parent.join(format!("tmp-{nonce}"));
                 fs::create_dir(&tmp)?;
                 let result = (|| -> Result<()> {
-                    self.stage(&tmp, record)?;
+                    self.stage(&tmp, record, pin)?;
                     if dest.try_exists()? {
                         if checked(&dest)?.is_dir() && record.mods.iter().all(|(name, expected)| {
                             installed_hash(&dest.join(mod_id(&self.repo, name))).is_ok_and(|h| &h == expected)
@@ -335,12 +378,12 @@ mod tests {
             fs::write(root.join(name).join("main.js"), "v1")?;
         }
         fs::write(root.join("demo/mod.json"), br#"{"palette":[{"command":"mod.open","args":{"name":"demo"}}]}"#)?;
-        let first = offer(repo, &Record::default())?.unwrap();
+        let first = offer(&home, repo, &Record::default())?.unwrap();
         let (declined, _) = first.decide(&home, false)?;
-        assert!(offer(repo, &declined[repo])?.is_none());
+        assert!(offer(&home, repo, &declined[repo])?.is_none());
         assert!(!home.join("mods").exists());
         fs::write(root.join("demo/main.js"), "v2")?;
-        let second = offer(repo, &declined[repo])?.unwrap();
+        let second = offer(&home, repo, &declined[repo])?.unwrap();
         fs::remove_dir_all(&root)?;
         let personal = home.join("mods").join(format!("project-{}-demo", key(repo)));
         fs::create_dir_all(&personal)?;
@@ -354,13 +397,100 @@ mod tests {
         assert_eq!(demo.manifest["palette"][0]["args"]["name"], *id);
         assert_eq!(fs::read_to_string(demo.dir.join("main.js"))?, "v2");
         fs::write(demo.dir.join("main.js"), "edited")?;
-        let removal = offer(repo, &approved[repo])?.unwrap();
+        let removal = offer(&home, repo, &approved[repo])?.unwrap();
         let (empty, _) = removal.decide(&home, true)?;
         assert!(views(&home, &empty).is_empty());
         assert_eq!(retire(&home, repo, approved[repo].clone()).into_iter().collect::<Result<Vec<_>>>()?, vec![demo.dir.clone()]);
         assert!(!installed[&mod_id(repo, "other")].dir.exists());
         let (_, backup) = second.decide(&home, true)?;
         assert_eq!(fs::read_to_string(backup.unwrap().join(id).join("main.js"))?, "edited");
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn approval_records_the_commits_of_git_dependencies() -> Result<()> {
+        let home = scratch("commits");
+        let repo = home.join("repo");
+        let dir = repo.join(".herdr/mods/demo");
+        let repo = repo.to_str().unwrap();
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("main.js"), "v1")?;
+        let manifest = |reference: &str| json!({
+            "id": "com.example.demo", "name": "Demo", "entry": "main.js",
+            "dependencies": { "ui": format!("https://example.invalid/ui#{reference}") }
+        }).to_string();
+        let commit = "a".repeat(40);
+        fs::write(dir.join(MANIFEST_FILE), manifest("main"))?;
+        let first = offer(&home, repo, &Record::default())?.unwrap();
+
+        // A dependency that can't be fetched approves nothing.
+        assert!(first.decide_with(&home, true, |_| anyhow::bail!("offline")).is_err());
+        assert!(records(&home)?.is_empty());
+
+        let (approved, _) = first.decide_with(&home, true, |_| Ok(Some(manifest(&commit))))?;
+        let installed = views(&home, &approved).remove(&mod_id(repo, "demo")).unwrap().dir;
+        assert!(fs::read_to_string(installed.join(MANIFEST_FILE))?.contains(&commit));
+        assert!(offer(&home, repo, &approved[repo])?.is_none());
+
+        // An approval from before commits were recorded waits, and asks until it is given again.
+        fs::write(installed.join(MANIFEST_FILE), manifest("main"))?;
+        assert!(views(&home, &approved).is_empty());
+        let again = offer(&home, repo, &approved[repo])?.unwrap();
+        assert!(again.again && again.fetches);
+        let (declined, _) = again.decide(&home, false)?;
+        assert!(views(&home, &declined).is_empty());
+        assert!(offer(&home, repo, &declined[repo])?.is_some_and(|o| o.is(&again)));
+        // So do changed files, while the approved ones wait.
+        fs::write(dir.join("main.js"), "v2")?;
+        let changed = offer(&home, repo, &declined[repo])?.unwrap();
+        assert!(!changed.again && !changed.is(&again));
+        let (declined, _) = changed.decide(&home, false)?;
+        assert!(offer(&home, repo, &declined[repo])?.is_some());
+        let (approved, _) = changed.decide_with(&home, true, |_| Ok(Some(manifest(&commit))))?;
+        assert_eq!(views(&home, &approved).len(), 1);
+        assert!(offer(&home, repo, &approved[repo])?.is_none());
+        // With every commit in place, "Not now" to a change keeps the installed version.
+        fs::write(dir.join("main.js"), "v3")?;
+        let (declined, _) = offer(&home, repo, &approved[repo])?.unwrap().decide(&home, false)?;
+        assert_eq!(views(&home, &declined).len(), 1);
+        assert!(offer(&home, repo, &declined[repo])?.is_none());
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_package_manifest_has_one_spelling() -> Result<()> {
+        let home = scratch("spelling");
+        let repo = home.join("repo");
+        let dir = repo.join(".herdr/mods/demo");
+        let repo = repo.to_str().unwrap();
+        fs::create_dir_all(dir.join("lib"))?;
+        fs::write(dir.join("main.js"), "v1")?;
+        let manifest = json!({
+            "id": "com.example.demo", "name": "Demo", "entry": "main.js",
+            "dependencies": { "ui": "https://example.invalid/ui#main" }
+        }).to_string();
+        // Only the mod's own folder is read for one.
+        fs::write(dir.join("lib/GPUI-Shell.json"), &manifest)?;
+        let plain = offer(&home, repo, &Record::default())?.unwrap();
+        assert!(!plain.fetches);
+        // One that names its commit is fetched on approval as well.
+        fs::write(dir.join(MANIFEST_FILE), manifest.replace("#main", &format!("#{}", "1".repeat(40))))?;
+        assert!(offer(&home, repo, &Record::default())?.unwrap().fetches);
+        fs::remove_file(dir.join(MANIFEST_FILE))?;
+        fs::write(dir.join("GPUI-Shell.json"), &manifest)?;
+        let error = offer(&home, repo, &Record::default()).err().unwrap().to_string();
+        assert!(error.contains("Rename"), "{error}");
+        fs::remove_file(dir.join("GPUI-Shell.json"))?;
+
+        // A spelling only the disk knows to be the same: it is never installed without its commits.
+        fs::write(dir.join("gpui-\u{17f}hell.json"), &manifest)?;
+        let odd = offer(&home, repo, &Record::default())?.unwrap();
+        match odd.decide(&home, true) {
+            Ok((records, _)) => assert!(!moving(&views(&home, &records)[&mod_id(repo, "demo")].dir)),
+            Err(e) => assert!(records(&home)?.is_empty(), "{e}"),
+        }
         fs::remove_dir_all(home)?;
         Ok(())
     }
@@ -372,12 +502,12 @@ mod tests {
         let home = scratch("links");
         let repo = home.to_str().unwrap();
         symlink(&home, home.join(".herdr"))?;
-        assert!(offer(repo, &Record::default()).is_err());
+        assert!(offer(&home, repo, &Record::default()).is_err());
         fs::remove_file(home.join(".herdr"))?;
         let dir = home.join(".herdr/mods/demo");
         fs::create_dir_all(&dir)?;
         symlink(home.join("outside"), dir.join("main.js"))?;
-        assert!(offer(repo, &Record::default()).is_err());
+        assert!(offer(&home, repo, &Record::default()).is_err());
         fs::remove_dir_all(home)?;
         Ok(())
     }
@@ -410,7 +540,7 @@ mod tests {
         fs::write(dir.join("main.js"), "v1")?;
         let generated = ["jsconfig.json", "gpui-kit.d.ts"];
         for name in generated { fs::write(dir.join(name), "generated")?; }
-        let (records, _) = offer(repo, &Record::default())?.unwrap().decide(&home, true)?;
+        let (records, _) = offer(&home, repo, &Record::default())?.unwrap().decide(&home, true)?;
         let installed = &views(&home, &records)[&mod_id(repo, "demo")].dir;
         for name in generated {
             assert!(!installed.join(name).exists());
@@ -418,9 +548,9 @@ mod tests {
             fs::remove_file(dir.join(name))?;
         }
         assert_eq!(installed_hash(installed)?, records[repo].mods["demo"]);
-        assert!(offer(repo, &records[repo])?.is_none());
+        assert!(offer(&home, repo, &records[repo])?.is_none());
         fs::write(dir.join("nested/jsconfig.json"), "asset")?;
-        assert!(offer(repo, &records[repo])?.is_some());
+        assert!(offer(&home, repo, &records[repo])?.is_some());
         fs::remove_dir_all(home)?;
         Ok(())
     }
@@ -452,9 +582,9 @@ mod tests {
         fs::write(dir.join("main.js"), "")?;
         let script = dir.join("run.sh");
         fs::write(&script, "exit 0")?;
-        let (first, _) = offer(repo, &Record::default())?.unwrap().decide(&home, true)?;
+        let (first, _) = offer(&home, repo, &Record::default())?.unwrap().decide(&home, true)?;
         fs::set_permissions(script, fs::Permissions::from_mode(0o755))?;
-        let (next, _) = offer(repo, &first[repo])?.unwrap().decide(&home, true)?;
+        let (next, _) = offer(&home, repo, &first[repo])?.unwrap().decide(&home, true)?;
         let installed = views(&home, &next).into_values().next().unwrap();
         assert_ne!(fs::metadata(installed.dir.join("run.sh"))?.permissions().mode() & 0o100, 0);
         fs::remove_dir_all(home)?;
@@ -470,7 +600,7 @@ mod tests {
         let dir = home.join(".herdr/mods/demo");
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("main.js"), "demo")?;
-        let (approved, _) = offer(repo, &Record::default())?.unwrap().decide(&home, true)?;
+        let (approved, _) = offer(&home, repo, &Record::default())?.unwrap().decide(&home, true)?;
         let installed = views(&home, &approved).into_values().next().unwrap().dir;
         fs::set_permissions(&installed, fs::Permissions::from_mode(0o555))?;
         let notices = retire(&home, repo, approved[repo].clone());
