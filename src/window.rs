@@ -8,6 +8,7 @@ use crate::hc::Core;
 mod corners;
 mod extra;
 mod floats;
+mod mod_origin;
 mod movable;
 mod pane_drag;
 mod pane_size;
@@ -581,6 +582,7 @@ pub struct AppWindow {
     hidden_fit: pane_size::HiddenFit,
     drag: Option<Drag>,
     written_layout: String,
+    opened_mods: mod_origin::Opened,
     /// The shown layout as its file has it; `chrome` is this plus the clicks
     /// (layout_sync.rs).
     file_chrome: Node,
@@ -732,6 +734,7 @@ impl AppWindow {
             hidden_fit: Default::default(),
             drag: None,
             written_layout: String::new(),
+            opened_mods: mod_origin::Opened::load(),
             file_chrome: default_layout("main"),
             option_projection: None,
             option_projection_dirty: false,
@@ -838,6 +841,7 @@ impl AppWindow {
         w.publish_layout_options();
         w.show_layout_notes(window, cx);
         w.restore_projects(window, cx);
+        w.note_opened_mods(window, cx);
         if let Some((n, gone)) = missing {
             let note = json!({ "title": format!("{n} needs mods that aren't here"), "body": format!("Showing Herdr instead. Missing: {}. Your {n} layout file is still there.", gone.join(", ")), "level": "info", "timeout": 12000 });
             w.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": note }), window, cx);
@@ -1656,7 +1660,9 @@ impl AppWindow {
                 {
                     mods.push(pane_header_mod(n, name, props));
                 }
-                visit(n, &mut terms, &mut mods);
+                if !matches!(n.content(), Some(Content::Mod { name, props }) if self.waits(&n.id, name, props)) {
+                    visit(n, &mut terms, &mut mods);
+                }
                 if let Some(a) = self.swapped.get(&n.id) {
                     terms.push((format!("{}{SWAP}", n.id), a.clone()));
                 }
@@ -1713,7 +1719,9 @@ impl AppWindow {
             });
         for c in self.model.tabs() {
             for n in c.root.walk() {
-                if let Some(Content::Mod { name, props }) = n.content() {
+                if let Some(Content::Mod { name, props }) = n.content()
+                    && !self.waits(&n.id, name, props)
+                {
                     out.insert(n.id.clone(), inst(name, props));
                 }
                 if let Some((name, props)) = &header
@@ -1888,6 +1896,9 @@ impl AppWindow {
     /// Creates what's visible, drops what isn't, publishes state, saves, focuses.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_with_launch(None, window, cx);
+        if self.opened_mods.unwritten.is_some() {
+            self.note_opened_mods(window, cx);
+        }
     }
 
     fn sync_with_launch(&mut self, launch: Option<FreshLaunch<'_>>, window: &mut Window, cx: &mut Context<Self>) {
@@ -3420,6 +3431,7 @@ impl AppWindow {
         let machine = self.machine_of(&space);
         self.require_document(machine.as_deref())?;
         let (ctx, pane) = (self.model.fresh_id_on("tb", machine.as_deref()), self.model.fresh_id_on("p", machine.as_deref()));
+        self.opened_mod(machine.as_deref(), &m, &props);
         self.add_new_tab(&space, Tab::with_pane(&ctx, name.trim(), Node::block(pane.clone(), Content::Mod { name: m, props })), focus);
         Ok(json!({ "space": space, "tab": ctx, "pane": pane }))
     }
@@ -3471,6 +3483,7 @@ impl AppWindow {
         let machine = self.model.space_of(&target).and_then(|s| s.machine.clone());
         self.require_document(machine.as_deref())?;
         let new = self.model.fresh_id_on("p", machine.as_deref());
+        self.opened_mod(machine.as_deref(), &name, &props);
         self.model.split_with(&target, axis, Node::block(new.clone(), Content::Mod { name, props }));
         Ok(json!({ "pane": new }))
     }
@@ -5446,6 +5459,11 @@ impl AppWindow {
         if changed.iter().any(|p| top(p) == "themes") {
             self.apply_look(window, cx);
         }
+        if changed.iter().any(|p| top(p) == mod_origin::FILE) {
+            self.opened_mods.reload();
+            self.note_opened_mods(window, cx);
+            self.sync(window, cx);
+        }
         if changed.iter().any(|p| top(p) == "layouts") {
             self.check_layout_file(window, cx);
         }
@@ -5959,6 +5977,7 @@ impl AppWindow {
                     _ => div().into_any_element(),
                 },
             },
+            Content::Mod { name, props } if self.waits(&n.id, name, props) => self.render_waiting(&n.id, name, props, cx),
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
                 // An agent another window shows stays there (one view, one place).
@@ -6021,6 +6040,16 @@ impl AppWindow {
         }
     }
 
+    fn press_mod_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.focus_in_extra(id, cx) && self.focused_pane.as_deref() != Some(id) {
+            self.model.focus_pane(id);
+            self.focused_pane = Some(id.to_owned());
+            self.publish(cx);
+            self.save();
+            cx.notify();
+        }
+    }
+
     fn render_slot(&self, slot: &str, cx: &mut Context<Self>) -> AnyElement {
         let in_overlay = slot.starts_with("overlay:") || self.overlays.iter().any(|o| o.layout.as_ref().is_some_and(|l| l.find(slot).is_some()));
         // A mod that is a pane in a tab: a click makes it the focused pane, and the
@@ -6033,15 +6062,7 @@ impl AppWindow {
                 .key_context(key_context("Mod", "mod", &inst.name))
                 .when(in_pane, |d| {
                     let id = slot.to_owned();
-                    d.on_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                        if !this.focus_in_extra(&id, cx) && this.focused_pane.as_deref() != Some(id.as_str()) {
-                            this.model.focus_pane(&id);
-                            this.focused_pane = Some(id.clone());
-                            this.publish(cx);
-                            this.save();
-                            cx.notify();
-                        }
-                    }))
+                    d.on_any_mouse_down(cx.listener(move |this, _, _, cx| this.press_mod_pane(&id, cx)))
                 })
                 // Bare layout clicks leave the keyboard with the pane, but an input
                 // or other focusable control owns the keyboard once it takes focus.
@@ -9792,6 +9813,166 @@ export default class extends View {
     #[test]
     fn a_split_onto_another_machine_needs_the_home_layout() {
         in_own_process("split_elsewhere_checks_the_home_layout");
+    }
+
+    #[test]
+    fn mods_in_another_machines_layout_wait() {
+        in_own_process("mods_from_another_machine");
+    }
+
+    #[gpui::test]
+    fn mods_from_another_machine(cx: &mut gpui::TestAppContext) {
+        use super::{Content, Node, Tab};
+        use serde_json::json;
+        if !running_alone("mods_from_another_machine") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "probe", &heavy_mod(0, 1), json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        // The document as the other machine sends it: a tab of its own per mod.
+        let mut theirs = crate::model::Model::default();
+        theirs.add_space("s", "", "/work", Tab::new("t0", "", "p0", "t1"));
+        for (pane, name, props) in [
+            ("own", "probe", json!({ "file": "a.md", "line": 1 })),
+            ("dialog", "confirm", json!({ "command": { "name": "app.help" } })),
+            ("removal", "worktree", json!({ "action": "remove", "folder": "/work" })),
+            ("panel", "agents", json!(null)),
+            ("viewer", "files", json!({ "bare": true })),
+        ] {
+            let block = Node::block(pane, Content::Mod { name: name.into(), props });
+            theirs.add_tab("s", Tab::with_pane(&format!("tab-{pane}"), "", block));
+        }
+        let document = crate::mirror::Document::capture(&theirs, None);
+        let show = |cx: &mut gpui::VisualTestContext, pane: &str| {
+            view.update_in(cx, |this, window, cx| {
+                this.model.space_mut("vps/s").unwrap().active = Some(format!("vps/tab-{pane}"));
+                this.model.active = Some("vps/s".into());
+                this.sync(window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            view.update(cx, |this, _| this.copies.contains_key(&format!("vps/{pane}")))
+        };
+        view.update(cx, |this, _| {
+            this.documents.entry("vps".into()).or_default().available = true;
+            document.replace(&mut this.model, Some("vps"));
+        });
+        assert!(!show(cx, "own"), "the person hasn't opened it here");
+        assert!(!show(cx, "dialog") && !show(cx, "removal") && !show(cx, "panel"));
+        assert!(show(cx, "viewer"), "the shipped viewers load as before");
+
+        // Opened here: it loads, and again when the layout comes back.
+        view.update_in(cx, |this, window, cx| {
+            let r = this.run_as("tab.new", json!({ "space": "vps/s", "mod": "probe", "props": { "line": 1, "file": "a.md" } }), false, window, cx);
+            let pane = r["pane"].as_str().unwrap().to_owned();
+            assert!(this.copies.contains_key(&pane), "{r}");
+            document.replace(&mut this.model, Some("vps"));
+            this.opened_mods = super::mod_origin::Opened::load();
+        });
+        assert!(show(cx, "own"));
+        // With other props it is another view.
+        view.update(cx, |this, _| {
+            let tab = this.model.tab_mut("vps/tab-own").unwrap();
+            tab.root.find_mut("vps/own").unwrap().kind = super::Kind::Block { content: Content::Mod { name: "probe".into(), props: json!({ "file": "b.md" }) } };
+        });
+        assert!(!show(cx, "own"));
+        // A press anywhere takes the keyboard there; then its button, under the note.
+        let press = |cx: &mut gpui::VisualTestContext, pane: &str| {
+            let at = view.update(cx, |this, _| this.bounds.borrow()[&format!("vps/{pane}")]);
+            view.update(cx, |this, _| this.focused_pane = None);
+            cx.simulate_click(at.origin + gpui::point(at.size.width / 2., at.size.height - gpui::px(4.)), Default::default());
+            view.update(cx, |this, _| assert_eq!(this.focused_pane, Some(format!("vps/{pane}"))));
+            for y in 0..140 {
+                cx.simulate_click(at.origin + gpui::point(gpui::px(30.0), gpui::px(y as f32)), Default::default());
+                cx.run_until_parked();
+                // Answered: the next click would reach what shows now.
+                if view.update(cx, |this, _| this.model.tab_of(&format!("vps/{pane}")).is_none() || this.copies.contains_key(&format!("vps/{pane}"))) {
+                    break;
+                }
+            }
+        };
+        press(cx, "own");
+        assert!(show(cx, "own"), "opened with its button");
+        assert!(!show(cx, "panel"));
+        press(cx, "panel");
+        assert!(show(cx, "panel"), "a shipped panel opens too");
+
+        // A mistake in the file keeps the answers, and the file.
+        let file = crate::mods::app_dir().join(super::mod_origin::FILE);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let broken = saved.replacen('{', "{,", 1);
+        std::fs::write(&file, &broken).unwrap();
+        view.update_in(cx, |this, window, cx| {
+            this.files_changed(vec![super::mod_origin::FILE.into()], window, cx);
+            let notices = |this: &super::AppWindow| this.overlays.iter().filter(|o| o.instance.as_ref().is_some_and(|i| i.props.to_string().contains("opened-mods.json has a mistake"))).count();
+            assert_eq!(notices(this), 1);
+            this.files_changed(vec![super::mod_origin::FILE.into()], window, cx);
+            assert_eq!(notices(this), 1, "said once");
+            this.opened_mod(Some("vps"), "probe", &json!({ "other": 1 }));
+        });
+        assert!(show(cx, "own") && show(cx, "panel"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        // Fixed, with an entry taken out: that one stays out, the new answer is saved.
+        std::fs::write(&file, saved.replace("b.md", "gone.md")).unwrap();
+        view.update_in(cx, |this, window, cx| this.files_changed(vec![super::mod_origin::FILE.into()], window, cx));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("b.md") && text.contains(r#""other": 1"#), "{text}");
+        assert!(!show(cx, "own"));
+        std::fs::write(&file, &saved).unwrap();
+        // An edit Herdr hasn't noticed stays when another answer is saved.
+        std::fs::write(&file, saved.replace("\"agents\"", "\"gone\"")).unwrap();
+        view.update(cx, |this, _| this.opened_mod(Some("vps"), "probe", &json!({ "other": 2 })));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("\"agents\"") && text.contains(r#""other": 2"#), "{text}");
+
+        // An answer that can't be saved is said.
+        #[cfg(unix)]
+        {
+            let aside = file.with_extension("aside");
+            std::fs::rename(&file, &aside).unwrap();
+            std::os::unix::fs::symlink("gone/opened-mods.json", &file).unwrap();
+            let notices = |this: &super::AppWindow| this.overlays.iter().filter(|o| o.instance.as_ref().is_some_and(|i| i.props.to_string().contains("Could not save opened-mods.json"))).count();
+            view.update_in(cx, |this, window, cx| {
+                this.run_as("tab.new", json!({ "space": "vps/s", "mod": "probe", "props": { "other": 3 } }), false, window, cx);
+                assert_eq!(notices(this), 1);
+            });
+            std::fs::remove_file(&file).unwrap();
+            std::fs::rename(&aside, &file).unwrap();
+            view.update_in(cx, |this, window, cx| {
+                this.files_changed(vec![super::mod_origin::FILE.into()], window, cx);
+                assert_eq!(notices(this), 1);
+            });
+        }
+
+        // Taken out of the file, it waits again.
+        view.update_in(cx, |this, window, cx| {
+            let file = crate::mods::app_dir().join(super::mod_origin::FILE);
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains(r#""file": "b.md""#), "{text}");
+            std::fs::write(&file, text.replace("b.md", "c.md")).unwrap();
+            this.files_changed(vec![super::mod_origin::FILE.into()], window, cx);
+        });
+        assert!(!show(cx, "own"));
+
+        // Herdr's dialogs never open from there: the button closes the pane.
+        for pane in ["dialog", "removal"] {
+            assert!(!show(cx, pane));
+            press(cx, pane);
+            view.update(cx, |this, _| {
+                let id = format!("vps/{pane}");
+                assert!(this.model.tab_of(&id).is_none() && !this.copies.contains_key(&id), "{pane} closed");
+            });
+        }
+
+        // This computer's own tabs are unchanged.
+        view.update_in(cx, |this, window, cx| {
+            this.model.add_space("here", "", "/work", Tab::with_pane("th", "", Node::block("ph", Content::Mod { name: "probe".into(), props: json!({ "any": 1 }) })));
+            this.model.active = Some("here".into());
+            this.sync(window, cx);
+            assert!(this.copies.contains_key("ph"));
+        });
     }
 
     #[gpui::test]

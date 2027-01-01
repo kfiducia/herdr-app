@@ -10,6 +10,8 @@ Git commands that only read a repository (`status`, `diff`, `log` and others lis
 There is no permission prompt for each program or network request. Read a mod before installing it, and treat it like a shell script you would run yourself.
 Layouts can load mods. Check those references too.
 
+Spaces on a connected machine keep their tabs in that machine's layout, mod panes included. A mod pane you opened on this computer loads here. Any other waits: it shows its name and props with an “Open here” button. The layout doesn't say who opened a pane, so panes from before Herdr kept track wait once too, as do panes whose props changed. Herdr keeps your answers in `opened-mods.json` in the app home; take an entry out and its pane waits again. If the file has a mistake, Herdr says so and leaves it alone. Until it's fixed, the answers Herdr read since it started stay in force, including any you are taking out, and new ones are saved afterwards. The shipped Files and Changes panels load at once. Herdr's own dialogs, menus and bars never open from a layout on another machine; their panes offer “Close pane”, which takes the pane out of that machine's layout and so closes it on your other computers too.
+
 ## Project mods
 
 A local Git repository can offer views from `.herdr/mods/<name>/` in the main checkout, including when you work in a linked worktree. Review all of them before accepting. These mods have the same privileges as personal mods. Switching projects hides their palette entries and floating views. Hidden views keep their state and can still run code. Remote and WSL terminals don't offer project mods.

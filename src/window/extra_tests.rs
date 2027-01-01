@@ -117,6 +117,65 @@ fn extra_windows(app_cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
+fn a_waiting_mod_opens_from_an_extra_window() {
+    in_own_process("extra_window_waiting_mod");
+}
+
+#[gpui::test]
+fn extra_window_waiting_mod(app_cx: &mut gpui::TestAppContext) {
+    use super::{Content, Node, Tab};
+    use serde_json::json;
+    if !running_alone("extra_window_waiting_mod") { return; }
+    // It notes the size of the window it loads in.
+    let probe = r#"
+        import { View, div } from "gpui-kit";
+        import { setShared } from "herdr";
+        export default class Probe extends View {
+            init() { setShared("probe.width", window.viewport_size().width); }
+            render() { return div(); }
+        }"#;
+    let (view, cx) = open_window(app_cx, "probe", probe, json!({
+        "id": "root", "type": "column", "titlebar": "none",
+        "children": [{ "id": "body", "type": "block", "content": { "tab": "active" } }]
+    }));
+    let mut theirs = crate::model::Model::default();
+    theirs.add_space("s", "", "/work", Tab::with_pane("t", "", Node::block("own", Content::Mod { name: "probe".into(), props: json!({ "a": 1 }) })));
+    let document = crate::mirror::Document::capture(&theirs, None);
+    view.update_in(cx, |this, window, cx| {
+        this.model.add_space("a", "a", "/", Tab::new("a1", "", "pa1", "term-a1"));
+        for machine in ["", "vps"] {
+            this.documents.entry(machine.into()).or_default().available = true;
+        }
+        document.replace(&mut this.model, Some("vps"));
+        this.model.active = Some("vps/s".into());
+        this.sync(window, cx);
+        let reply = this.run_as("window.new", json!({ "space": "vps/s" }), false, window, cx);
+        assert_eq!(reply["space"], "vps/s", "{reply}");
+    });
+    cx.run_until_parked();
+    let extra = view.read_with(cx, |this, _| {
+        assert!(!this.copies.contains_key("vps/own"));
+        this.extras.list[0].handle.unwrap()
+    });
+    let mut extra_cx = gpui::VisualTestContext::from_window(extra.into(), app_cx);
+    extra_cx.simulate_resize(gpui::size(gpui::px(640.0), gpui::px(480.0)));
+    let main = view.read_with(&extra_cx, |this, _| this.extras.main.unwrap());
+    let width = main.update(&mut extra_cx, |_, window, _| f32::from(window.viewport_size().width)).unwrap();
+    assert_ne!(width, 640.0);
+    extra_cx.update(|window, cx| window.draw(cx).clear(cx));
+    for y in 0..200 {
+        extra_cx.simulate_click(gpui::point(gpui::px(30.0), gpui::px(y as f32)), Default::default());
+    }
+    extra_cx.run_until_parked();
+    view.read_with(&extra_cx, |this, _| {
+        assert!(this.copies.contains_key("vps/own"), "opened with its button");
+        assert_eq!(this.copies["vps/own"].error, None);
+        assert_eq!(crate::mods::shared("probe.width").unwrap().as_f64(), Some(f64::from(width)), "it loads in the main window");
+        assert_eq!(this.model.active.as_deref(), Some("a"), "the main window keeps its space");
+    });
+}
+
+#[test]
 fn saved_extra_windows_open_again() {
     in_own_process("extra_windows_restore");
 }
