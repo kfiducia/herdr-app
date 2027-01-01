@@ -1896,6 +1896,9 @@ impl AppWindow {
     /// Creates what's visible, drops what isn't, publishes state, saves, focuses.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_with_launch(None, window, cx);
+        if self.opened_mods.unwritten.is_some() {
+            self.note_opened_mods(window, cx);
+        }
     }
 
     fn sync_with_launch(&mut self, launch: Option<FreshLaunch<'_>>, window: &mut Window, cx: &mut Context<Self>) {
@@ -9871,6 +9874,25 @@ export default class extends View {
         view.update(cx, |this, _| this.opened_mod(Some("vps"), "probe", &json!({ "other": 2 })));
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("\"agents\"") && text.contains(r#""other": 2"#), "{text}");
+
+        // An answer that can't be saved is said.
+        #[cfg(unix)]
+        {
+            let aside = file.with_extension("aside");
+            std::fs::rename(&file, &aside).unwrap();
+            std::os::unix::fs::symlink("gone/opened-mods.json", &file).unwrap();
+            let notices = |this: &super::AppWindow| this.overlays.iter().filter(|o| o.instance.as_ref().is_some_and(|i| i.props.to_string().contains("Could not save opened-mods.json"))).count();
+            view.update_in(cx, |this, window, cx| {
+                this.run_as("tab.new", json!({ "space": "vps/s", "mod": "probe", "props": { "other": 3 } }), false, window, cx);
+                assert_eq!(notices(this), 1);
+            });
+            std::fs::remove_file(&file).unwrap();
+            std::fs::rename(&aside, &file).unwrap();
+            view.update_in(cx, |this, window, cx| {
+                this.files_changed(vec![super::mod_origin::FILE.into()], window, cx);
+                assert_eq!(notices(this), 1);
+            });
+        }
 
         // Taken out of the file, it waits again.
         view.update_in(cx, |this, window, cx| {

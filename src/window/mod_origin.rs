@@ -29,6 +29,8 @@ pub(super) struct Opened {
     problem: Option<String>,
     /// Whether the person was told of it.
     told: bool,
+    /// Why the last answer couldn't be saved, until the person is told.
+    pub(super) unwritten: Option<String>,
     /// Opened while the file can't be read, by machine: saved once it can.
     unsaved: Vec<(String, Entry)>,
 }
@@ -88,10 +90,11 @@ impl Opened {
         }
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
         let text = serde_json::to_string_pretty(&self.panes).unwrap_or_default();
         if let Err(e) = crate::persist::write_atomic(&mods::app_dir().join(FILE), text) {
             tracing::warn!("cannot save {FILE}: {e}");
+            self.unwritten = Some(e.to_string());
         }
     }
 }
@@ -104,8 +107,12 @@ impl AppWindow {
         }
     }
 
-    /// Says once that the file can't be read: panes that are open don't show it.
+    /// Says that an answer wasn't saved, and once that the file can't be read:
+    /// panes that are open don't show it.
     pub(super) fn note_opened_mods(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(e) = self.opened_mods.unwritten.take() {
+            self.error_notice(&format!("Could not save {FILE}"), &format!("Herdr will ask again about the mod pane you opened. {e}"), window, cx);
+        }
         if self.opened_mods.told {
             return;
         }
