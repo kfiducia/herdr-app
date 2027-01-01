@@ -107,15 +107,20 @@ pub fn plan(args: &[String], read: impl Fn(&Plan) -> Result<(i32, String, String
                 Err(step) => return Ok(step),
             };
         }
-        let settings = settings.as_ref().unwrap();
+        let found = settings.as_ref().unwrap();
         if known {
-            return settings.plan(&args, at, &read);
+            return found.plan(&args, at, &read);
         }
-        match settings.alias(&name) {
+        match found.alias(&name) {
             Some((true, _)) => return Ok(refuse(format!("'{name}' is an alias from this repository's settings. Herdr runs only your own."))),
             // Git splits plain words the same way; a shell or quoted alias runs as it is.
             Some((false, words)) if !words.starts_with('!') && !words.contains(['"', '\'', '\\']) && !words.trim().is_empty() => {
+                let elsewhere = words.trim_start().starts_with('-');
                 args.splice(at..=at, words.split_whitespace().map(str::to_owned));
+                // Its own options, such as `-C folder`, may name another repository.
+                if elsewhere {
+                    settings = None;
+                }
             }
             _ => return Ok(Step::Run(Plan { env: &[], args })),
         }
@@ -384,6 +389,12 @@ mod tests {
         let settings = "global\0alias.st\nstatus -s\0global\0alias.up\nfetch --all\0global\0alias.s\nst\0global\0alias.sh\n!x\0local\0alias.lg\nlog\0";
         assert!(planned(&["s", "--branch"], settings).ends_with(&strings(&["status", "--ignore-submodules=dirty", "-s", "--branch"])));
         assert_eq!(run(step(&["-C", "/r", "up"], settings)), Plan { env: &[], args: strings(&["-C", "/r", "fetch", "--all"]) });
+        // One that goes to another folder reads the settings there.
+        let there = run(plan(&strings(&["v"]), |p| Ok((0, match p.args[0].as_str() {
+            "-C" => "local\0filter.x.clean\nc\0",
+            _ => "global\0alias.v\n-C /v log\0",
+        }.into(), String::new()))).unwrap());
+        assert!(there.args.contains(&"filter.x.clean=".to_owned()), "{:?}", there.args);
         // A shell alias, and a program named git-absorb.
         for args in [&["sh", "a"][..], &["absorb"]] {
             assert_eq!(run(step(args, settings)), Plan { env: &[], args: strings(args) });
