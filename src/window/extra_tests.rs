@@ -117,6 +117,51 @@ fn extra_windows(app_cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
+fn a_waiting_mod_opens_from_an_extra_window() {
+    in_own_process("extra_window_waiting_mod");
+}
+
+#[gpui::test]
+fn extra_window_waiting_mod(app_cx: &mut gpui::TestAppContext) {
+    use super::{Content, Node, Tab};
+    use serde_json::json;
+    if !running_alone("extra_window_waiting_mod") { return; }
+    let (view, cx) = open_window(app_cx, "probe", "export default () => null;", json!({
+        "id": "root", "type": "column", "titlebar": "none",
+        "children": [{ "id": "body", "type": "block", "content": { "tab": "active" } }]
+    }));
+    let mut theirs = crate::model::Model::default();
+    theirs.add_space("s", "", "/work", Tab::with_pane("t", "", Node::block("own", Content::Mod { name: "probe".into(), props: json!({ "a": 1 }) })));
+    let document = crate::mirror::Document::capture(&theirs, None);
+    view.update_in(cx, |this, window, cx| {
+        this.model.add_space("a", "a", "/", Tab::new("a1", "", "pa1", "term-a1"));
+        for machine in ["", "vps"] {
+            this.documents.entry(machine.into()).or_default().available = true;
+        }
+        document.replace(&mut this.model, Some("vps"));
+        this.model.active = Some("vps/s".into());
+        this.sync(window, cx);
+        let reply = this.run_as("window.new", json!({ "space": "vps/s" }), false, window, cx);
+        assert_eq!(reply["space"], "vps/s", "{reply}");
+    });
+    cx.run_until_parked();
+    let extra = view.read_with(cx, |this, _| {
+        assert!(!this.copies.contains_key("vps/own"));
+        this.extras.list[0].handle.unwrap()
+    });
+    let mut extra_cx = gpui::VisualTestContext::from_window(extra.into(), app_cx);
+    extra_cx.update(|window, cx| window.draw(cx).clear(cx));
+    for y in 0..200 {
+        extra_cx.simulate_click(gpui::point(gpui::px(30.0), gpui::px(y as f32)), Default::default());
+    }
+    extra_cx.run_until_parked();
+    view.read_with(&extra_cx, |this, _| {
+        assert!(this.copies.contains_key("vps/own"), "opened with its button");
+        assert_eq!(this.model.active.as_deref(), Some("a"), "the main window keeps its space");
+    });
+}
+
+#[test]
 fn saved_extra_windows_open_again() {
     in_own_process("extra_windows_restore");
 }

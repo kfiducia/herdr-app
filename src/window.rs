@@ -5455,6 +5455,10 @@ impl AppWindow {
         if changed.iter().any(|p| top(p) == "themes") {
             self.apply_look(window, cx);
         }
+        if changed.iter().any(|p| top(p) == mod_origin::FILE) {
+            self.opened_mods = mod_origin::Opened::load();
+            self.sync(window, cx);
+        }
         if changed.iter().any(|p| top(p) == "layouts") {
             self.check_layout_file(window, cx);
         }
@@ -6031,6 +6035,16 @@ impl AppWindow {
         }
     }
 
+    fn press_mod_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.focus_in_extra(id, cx) && self.focused_pane.as_deref() != Some(id) {
+            self.model.focus_pane(id);
+            self.focused_pane = Some(id.to_owned());
+            self.publish(cx);
+            self.save();
+            cx.notify();
+        }
+    }
+
     fn render_slot(&self, slot: &str, cx: &mut Context<Self>) -> AnyElement {
         let in_overlay = slot.starts_with("overlay:") || self.overlays.iter().any(|o| o.layout.as_ref().is_some_and(|l| l.find(slot).is_some()));
         // A mod that is a pane in a tab: a click makes it the focused pane, and the
@@ -6043,15 +6057,7 @@ impl AppWindow {
                 .key_context(key_context("Mod", "mod", &inst.name))
                 .when(in_pane, |d| {
                     let id = slot.to_owned();
-                    d.on_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                        if !this.focus_in_extra(&id, cx) && this.focused_pane.as_deref() != Some(id.as_str()) {
-                            this.model.focus_pane(&id);
-                            this.focused_pane = Some(id.clone());
-                            this.publish(cx);
-                            this.save();
-                            cx.notify();
-                        }
-                    }))
+                    d.on_any_mouse_down(cx.listener(move |this, _, _, cx| this.press_mod_pane(&id, cx)))
                 })
                 // Bare layout clicks leave the keyboard with the pane, but an input
                 // or other focusable control owns the keyboard once it takes focus.
@@ -9774,6 +9780,8 @@ export default class extends View {
         for (pane, name, props) in [
             ("own", "probe", json!({ "file": "a.md", "line": 1 })),
             ("dialog", "confirm", json!({ "command": { "name": "app.help" } })),
+            ("removal", "worktree", json!({ "action": "remove", "folder": "/work" })),
+            ("panel", "agents", json!(null)),
             ("viewer", "files", json!({ "bare": true })),
         ] {
             let block = Node::block(pane, Content::Mod { name: name.into(), props });
@@ -9795,7 +9803,7 @@ export default class extends View {
             document.replace(&mut this.model, Some("vps"));
         });
         assert!(!show(cx, "own"), "the person hasn't opened it here");
-        assert!(!show(cx, "dialog"));
+        assert!(!show(cx, "dialog") && !show(cx, "removal") && !show(cx, "panel"));
         assert!(show(cx, "viewer"), "the shipped viewers load as before");
 
         // Opened here: it loads, and again when the layout comes back.
@@ -9813,12 +9821,45 @@ export default class extends View {
             tab.root.find_mut("vps/own").unwrap().kind = super::Kind::Block { content: Content::Mod { name: "probe".into(), props: json!({ "file": "b.md" }) } };
         });
         assert!(!show(cx, "own"));
-        let at = view.update(cx, |this, _| this.bounds.borrow()["vps/own"]);
-        // Its button sits under the note and the props.
-        for y in 0..200 {
-            cx.simulate_click(at.origin + gpui::point(gpui::px(30.0), gpui::px(y as f32)), Default::default());
-        }
+        // A press anywhere takes the keyboard there; then its button, under the note.
+        let press = |cx: &mut gpui::VisualTestContext, pane: &str| {
+            let at = view.update(cx, |this, _| this.bounds.borrow()[&format!("vps/{pane}")]);
+            cx.simulate_click(at.origin + gpui::point(at.size.width / 2., at.size.height - gpui::px(4.)), Default::default());
+            view.update(cx, |this, _| assert_eq!(this.focused_pane, Some(format!("vps/{pane}"))));
+            for y in 0..140 {
+                cx.simulate_click(at.origin + gpui::point(gpui::px(30.0), gpui::px(y as f32)), Default::default());
+                cx.run_until_parked();
+                // Answered: the next click would reach what shows now.
+                if view.update(cx, |this, _| this.model.tab_of(&format!("vps/{pane}")).is_none() || this.copies.contains_key(&format!("vps/{pane}"))) {
+                    break;
+                }
+            }
+        };
+        press(cx, "own");
         assert!(show(cx, "own"), "opened with its button");
+        assert!(!show(cx, "panel"));
+        press(cx, "panel");
+        assert!(show(cx, "panel"), "a shipped panel opens too");
+
+        // Taken out of the file, it waits again.
+        view.update_in(cx, |this, window, cx| {
+            let file = crate::mods::app_dir().join(super::mod_origin::FILE);
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains(r#""file": "b.md""#), "{text}");
+            std::fs::write(&file, text.replace("b.md", "c.md")).unwrap();
+            this.files_changed(vec![super::mod_origin::FILE.into()], window, cx);
+        });
+        assert!(!show(cx, "own"));
+
+        // Herdr's dialogs never open from there: the button closes the pane.
+        for pane in ["dialog", "removal"] {
+            assert!(!show(cx, pane));
+            press(cx, pane);
+            view.update(cx, |this, _| {
+                let id = format!("vps/{pane}");
+                assert!(this.model.tab_of(&id).is_none() && !this.copies.contains_key(&id), "{pane} closed");
+            });
+        }
 
         // This computer's own tabs are unchanged.
         view.update_in(cx, |this, window, cx| {

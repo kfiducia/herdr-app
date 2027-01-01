@@ -1,32 +1,29 @@
 //! Mod panes in another machine's layout. That machine's document says which
 //! mod runs and with what props, but the mod runs here: one opened on this
-//! computer loads, another waits for the person.
+//! computer loads, any other waits for the person. The document doesn't say who
+//! opened a pane, so one from before this was kept track of waits once too.
 use super::*;
-use sha2::{Digest, Sha256};
 
 /// Shipped views that show the focused folder, whatever their props say.
 const VIEWERS: &[&str] = &["changes", "files"];
-const FILE: &str = "opened-mods.json";
+/// Shipped panels that people may keep in a pane. They take no action from
+/// their props, so they can be opened from the note. Herdr's dialogs, menus and
+/// bars do what their props say, and never open from someone's layout.
+const PANELS: &[&str] = &["agents", "spaces", "tabs", "terminals-bar", "workspace-status"];
+pub(super) const FILE: &str = "opened-mods.json";
 
-/// The mod panes opened on this computer, by machine: a hash of mod and props.
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+struct Entry {
+    #[serde(rename = "mod")]
+    name: String,
+    #[serde(default)]
+    props: Value,
+}
+
+/// The mod panes opened on this computer, by machine. Taking an entry out of
+/// the file makes its pane wait again.
 #[derive(Default)]
-pub(super) struct Opened(BTreeMap<String, BTreeSet<String>>);
-
-/// `props` with sorted keys: a layout document may come back in another order.
-fn sorted(props: &Value) -> Value {
-    match props {
-        Value::Object(o) => {
-            let keys: BTreeMap<_, _> = o.iter().collect();
-            Value::Object(keys.into_iter().map(|(k, v)| (k.clone(), sorted(v))).collect())
-        }
-        Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
-        other => other.clone(),
-    }
-}
-
-fn key(name: &str, props: &Value) -> String {
-    format!("{:x}", Sha256::digest(json!([name, sorted(props)]).to_string()))
-}
+pub(super) struct Opened(BTreeMap<String, Vec<Entry>>);
 
 impl Opened {
     pub(super) fn load() -> Self {
@@ -35,15 +32,17 @@ impl Opened {
     }
 
     fn contains(&self, machine: &str, name: &str, props: &Value) -> bool {
-        self.0.get(machine).is_some_and(|keys| keys.contains(&key(name, props)))
+        self.0.get(machine).is_some_and(|opened| opened.iter().any(|e| e.name == name && e.props == *props))
     }
 
     fn insert(&mut self, machine: &str, name: &str, props: &Value) {
-        if self.0.entry(machine.to_owned()).or_default().insert(key(name, props)) {
-            let text = serde_json::to_string_pretty(&self.0).unwrap_or_default();
-            if let Err(e) = crate::persist::write_atomic(&mods::app_dir().join(FILE), text) {
-                tracing::warn!("cannot save {FILE}: {e}");
-            }
+        if self.contains(machine, name, props) {
+            return;
+        }
+        self.0.entry(machine.to_owned()).or_default().push(Entry { name: name.to_owned(), props: props.clone() });
+        let text = serde_json::to_string_pretty(&self.0).unwrap_or_default();
+        if let Err(e) = crate::persist::write_atomic(&mods::app_dir().join(FILE), text) {
+            tracing::warn!("cannot save {FILE}: {e}");
         }
     }
 }
@@ -62,48 +61,47 @@ impl AppWindow {
             .is_some_and(|machine| !VIEWERS.contains(&name) && !self.opened_mods.contains(machine, name, props))
     }
 
-    fn open_waiting(&mut self, pane: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let machine = self.model.space_of(pane).and_then(|s| s.machine.clone());
-        let Some(Content::Mod { name, props }) = self.model.tab_of(pane).and_then(|t| t.root.find(pane)?.content()).cloned() else { return };
-        self.opened_mod(machine.as_deref(), &name, &props);
-        self.sync(window, cx);
+    /// The button on a waiting pane: opens what its note described, or closes the pane.
+    fn answer_waiting(&mut self, pane: &str, asked: &(String, Value), open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.model.tab_of(pane).and_then(|t| t.root.find(pane)?.content());
+        if !matches!(now, Some(Content::Mod { name, props }) if (name, props) == (&asked.0, &asked.1)) {
+            return;
+        }
+        if open {
+            let machine = self.model.space_of(pane).and_then(|s| s.machine.clone());
+            self.opened_mod(machine.as_deref(), &asked.0, &asked.1);
+            self.sync(window, cx);
+        } else {
+            self.run("pane.close", json!({ "pane": pane }), window, cx);
+        }
     }
 
     pub(super) fn render_waiting(&self, pane: &str, name: &str, props: &Value, cx: &mut Context<Self>) -> AnyElement {
         let machine = self.model.space_of(pane).and_then(|s| s.machine.clone()).unwrap_or_default();
-        let note = div().id(SharedString::from(format!("waiting-{pane}"))).size_full().p(settings::z(14.0)).overflow_y_scroll()
-            .flex().flex_col().items_start().gap(settings::z(8.0)).text_size(settings::z(13.0)).text_color(c("dim"));
-        // Herdr's own dialogs and bars are never panes someone shares.
-        if mods::is_shipped(name) {
-            return note.child(format!("{machine}'s layout has Herdr's {name} here. It only opens from this computer.")).into_any_element();
-        }
+        let open = !mods::is_shipped(name) || PANELS.contains(&name);
+        let why = if open {
+            "Herdr can't tell whether you opened it on this computer. Mods can run programs here, so it waits until you open it once.".to_owned()
+        } else {
+            format!("{name} is one of Herdr's own dialogs or bars. Those open from this computer, not from a layout.")
+        };
         let (id, asked) = (pane.to_owned(), (name.to_owned(), props.clone()));
-        note.child(div().text_color(c("foreground")).child(format!("{machine}'s layout shows the mod {name} here")))
-            .child("It was opened on another computer. Mods can run programs on this one.")
-            .children((!props.is_null()).then(|| props.to_string()))
-            .child(div().id(SharedString::from(format!("open-{pane}"))).cursor_pointer().rounded_md().px(settings::z(10.0)).py(settings::z(6.0))
-                .bg(c("raised")).hover(|s| s.text_color(c("accent"))).child("Open here")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    // Only what the button's note described.
-                    let now = this.model.tab_of(&id).and_then(|t| t.root.find(&id)?.content());
-                    if matches!(now, Some(Content::Mod { name, props }) if (name, props) == (&asked.0, &asked.1)) {
-                        this.open_waiting(&id, window, cx);
-                    }
-                })))
+        let button = div().id(SharedString::from(format!("answer-{pane}"))).flex_none().cursor_pointer().rounded_md().px(settings::z(10.0)).py(settings::z(6.0))
+            .bg(c("raised")).text_color(c("foreground")).hover(|s| s.text_color(c("accent"))).child(if open { "Open here" } else { "Close pane" })
+            .on_click(cx.listener(move |_, _, _, cx| {
+                // An extra window may have drawn it; mods load in the main one.
+                let (this, id, asked) = (cx.weak_entity(), id.clone(), asked.clone());
+                cx.defer(move |cx| {
+                    let _ = Self::in_main(&this, cx, |this, window, cx| this.answer_waiting(&id, &asked, open, window, cx));
+                });
+            }));
+        let id = pane.to_owned();
+        div().id(SharedString::from(format!("waiting-{pane}"))).size_full().p(settings::z(14.0)).overflow_y_scroll()
+            .on_any_mouse_down(cx.listener(move |this, _, _, cx| this.press_mod_pane(&id, cx)))
+            .flex().flex_col().items_start().gap(settings::z(8.0)).text_size(settings::z(13.0)).text_color(c("dim"))
+            .child(div().flex_none().text_color(c("foreground")).child(format!("{machine}'s layout shows the mod {name} here")))
+            .child(div().flex_none().child(why))
+            .child(button)
+            .children((!props.is_null()).then(|| div().flex_none().w_full().child(format!("Its props: {props}"))))
             .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::key;
-    use serde_json::json;
-
-    #[test]
-    fn props_match_in_any_key_order() {
-        let (a, b) = (json!({"file": "a.md", "view": {"x": 1, "y": [2]}}), json!({"view": {"y": [2], "x": 1}, "file": "a.md"}));
-        assert_eq!(key("markdown", &a), key("markdown", &b));
-        assert_ne!(key("markdown", &a), key("board", &a));
-        assert_ne!(key("markdown", &a), key("markdown", &json!({"file": "b.md"})));
     }
 }

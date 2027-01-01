@@ -88,6 +88,7 @@ first frame or during GPU recovery it reports an error instead of a PNG.
 | `icons/` | the shipped program icons | written by Herdr (put your own elsewhere) |
 | `frame/` | the app's own screens (welcome, ...) | rewritten by Herdr on every start: don't edit, it won't stick |
 | `view.json` | this screen's selected space/tab/pane, zoom, settled tabs, recent spaces and seen attention | written by Herdr |
+| `opened-mods.json` | mod panes opened on this computer in other machines' spaces | written by Herdr; an entry taken out asks again, live |
 | `shared.json`, `data/`, `seen.json`, `installed.json`, `window.json`, `windows.json` | mod state, bookkeeping, where the window was (size, maximized), mods' windows (spots, kept ones) | written by Herdr |
 
 Shared state is saved atomically in the background, with the latest change winning.
@@ -145,10 +146,11 @@ the highlighted line shows where it will land.
   mod pane splits, zooms, closes and gets a header like any pane, keeps
   the keyboard when clicked, and is saved with its tab; its `props` tell
   it what to show (a file, a folder). In a space on another machine, a mod
-  pane opened on a different computer shows a note with **Open here** until
-  the person accepts that mod with those props (`opened-mods.json`; the
-  shipped `files` and `changes` load at once, other shipped mods only when
-  opened from this computer). Closing a terminal pane ends its
+  pane loads if it was opened on this computer, which Herdr notes in
+  `opened-mods.json`. Any other shows a note with **Open here** until the
+  person opens that mod with those props once. Take its entry out of the file
+  to make it wait again. The shipped `files` and `changes` load at once;
+  Herdr's dialogs, menus and bars offer **Close pane** instead. Closing a terminal pane ends its
   terminal, and a program exiting closes its pane, even if Herdr was closed.
   Terminal panes are kept by their machine's core (`keep: true`). A lost
   terminal (core crash, reboot, logout) gets a shell in its last folder,
