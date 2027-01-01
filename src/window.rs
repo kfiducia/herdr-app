@@ -841,6 +841,7 @@ impl AppWindow {
         w.publish_layout_options();
         w.show_layout_notes(window, cx);
         w.restore_projects(window, cx);
+        w.note_opened_mods(window, cx);
         if let Some((n, gone)) = missing {
             let note = json!({ "title": format!("{n} needs mods that aren't here"), "body": format!("Showing Herdr instead. Missing: {}. Your {n} layout file is still there.", gone.join(", ")), "level": "info", "timeout": 12000 });
             w.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": note }), window, cx);
@@ -5457,6 +5458,7 @@ impl AppWindow {
         }
         if changed.iter().any(|p| top(p) == mod_origin::FILE) {
             self.opened_mods.reload();
+            self.note_opened_mods(window, cx);
             self.sync(window, cx);
         }
         if changed.iter().any(|p| top(p) == "layouts") {
@@ -9849,10 +9851,20 @@ export default class extends View {
         std::fs::write(&file, &broken).unwrap();
         view.update_in(cx, |this, window, cx| {
             this.files_changed(vec![super::mod_origin::FILE.into()], window, cx);
+            let notices = |this: &super::AppWindow| this.overlays.iter().filter(|o| o.instance.as_ref().is_some_and(|i| i.props.to_string().contains("opened-mods.json has a mistake"))).count();
+            assert_eq!(notices(this), 1);
+            this.files_changed(vec![super::mod_origin::FILE.into()], window, cx);
+            assert_eq!(notices(this), 1, "said once");
             this.opened_mod(Some("vps"), "probe", &json!({ "other": 1 }));
         });
         assert!(show(cx, "own") && show(cx, "panel"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        // Fixed, with an entry taken out: that one stays out, the new answer is saved.
+        std::fs::write(&file, saved.replace("b.md", "gone.md")).unwrap();
+        view.update_in(cx, |this, window, cx| this.files_changed(vec![super::mod_origin::FILE.into()], window, cx));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("b.md") && text.contains(r#""other": 1"#), "{text}");
+        assert!(!show(cx, "own"));
         std::fs::write(&file, &saved).unwrap();
         // An edit Herdr hasn't noticed stays when another answer is saved.
         std::fs::write(&file, saved.replace("\"agents\"", "\"gone\"")).unwrap();

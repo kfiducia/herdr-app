@@ -12,7 +12,7 @@ const VIEWERS: &[&str] = &["changes", "files"];
 const PANELS: &[&str] = &["agents", "spaces", "tabs", "terminals-bar", "workspace-status"];
 pub(super) const FILE: &str = "opened-mods.json";
 
-#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Entry {
     #[serde(rename = "mod")]
     name: String,
@@ -27,6 +27,10 @@ pub(super) struct Opened {
     panes: BTreeMap<String, Vec<Entry>>,
     /// Why the file can't be read. It's left alone until it can.
     problem: Option<String>,
+    /// Whether the person was told of it.
+    told: bool,
+    /// Opened while the file can't be read, by machine: saved once it can.
+    unsaved: Vec<(String, Entry)>,
 }
 
 impl Opened {
@@ -44,7 +48,20 @@ impl Opened {
             Err(e) => Err(e.to_string()),
         };
         match read {
-            Ok(panes) => *self = Self { panes, problem: None },
+            Ok(panes) => {
+                let unsaved = std::mem::take(&mut self.unsaved);
+                *self = Self { panes, ..Self::default() };
+                let save = !unsaved.is_empty();
+                for (machine, entry) in unsaved {
+                    let opened = self.panes.entry(machine).or_default();
+                    if !opened.contains(&entry) {
+                        opened.push(entry);
+                    }
+                }
+                if save {
+                    self.save();
+                }
+            }
             Err(e) => {
                 tracing::warn!("cannot read {FILE}: {e}");
                 self.problem = Some(e);
@@ -62,10 +79,16 @@ impl Opened {
         if self.contains(machine, name, props) {
             return;
         }
-        self.panes.entry(machine.to_owned()).or_default().push(Entry { name: name.to_owned(), props: props.clone() });
+        let entry = Entry { name: name.to_owned(), props: props.clone() };
+        self.panes.entry(machine.to_owned()).or_default().push(entry.clone());
         if self.problem.is_some() {
-            return;
+            self.unsaved.push((machine.to_owned(), entry));
+        } else {
+            self.save();
         }
+    }
+
+    fn save(&self) {
         let text = serde_json::to_string_pretty(&self.panes).unwrap_or_default();
         if let Err(e) = crate::persist::write_atomic(&mods::app_dir().join(FILE), text) {
             tracing::warn!("cannot save {FILE}: {e}");
@@ -78,6 +101,18 @@ impl AppWindow {
     pub(super) fn opened_mod(&mut self, machine: Option<&str>, name: &str, props: &Value) {
         if let Some(machine) = machine {
             self.opened_mods.insert(machine, name, props);
+        }
+    }
+
+    /// Says once that the file can't be read: panes that are open don't show it.
+    pub(super) fn note_opened_mods(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opened_mods.told {
+            return;
+        }
+        if let Some(e) = self.opened_mods.problem.clone() {
+            self.opened_mods.told = true;
+            let body = format!("Until it's fixed, Herdr goes by the answers it has read since it started, so taking one out has no effect. New answers are saved afterwards. {e}");
+            self.error_notice(&format!("{FILE} has a mistake"), &body, window, cx);
         }
     }
 
@@ -111,7 +146,7 @@ impl AppWindow {
             format!("{name} is one of Herdr's own dialogs or bars. Those open from this computer, not from a layout. Closing the pane takes it out of {machine}'s layout, so it closes on your other computers too.")
         };
         let problem = self.opened_mods.problem.as_ref().filter(|_| open)
-            .map(|e| format!("{FILE} in the app home has a mistake, so Herdr can't read or save your earlier answers: {e}"));
+            .map(|e| format!("{FILE} in the app home has a mistake, so Herdr can't read your earlier answers: {e}"));
         let (id, asked) = (pane.to_owned(), (name.to_owned(), props.clone()));
         let button = div().id(SharedString::from(format!("answer-{pane}"))).flex_none().cursor_pointer().rounded_md().px(settings::z(10.0)).py(settings::z(6.0))
             .bg(c("raised")).text_color(c("foreground")).hover(|s| s.text_color(c("accent"))).child(if open { "Open here" } else { "Close pane" })
