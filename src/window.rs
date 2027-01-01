@@ -9816,8 +9816,78 @@ export default class extends View {
     }
 
     #[test]
+    fn a_worktree_with_many_ignored_files_can_be_removed() {
+        in_own_process("worktree_with_many_ignored_files");
+    }
+
+    #[test]
     fn mods_in_another_machines_layout_wait() {
         in_own_process("mods_from_another_machine");
+    }
+
+    #[gpui::test]
+    fn worktree_with_many_ignored_files(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("worktree_with_many_ignored_files") {
+            return;
+        }
+        let home = crate::mods::app_dir();
+        // The shipped dialog, which also says what it shows.
+        let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/defaults/mods/worktree/main.js")).unwrap();
+        let main_js = format!("import {{ setShared }} from \"herdr\";\n{}\n\
+            export default class Probe extends Worktree {{\n\
+                render(cx) {{\n\
+                    const {{ repo, busy, dirty, error, ignoredNote }} = this;\n\
+                    setShared(\"probe\", {{ ready: repo !== undefined, busy, dirty, error, note: ignoredNote ?? \"\" }});\n\
+                    return super.render(cx);\n\
+                }}\n\
+            }}\n", shipped.replace("export default class Worktree", "class Worktree"));
+        let (view, cx) = open_window(cx, "probe", &main_js, json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        cx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(cwd).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let main = home.join("main");
+        std::fs::create_dir_all(main.join("a folder with a longer name")).unwrap();
+        std::fs::write(main.join(".gitignore"), "*.key\n").unwrap();
+        std::fs::write(main.join("a folder with a longer name/kept.txt"), "x").unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["add", "."]);
+        let tree = git(&main, &["write-tree"]);
+        let commit = git(&main, &["commit-tree", &tree, "-m", "fixture"]);
+        git(&main, &["update-ref", "HEAD", &commit]);
+        let state = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            crate::mods::shared("probe").unwrap()
+        };
+        for count in [3, 30_000, 100_000] {
+            let linked = home.join(format!("linked-{count}"));
+            git(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+            let folder = linked.join("a folder with a longer name");
+            for i in 0..count {
+                std::fs::File::create(folder.join(format!("{i:06}.key"))).unwrap();
+            }
+            view.update_in(cx, |this, window, cx| {
+                this.open_overlay("remove".into(), json!({ "mod": "probe", "width": 440, "height": 300, "props": { "action": "remove", "folder": linked } }), window, cx);
+            });
+            let opened = state(cx);
+            let note = "such as a folder with a longer name/000000.key, a folder with a longer name/000001.key, a folder with a longer name/000002.key:";
+            assert!(opened["ready"] == true && opened["error"] == "" && opened["dirty"] == false && opened["note"].as_str().unwrap().contains(note), "{count}: {opened}");
+            // One more stops it once; the same list again doesn't.
+            std::fs::write(folder.join("late.key"), "x").unwrap();
+            cx.simulate_keystrokes("enter");
+            let stopped = state(cx);
+            assert!(stopped["busy"] == false && stopped["error"].as_str().unwrap().contains("It changed since this opened"), "{count}: {stopped}");
+            assert!(linked.exists());
+            cx.simulate_keystrokes("enter");
+            let removed = state(cx);
+            assert!(removed["busy"] == false && removed["error"] == "" && !linked.exists(), "{count}: {removed}");
+            view.update(cx, |this, _| assert!(this.overlays.is_empty(), "{count}: closed"));
+        }
     }
 
     #[gpui::test]
