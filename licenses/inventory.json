@@ -214,7 +214,7 @@
     },
     {
       "name": "kelpie-pair (Herdr.app's Pair a Phone helper, macOS)",
-      "source": "https://github.com/kfiducia/kelpie/tree/91aedb573973e5a93ba3adfc91cd8f86edaae681",
+      "source": "https://github.com/kfiducia/kelpie/tree/333f4995f350fdd7c056b183b71e062cb97bf5a5",
       "files": [
         "licenses/kelpie-pair/Kelpie-LICENSE.txt",
         "licenses/kelpie-pair/Kelpie-NOTICE.txt"
@@ -222,7 +222,7 @@
     },
     {
       "name": "libcrux ML-DSA-44 (kelpie-pair)",
-      "source": "https://github.com/kfiducia/kelpie/tree/91aedb573973e5a93ba3adfc91cd8f86edaae681/Sources/CLibcrux",
+      "source": "https://github.com/kfiducia/kelpie/tree/333f4995f350fdd7c056b183b71e062cb97bf5a5/Sources/CLibcrux",
       "files": [
         "licenses/kelpie-pair/libcrux-LICENSE.txt",
         "licenses/kelpie-pair/libcrux-NOTICE.txt"

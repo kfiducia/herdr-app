@@ -20,7 +20,7 @@ Input-SHA256: 16c45f9d667442781f03fa198914cc39abcaa48ec5ed8f644643e554ca2fbf63 d
 Input-SHA256: df51f0268b1749b0c94b3cfb9ba2851e94632062bae6935365c6f7a6c8e1cc50 defaults/icons/LICENSES.md
 Input-SHA256: e7bae1721866dc0152e9e8f9fb8c0033a6f8ee98f63c4d64b0f06bf6f27a13e8 defaults/mods/win98/fonts/LICENSE-MSSansSerif.txt
 Input-SHA256: 9348ddfd44da5a127c59141981954746a860ec8e03e0412cf3af7134af0f97e2 defaults/mods/win98/fonts/LICENSE-PxPlus.txt
-Input-SHA256: 9cf5a347e742ada9945767074d6727d0101236070d07061897f6ecfb1b51004b distribution/kelpie-pair-commit
+Input-SHA256: 226987ff59906e2f77a888918a5150a090daa30f2e436e88d0a70e81ce793605 distribution/kelpie-pair-commit
 Input-SHA256: 3f941b3b89cf7b8370ceb83cc76d2120d471b58735d8ca60238a751a48d7f72f licenses/CC-BY-SA-3.0.txt
 Input-SHA256: a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499 licenses/CC0-1.0.txt
 Input-SHA256: 86127b95ff36a743781937497ce390f375989b0d436e0f58967e4c34af699941 licenses/LLRT-NOTICE.txt
@@ -35,7 +35,7 @@ Input-SHA256: f8ac2c75e7f629a87565c80d61ff9fe5aa15cdea0bda997d52a4dc13fdbd19cb l
 Input-SHA256: 5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177 licenses/Zig.txt
 Input-SHA256: d25e82e26acd42ca3ccc9993622631163425b869b9e16284226d534cff6470f2 licenses/highway-BSD3.txt
 Input-SHA256: 43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1 licenses/highway.txt
-Input-SHA256: 17e817096ad17189063ebfbaa2281bc81d81151e3862e9a84cd1f952088799c0 licenses/inventory.json
+Input-SHA256: 6f13e731955ae7d2aecbc4d4ec9f36251967f06b90fbd9241f9fd785d7e60f84 licenses/inventory.json
 Input-SHA256: 770af8291f708538d8ff885a0bbc4e045cd700531741c4f99528d435c14d7f55 licenses/kelpie-pair/Apache-2.0-runtime-exception.txt
 Input-SHA256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 licenses/kelpie-pair/Apache-2.0.txt
 Input-SHA256: 00b73cb1bad3ed510e76d2f33e93b54fa5c514c4f9306c6adadbfe92762f3297 licenses/kelpie-pair/Kelpie-LICENSE.txt
@@ -23010,7 +23010,7 @@ Apache License
 
 ----------------------------------------------------------------------
 kelpie-pair (Herdr.app's Pair a Phone helper, macOS)
-https://github.com/kfiducia/kelpie/tree/91aedb573973e5a93ba3adfc91cd8f86edaae681
+https://github.com/kfiducia/kelpie/tree/333f4995f350fdd7c056b183b71e062cb97bf5a5
 
 --- licenses/kelpie-pair/Kelpie-LICENSE.txt ---
 Apache License
@@ -23284,7 +23284,7 @@ build time, not included here; each carries its own licence.
 
 ----------------------------------------------------------------------
 libcrux ML-DSA-44 (kelpie-pair)
-https://github.com/kfiducia/kelpie/tree/91aedb573973e5a93ba3adfc91cd8f86edaae681/Sources/CLibcrux
+https://github.com/kfiducia/kelpie/tree/333f4995f350fdd7c056b183b71e062cb97bf5a5/Sources/CLibcrux
 
 --- licenses/kelpie-pair/libcrux-LICENSE.txt ---
 MIT License
