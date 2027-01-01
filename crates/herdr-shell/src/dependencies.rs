@@ -523,6 +523,7 @@ fn git_command() -> Command {
     let mut command = Command::new("git");
     command
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GCM_INTERACTIVE", "Never")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

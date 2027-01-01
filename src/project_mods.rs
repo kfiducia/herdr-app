@@ -112,7 +112,7 @@ fn waits(home: &Path, repo: &str, record: &Record) -> bool {
 }
 
 pub fn main_checkout(cwd: &str) -> Result<Option<String>> {
-    let out = crate::spawn::command("git").env("LC_ALL", "C")
+    let out = crate::git::command().env("LC_ALL", "C")
         .args(["-C", cwd, "-c", "core.quotePath=false", "worktree", "list", "--porcelain"]).output()?;
     if !out.status.success() {
         let error = String::from_utf8_lossy(&out.stderr);

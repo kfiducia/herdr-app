@@ -6662,8 +6662,7 @@ fn folder_info(cwd: &str, home: &str, on: Option<&str>) -> (model::FolderInfo, b
     let args = ["-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"].map(str::to_owned);
     let ran = match on {
         Some(m) => mods::run_remote(m, "git", &args, None).ok().map(|(code, out, err)| (code == 0, out, err)),
-        None if crate::wsl::active().is_some() => crate::wsl::command("git", None).args(&args).output().ok().map(|o| (o.status.success(), o.stdout, o.stderr)),
-        None => crate::spawn::command("git").args(&args).output().ok().map(|o| (o.status.success(), o.stdout, o.stderr)),
+        None => mods::run_blocking("git", &args, None, Duration::from_secs(30)).ok().map(|(code, out, err)| (code == 0, out.into_bytes(), err.into_bytes())),
     };
     let Some((true, out, _)) = ran else {
         // Only git's own "no" means no repo; a failed run, a repo without commits

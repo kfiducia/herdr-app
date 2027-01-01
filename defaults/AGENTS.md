@@ -1586,6 +1586,20 @@ All of it is in `herdr.d.ts`. In short:
   not `process.run`; `on: space.machine` runs there, omitted means local).
   `timeout` is milliseconds, defaults to 30,000 and is capped at 600,000 (10 minutes),
   locally and remotely. It rejects on timeout, if the program cannot start or the machine cannot be reached.
+  These `git` commands run in a fixed environment: `status`, `diff`, `log`, `show`, `blame`, `grep`,
+  `cat-file`, `describe`, `ls-files`, `ls-tree`, `rev-list`, `rev-parse`, `for-each-ref`,
+  listing branches, `tag`s and `worktree`s, `reflog`, and similar plumbing that only reads. They have no network, don't
+  refresh the index, and take filter, diff and signature programs from the person's own Git settings,
+  not the repository's. So a partial clone's missing files aren't downloaded, `cat-file --filters`
+  gives Git LFS pointers, and files with a filter set only in the repository (git-crypt,
+  `git lfs install --local`) can show as modified: set that filter with `git config --global` too.
+  `status` and `diff` leave out edits inside submodules and don't take a bare repository from `cwd`
+  (pass `--git-dir`). Options that ask for more get it with the repository's or submodule's settings:
+  `--textconv`, `--ext-diff`, `--ignore-submodules=none`, `--submodule=diff`, `--recurse-submodules`,
+  `describe --dirty`, `range-diff --ext-diff`. `range-diff` and `status -v` stop with an error where the repository sets a
+  `textconv` program. The person's aliases work; the repository's don't. Everything else (`add`,
+  `commit`, `worktree add`, `fetch`, `archive`, `fsck`, `format-patch`, `whatchanged`, `git` inside `sh -c`…) runs as in a terminal.
+  Output past 8 MiB is dropped; from another machine, output past about 6 MiB is an error.
   `hc(args)` (`hc read <t>` gives a terminal's text),
   `home()`, `appHome()`, `playSound("done" | "blocked" | file, { always? })` (silent in quiet hours unless `always`).
   `knownAgents({ on })`: the agents people can start (programs.json's

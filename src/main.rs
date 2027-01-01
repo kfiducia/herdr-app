@@ -9,6 +9,7 @@ mod commands;
 mod control;
 mod core_bin;
 mod files;
+mod git;
 mod hc;
 mod keys;
 mod layout;
