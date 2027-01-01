@@ -50,7 +50,7 @@ impl AppWindow {
                     (records, views)
                 })
             }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::in_main(&this, cx, |this, window, cx| {
                 this.projects.busy = false;
                 match result {
                     Ok((records, views)) => {
@@ -208,7 +208,7 @@ impl AppWindow {
                 };
                 Some((repo, result))
             }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::in_main(&this, cx, |this, window, cx| {
                 this.projects.busy = false;
                 if this.projects.cwd.as_ref() != Some(&cwd) { return; }
                 let Some((repo, result)) = answer else { return };
@@ -268,6 +268,15 @@ impl AppWindow {
         self.projects.views.get(name).is_none_or(|(_, view)| self.projects.repo.as_ref() == Some(&view.repo))
     }
 
+    /// An extra window shows a mod pane of this project, whatever project the main window is in.
+    pub(super) fn project_in_extra(&self, owner: &str) -> bool {
+        let Some((_, owner)) = self.projects.views.get(owner) else { return false };
+        self.extras.list.iter().filter_map(|e| self.model.space(&e.space)?.active_tab())
+            .flat_map(|tab| tab.shown().visible_blocks())
+            .any(|n| matches!(n.content(), Some(Content::Mod { name, .. })
+                if self.projects.views.get(name).is_some_and(|(_, v)| v.repo == owner.repo)))
+    }
+
     pub(super) fn project_folder(&self, id: &str) -> Option<&Found> {
         self.projects.views.get(id).map(|(folder, _)| folder)
     }
@@ -301,7 +310,7 @@ impl AppWindow {
                     (records, views, saved)
                 })
             }).await;
-            let old = this.update_in(cx, |this, window, cx| {
+            let old = Self::in_main(&this, cx, |this, window, cx| {
                 this.projects.check = true;
                 this.projects.busy = false;
                 match result {
@@ -320,7 +329,7 @@ impl AppWindow {
             if let Ok(Some((old, closing))) = old {
                 for task in closing { task.await; }
                 let result = cx.background_executor().spawn(async move { project::retire(&mods::app_dir(), &repo, old) }).await;
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = Self::in_main(&this, cx, |this, window, cx| {
                     this.projects.busy = false;
                     for notice in result {
                         match notice {

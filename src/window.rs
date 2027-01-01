@@ -5003,18 +5003,30 @@ impl AppWindow {
 
     fn open_overlay(&mut self, id: String, spec: Value, window: &mut Window, cx: &mut Context<Self>) {
         let frame = spec["mod"].as_str().is_some_and(|name| name.starts_with("frame-"));
-        let project = if frame || id == "help" || id == "settings" {
+        let mut project = if frame || id == "help" || id == "settings" {
             None
         } else {
             self.projects.opener.clone().or_else(|| spec["mod"].as_str().and_then(|name| self.project_owner(name)))
         };
-        let shown = project.as_ref().is_none_or(|owner| self.project_shown(owner));
+        let mut shown = project.as_ref().is_none_or(|owner| self.project_shown(owner));
         let kind = match spec.get("kind").and_then(Value::as_str) {
             Some("popup") => OverlayKind::Popup,
             Some("toast") => OverlayKind::Toast,
             Some("window") => OverlayKind::Window,
             _ => OverlayKind::Dialog,
         };
+        // Its pane is in an extra window while the main window, where overlays show, is in another
+        // project: a toast shows anyway, and anything else says why rather than open unseen.
+        if !shown && project.as_deref().is_some_and(|owner| self.project_in_extra(owner)) {
+            if kind != OverlayKind::Toast {
+                let opener = self.projects.opener.take();
+                self.error_notice("Could not open this project's window", "The main window is in another project. Switch it to this project first.", window, cx);
+                self.projects.opener = opener;
+                return;
+            }
+            project = None;
+            shown = true;
+        }
         if kind == OverlayKind::Toast && !shown { return; }
         // Settings > Alerts: the corner, the system's notifications, or (a needs-you while
         // Herdr is behind other apps) both. Phones get their push either way.
@@ -8269,7 +8281,35 @@ mod tests {
             cx.update(|window, cx| view.update(cx, |this, cx| this.track_projects(window, cx, true)));
             cx.run_until_parked();
         }
-        assert_eq!(view.update(cx, |this, _| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).count()), 1);
+        let toasts = |this: &super::AppWindow| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).count();
+        assert_eq!(view.update(cx, |this, _| toasts(this)), 1);
+
+        // The project's pane in an extra window, the main window in another project: what the
+        // mod opens never waits unseen, and its notices show.
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model.space_mut("s").unwrap().active = Some("saved-tab".into());
+            this.model.active = Some("b".into());
+            let reply = this.run_as("window.new", json!({"space":"s"}), false, window, cx);
+            assert_eq!(reply["space"], "s", "{reply}");
+        }));
+        cx.run_until_parked();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.track_projects(window, cx, false);
+            assert!(!this.project_shown(&id) && this.project_in_extra(&id));
+            let before = toasts(this);
+            for (overlay, spec) in [
+                ("asked", json!({"kind":"dialog","mod":"heavy"})),
+                ("told", json!({"kind":"toast","notification":{"title":"done"}})),
+            ] {
+                this.handle(Request::FromProject {owner:id.clone(), request:Box::new(Request::OpenOverlay {
+                    id:overlay.into(), spec
+                })}, window, cx);
+            }
+            assert!(!this.overlays.iter().any(|o| o.id == "asked"), "refused, not queued");
+            assert!(this.shown_overlays().any(|o| o.id == "told"));
+            assert_eq!(toasts(this), before + 2, "the refusal says so");
+        }));
     }
 
     #[test]
