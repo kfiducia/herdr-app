@@ -63,6 +63,18 @@ fn extra_windows(app_cx: &mut gpui::TestAppContext) {
         assert_eq!(this.model.active.as_deref(), Some("c"));
     });
 
+    // A command there leaves the main window's project alone, even while it runs.
+    main.update(&mut extra_cx, |this, window, cx| {
+        this.track_projects(window, cx, false);
+        assert_eq!(this.projects.space.as_deref(), Some("c"));
+        assert!(this.act_for("w2", "space.select", json!({ "id": "b" }), window, cx));
+        assert_eq!(this.model.active.as_deref(), Some("b"));
+        this.track_projects(window, cx, false);
+        assert_eq!(this.projects.space.as_deref(), Some("c"));
+        this.done_acting(window, cx);
+        assert_eq!(this.model.active.as_deref(), Some("c"));
+    }).unwrap();
+
     // Its space.next skips the main window's space; then selecting the main
     // window's space from there swaps the two.
     extra.update(&mut extra_cx, |this, window, cx| this.forward("space.next", json!({}), window, cx)).unwrap();

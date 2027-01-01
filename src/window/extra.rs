@@ -368,7 +368,7 @@ impl AppWindow {
     /// Runs a key's command for an extra window, in that window: what it shows
     /// stands in for the main window's space until `done_acting`.
     /// False when it didn't start (then there is nothing for `done_acting` to end).
-    fn act_for(&mut self, id: &str, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn act_for(&mut self, id: &str, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(space) = self.extras.get(id).map(|e| e.space.clone()) else { return false };
         if self.extras.acting.is_some() {
             return false;
@@ -389,7 +389,7 @@ impl AppWindow {
 
     /// After `act_for`, in the main window: the extra window takes the space
     /// the command left shown, and the main window gets its own back.
-    fn done_acting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn done_acting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(acting) = self.extras.acting.take() else { return };
         let mut main = acting.main_active.filter(|s| self.model.space(s).is_some());
         if let Some(i) = self.extras.list.iter().position(|e| e.id == acting.id) {
@@ -423,6 +423,11 @@ impl AppWindow {
             window.activate_window();
             self.restore_focus(window, cx);
         }
+    }
+
+    /// A command is running for an extra window (`act_for` to `done_acting`).
+    pub(super) fn extra_acting(&self) -> bool {
+        self.extras.acting.is_some()
     }
 
     /// A pane another window shows: never drawn here too (one view, one place).
