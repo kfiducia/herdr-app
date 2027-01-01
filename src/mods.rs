@@ -1132,7 +1132,16 @@ fn exec_output(bytes: &[u8], wsl_list: bool) -> String {
     if wsl_list { crate::wsl::decode_output(bytes) } else { String::from_utf8_lossy(bytes).into_owned() }
 }
 
+/// Runs a program here. Every git the app or a mod starts goes through `git::plan`.
 pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, String, String), String> {
+    if !crate::git::is_git(command) {
+        return run_program(command, &[], args, cwd, limit);
+    }
+    let plan = crate::git::plan(args, |p| run_program(command, p.env, &p.args, cwd.clone(), limit))?;
+    run_program(command, plan.env, &plan.args, cwd, limit)
+}
+
+fn run_program(command: &str, env: &[(&str, &str)], args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, String, String), String> {
     use std::io::Read;
     let wsl_host = cfg!(windows) && (command.eq_ignore_ascii_case("wsl.exe") || command.eq_ignore_ascii_case("wsl"));
     // The core may have no `hc` link beside it (a Windows zip has only herdr-core.exe).
@@ -1140,12 +1149,19 @@ pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, 
     let mut cmd = if wsl_host {
         wsl_host_command(args, cwd.as_deref())?
     } else if crate::wsl::active().is_some() {
-        let mut c = crate::wsl::command(program, cwd.as_deref());
+        // wsl.exe passes no variables on: `env` sets them inside the distribution.
+        let mut c = if env.is_empty() {
+            crate::wsl::command(program, cwd.as_deref())
+        } else {
+            let mut c = crate::wsl::command("env", cwd.as_deref());
+            c.args(env.iter().map(|(k, v)| format!("{k}={v}"))).arg(program);
+            c
+        };
         c.args(args);
         c
     } else {
         let mut c = crate::spawn::detached_command(program);
-        c.args(args).current_dir(cwd.map(PathBuf::from).unwrap_or_else(home));
+        c.envs(env.iter().copied()).args(args).current_dir(cwd.map(PathBuf::from).unwrap_or_else(home));
         c
     };
     // Only distro listings use wsl.exe's legacy UTF-16 output. Guest programs
@@ -1191,10 +1207,24 @@ pub fn run_remote(machine: &str, command: &str, args: &[String], cwd: Option<Str
 }
 
 fn run_remote_with_limit(machine: &str, command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    if !crate::git::is_git(command) {
+        return run_remote_program(machine, command, &[], args, cwd, limit);
+    }
+    let plan = crate::git::plan(args, |p| {
+        let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        run_remote_program(machine, command, p.env, &p.args, cwd.clone(), limit).map(|(code, out, err)| (code, text(out), text(err)))
+    })?;
+    run_remote_program(machine, command, plan.env, &plan.args, cwd, limit)
+}
+
+fn run_remote_program(machine: &str, command: &str, env: &[(&str, &str)], args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
     use base64::Engine;
     let mut hc_args: Vec<String> = vec!["exec".into(), "--json".into(), "--on".into(), machine.into(), "--timeout".into(), limit.as_secs_f64().to_string()];
     if let Some(c) = cwd {
         hc_args.extend(["--cwd".into(), c]);
+    }
+    for (key, value) in env {
+        hc_args.extend(["--env".into(), format!("{key}={value}")]);
     }
     hc_args.push("--".into());
     hc_args.push(command.into());
@@ -2139,6 +2169,190 @@ mod tests {
         let (code, stdout, stderr) = run_blocking("hc", &["ls".into()], None, Duration::from_secs(5)).unwrap();
         assert_eq!((code, stdout.trim()), (0, "the chosen core: ls"), "{stderr}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A repository whose own settings name a helper for everything a read could
+    /// start one for. Each helper notes its name in the returned file.
+    #[cfg(unix)]
+    fn repo_with_helpers(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("herdr-git-{name}-{}", std::process::id()));
+        let (repo, log) = (root.join("repo"), root.join("started"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always"]).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let record = |dir: &Path| {
+            let tree = git(dir, &["write-tree"]);
+            let commit = git(dir, &["commit-tree", &tree, "-m", "fixture"]);
+            git(dir, &["update-ref", "HEAD", &commit]);
+        };
+        let helper = |name: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho {name} >> '{}'\ncase {name} in *clean) exec cat ;; esac\nexit 1\n", log.display())).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let sub = root.join("sub");
+        for dir in [&sub, &repo] {
+            std::fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+            std::fs::write(dir.join(".gitattributes"), "*.txt filter=x diff=x\n").unwrap();
+            git(dir, &["add", "."]);
+            record(dir);
+        }
+        git(&repo, &["submodule", "--quiet", "add", sub.to_str().unwrap(), "sub"]);
+        record(&repo);
+        git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&repo.join("sub"), &["config", "filter.x.clean", &helper("sub-clean")]);
+        git(&repo.join("sub"), &["config", "core.fsmonitor", &helper("sub-monitor")]);
+        for (key, program) in [
+            ("filter.x.clean", "clean"), ("core.fsmonitor", "monitor"), ("diff.x.textconv", "textconv"),
+            ("diff.external", "diff"), ("remote.origin.uploadpack", "upload"),
+        ] {
+            git(&repo, &["config", key, &helper(program)]);
+        }
+        let hook = repo.join(".git/hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::copy(helper("hook"), hook).unwrap();
+        for (key, value) in [
+            ("filter.x.required", "true"), ("remote.origin.url", sub.to_str().unwrap()), ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+            ("branch.main.remote", "origin"), ("branch.main.merge", "refs/heads/main"),
+            ("core.repositoryformatversion", "1"), ("extensions.partialClone", "origin"), ("remote.origin.promisor", "true"),
+        ] {
+            git(&repo, &["config", key, value]);
+        }
+        // Same sizes as committed, so git has to compare the contents.
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        std::fs::write(repo.join("sub/a.txt"), "two\n").unwrap();
+        // The upstream's commit isn't here, as in a partial clone.
+        std::fs::write(repo.join(".git/refs/remotes/origin/main"), "1111111111111111111111111111111111111111\n").unwrap();
+        let _ = std::fs::remove_file(&log);
+        (root, repo, log)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_reads_use_a_fixed_environment() {
+        let (root, repo, log) = repo_with_helpers("reads");
+        let limit = Duration::from_secs(20);
+        let cwd = repo.to_str().unwrap().to_owned();
+        let read = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+        // What the shipped mods and the app run, then what a mod of one's own might.
+        let commands: &[(&[&str], &[&str])] = &[
+            (&[], &["rev-parse", "--path-format=absolute", "--show-toplevel"]),
+            (&[], &["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"]),
+            (&[], &["symbolic-ref", "-q", "HEAD"]),
+            (&[], &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]),
+            (&[], &["for-each-ref", "--format=%(refname:short)%09%(committerdate:unix)", "refs/heads"]),
+            (&[], &["worktree", "list", "--porcelain"]),
+            (&[], &["cat-file", "-e", "origin/main:.gitmodules"]),
+            (&read, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]),
+            (&read, &["diff", "HEAD", "--numstat", "-z", "--no-renames"]),
+            (&read, &["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color", "--", "a.txt"]),
+            (&[], &["status"]),
+            (&[], &["diff"]),
+            (&[], &["log", "-p", "-1"]),
+            (&[], &["ls-files", "-m"]),
+            (&[], &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]),
+        ];
+        let mut started = Vec::new();
+        for (options, args) in commands {
+            let args: Vec<String> = options.iter().chain(args.iter()).map(|s| (*s).to_owned()).collect();
+            run_blocking("git", &args, Some(cwd.clone()), limit).unwrap();
+            if let Ok(names) = std::fs::read_to_string(&log) {
+                started.push(format!("{args:?}: {}", names.replace('\n', " ")));
+                std::fs::remove_file(&log).unwrap();
+            }
+        }
+        assert!(started.is_empty(), "{}", started.join("\n"));
+
+        let run = |args: &[&str]| run_blocking("git", &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), Some(cwd.clone()), limit).unwrap();
+        assert_eq!(run(&["status", "--porcelain"]), (0, " M a.txt\n".into(), String::new()));
+        let (code, diff, _) = run(&["diff", "HEAD"]);
+        assert!(code == 0 && diff.contains("-one\n+two"), "{diff}");
+        // Recording files still uses the repository's filter.
+        assert_eq!(run(&["add", "a.txt"]).0, 0);
+        assert!(std::fs::read_to_string(&log).unwrap().contains("clean"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Git on another machine gets the same environment, through the core.
+    #[cfg(unix)]
+    #[test]
+    fn git_on_another_machine_uses_the_fixed_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "HERDR_TEST_REMOTE_GIT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mods::tests::git_on_another_machine_uses_the_fixed_environment", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("herdr-remote-git-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (core, log) = (dir.join("herdr-core"), dir.join("log"));
+        std::fs::write(&core, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"code\":1,\"stdout\":\"\",\"stderr\":\"\"}}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::core_bin::use_core(core);
+        let ran = |args: &[&str]| {
+            let _ = std::fs::remove_file(&log);
+            run_remote("vps", args[0], &args[1..].iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), Some("/work".into())).unwrap();
+            std::fs::read_to_string(&log).unwrap().lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let calls = ran(&["git", "status", "--porcelain"]);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        for call in &calls {
+            assert!(call.contains("--on vps") && call.contains("--cwd /work") && call.contains("--env GIT_NO_LAZY_FETCH=1 "), "{call}");
+        }
+        assert!(calls[1].ends_with("git -c core.fsmonitor=false -c diff.autoRefreshIndex=false status --ignore-submodules=dirty --porcelain"), "{}", calls[1]);
+        for args in [&["git", "add", "-A"][..], &["sh", "-c", "git status"]] {
+            let calls = ran(args);
+            assert!(calls.len() == 1 && !calls[0].contains("--env"), "{calls:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A folder with a bare repository beside its worktrees, and a partial clone,
+    /// keep working: reads find the repository, and a new worktree gets its files.
+    #[test]
+    fn git_serves_bare_layouts_and_partial_clones() {
+        let root = std::env::temp_dir().join(format!("herdr-git-layouts-{}", std::process::id()));
+        let source = root.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let limit = Duration::from_secs(20);
+        let run = |cwd: &Path, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            let (code, out, err) = run_blocking("git", &args, Some(cwd.to_str().unwrap().into()), limit).unwrap();
+            assert_eq!(code, 0, "{args:?}: {err}");
+            out
+        };
+        run(&source, &["init", "-q", "-b", "main"]);
+        std::fs::write(source.join("a.txt"), "one\n").unwrap();
+        run(&source, &["add", "."]);
+        let tree = run(&source, &["write-tree"]);
+        let commit = run(&source, &["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree.trim(), "-m", "one"]);
+        run(&source, &["update-ref", "HEAD", commit.trim()]);
+        run(&source, &["config", "uploadpack.allowFilter", "true"]);
+        run(&source, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let bare = root.join("project/.bare");
+        run(&root, &["clone", "-q", "--bare", source.to_str().unwrap(), bare.to_str().unwrap()]);
+        assert!(run(&bare, &["worktree", "list", "--porcelain"]).contains("bare"));
+        let partial = root.join("partial");
+        let url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, source.to_str().unwrap().replace('\\', "/"));
+        run(&root, &["clone", "-q", "--no-checkout", "--filter=blob:none", &url, partial.to_str().unwrap()]);
+        for (repo, name) in [(&bare, "one"), (&partial, "two")] {
+            let tree = root.join(name);
+            run(repo, &["worktree", "add", "-b", name, tree.to_str().unwrap(), "HEAD"]);
+            assert!(tree.join("a.txt").is_file());
+            assert_eq!(run(&tree, &["status", "--porcelain"]), "");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

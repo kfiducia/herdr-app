@@ -1582,6 +1582,12 @@ All of it is in `herdr.d.ts`. In short:
   not `process.run`; `on: space.machine` runs there, omitted means local).
   `timeout` is milliseconds, defaults to 30,000 and is capped at 600,000 (10 minutes),
   locally and remotely. It rejects on timeout, if the program cannot start or the machine cannot be reached.
+  `git` commands that only read (`status`, `diff`, `log`, `show`, `rev-parse`…) run in a fixed
+  environment: no network, no index refresh, and filter or diff programs only from the person's own
+  Git settings, not the repository's. `status` and `diff` leave out edits inside submodules (ask
+  each submodule, or pass `--ignore-submodules=none`). A partial clone's missing files aren't
+  downloaded by a read. Commands that change a checkout or use a remote (`add`, `commit`,
+  `worktree add`, `fetch`, `ls-remote`…) run as they do in a terminal.
   `hc(args)` (`hc read <t>` gives a terminal's text),
   `home()`, `appHome()`, `playSound("done" | "blocked" | file, { always? })` (silent in quiet hours unless `always`).
   `knownAgents({ on })`: the agents people can start (programs.json's

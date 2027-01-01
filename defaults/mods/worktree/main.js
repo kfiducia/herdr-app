@@ -112,6 +112,23 @@ async function submodules(top, on) {
   return { mods, unpushed };
 }
 
+// Uncommitted work in a checkout or its submodules (nested ones too). Herdr's
+// git leaves submodule contents out of a status, so each is asked itself.
+async function uncommitted(top, on) {
+  const status = await git(top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], on);
+  if (!status.ok) throw new Error(status.err || "git status failed.");
+  if (status.out) return true;
+  const index = await git(top, ["ls-files", "-s", "-z"], on);
+  if (!index.ok) throw new Error(index.err || "git ls-files failed.");
+  for (const entry of index.out.split("\0").filter((e) => e.startsWith("160000 "))) {
+    const path = `${top}/${entry.slice(entry.indexOf("\t") + 1)}`;
+    // A submodule never checked out is an empty folder of this checkout, or no folder.
+    const own = await git(top, ["-C", path, "rev-parse", "--show-prefix"], on);
+    if (own.ok && !own.out && await uncommitted(path, on)) return true;
+  }
+  return false;
+}
+
 // The repo a folder belongs to: its main checkout and name, and whether
 // the folder is itself a linked worktree. null outside git.
 async function repoOf(folder, on) {
@@ -166,7 +183,7 @@ export default class Worktree extends View {
         // The repo is set last: Enter does nothing until the warnings it consents to are known.
         const repo = await repoOf(this.folder, this.on);
         if (repo && props().action === "remove") {
-          this.dirty = (await git(repo.top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], this.on)).out !== "";
+          this.dirty = await uncommitted(repo.top, this.on);
           this.unpushed = (await submodules(repo.top, this.on)).unpushed;
         }
         if (repo && this.opening) this.list = await checkouts(repo, this.on);
@@ -238,14 +255,13 @@ export default class Worktree extends View {
 
   async remove(cx) {
     const s = this.space();
-    const status = await git(this.repo.top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], this.on);
-    if (!status.ok) return status.err || "git status failed.";
+    const dirty = await uncommitted(this.repo.top, this.on);
     // git refuses a worktree with submodules unless forced, because their
     // history goes with it. The popup already showed what's at risk; only
     // risk that appeared since it opened gets one more warning.
     const { mods, unpushed } = await submodules(this.repo.top, this.on);
-    const changed = (status.out && !this.dirty) || unpushed.some((name) => !this.unpushed.includes(name));
-    this.dirty ||= status.out !== "";
+    const changed = (dirty && !this.dirty) || unpushed.some((name) => !this.unpushed.includes(name));
+    this.dirty ||= dirty;
     this.unpushed = [...new Set([...this.unpushed, ...unpushed])];
     if (changed) return "It changed since this opened. Enter again removes it anyway.";
     const list = await git(this.repo.main, ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], this.on);

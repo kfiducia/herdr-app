@@ -350,6 +350,36 @@ test("remove reports a late Git refusal after closing the space", async () => {
   });
 });
 
+// Records what is staged, in a throwaway repository.
+function record(cwd: string) {
+  const as = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+  fixtureGit(cwd, "update-ref", "HEAD", fixtureGit(cwd, ...as, "commit-tree", fixtureGit(cwd, "write-tree"), "-m", "fixture"));
+}
+
+test("remove warns about edits inside a submodule", async () => {
+  await withLinkedCheckout(async (main, linked) => {
+    const library = join(main, "..", "library");
+    fixtureGit(main, "init", "--initial-branch=main", library);
+    await writeFile(join(library, "a.txt"), "one");
+    fixtureGit(library, "add", ".");
+    record(library);
+    fixtureGit(linked, "-c", "protocol.file.allow=always", "submodule", "add", library, "lib");
+    record(linked);
+    // As the app runs it: a status leaves out edits inside submodules.
+    const exec: typeof execute = (command, args, options) => execute(command, args.flatMap(a => a === "status" ? [a, "--ignore-submodules=dirty"] : [a]), options);
+    const clean = removeDialog(linked, { exec });
+    await clean.ready;
+    expect(clean.worktree.error).toBe("");
+    expect(clean.worktree.dirty).toBe(false);
+    await writeFile(join(linked, "lib", "a.txt"), "two");
+    const dialog = removeDialog(linked, { exec });
+    await dialog.ready;
+    expect(dialog.worktree.error).toBe("");
+    expect(dialog.worktree.dirty).toBe(true);
+    expect(textOf(dialog.worktree.render({}).node)).toContain("It has uncommitted changes");
+  });
+});
+
 test("remove warns about new changes and waits for the space's terminal before running Git", async () => {
   await withLinkedCheckout(async (main, linked) => {
     let state = "live";

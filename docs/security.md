@@ -5,6 +5,7 @@
 A mod is trusted JavaScript running inside Herdr. It can run programs with your environment, fetch URLs and read files.
 The built-in file API limits writes to the app home, but a mod can run a program to write elsewhere. That is not a security boundary.
 Mods can also run programs on connected machines.
+Git commands that only read a repository run without network access and use filter and diff programs from your own Git settings, not the repository's. Commands that change a checkout (committing, adding a worktree) run as in a terminal, with the repository's hooks and filters.
 
 There is no permission prompt for each program or network request. Read a mod before installing it, and treat it like a shell script you would run yourself.
 Layouts can load mods. Check those references too.
