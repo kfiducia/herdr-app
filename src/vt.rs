@@ -1800,9 +1800,11 @@ impl Vt {
     }
 
     /// Wraps pasted text the way the program asked (bracketed paste or not).
+    /// A bracketed paste is text only: the characters that start terminal
+    /// sequences (ESC and its one-character CSI form) are left out.
     pub fn paste_bytes(&self, text: &str) -> Vec<u8> {
         if self.mode(BRACKETED_PASTE) {
-            let clean = text.replace("\x1b[201~", "");
+            let clean = text.replace(['\x1b', '\u{9b}'], "");
             [b"\x1b[200~".as_slice(), clean.as_bytes(), b"\x1b[201~"].concat()
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
@@ -2202,6 +2204,15 @@ fn cell_grapheme(reference: &GhosttyGridRef) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bracketed_paste_holds_only_text() {
+        let mut vt = Vt::new(20, 3);
+        let text = "a \x1b[1;31mred\x1b[0m word\r\n\ttab \u{9b}7m中文";
+        assert_eq!(vt.paste_bytes(text), text.replace("\r\n", "\r").into_bytes(), "as typed without bracketed paste");
+        vt.write(b"\x1b[?2004h");
+        assert_eq!(vt.paste_bytes(text), "\x1b[200~a [1;31mred[0m word\r\n\ttab 7m中文\x1b[201~".as_bytes());
+    }
 
     #[test]
     fn viewport_row_matches_rendered_graphemes() {
