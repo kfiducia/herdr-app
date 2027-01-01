@@ -71,9 +71,21 @@ function spaceOf(path, all, on, spaceList, paneList) {
   })());
 }
 
+// Whether exec dropped the end of an output: it keeps the first 8 MiB.
+function cut(text) {
+  const most = 8 * 1024 * 1024;
+  if (text.length * 3 < most) return false;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    bytes += c < 0x80 ? 1 : c < 0x800 || (c >= 0xd800 && c < 0xe000) ? 2 : 3;
+  }
+  return bytes >= most;
+}
+
 async function git(cwd, args, on, timeout) {
   const r = await exec("git", args, { cwd, on, ...(timeout === undefined ? {} : { timeout }) });
-  return { ok: r.code === 0, out: (r.stdout ?? "").trim(), err: (r.stderr ?? r.stdout ?? "").trim() };
+  return { ok: r.code === 0, code: r.code, cut: cut(r.stdout ?? ""), out: (r.stdout ?? "").trim(), err: (r.stderr ?? r.stdout ?? "").trim() };
 }
 
 // The submodule repos git keeps for a checkout (nested ones too, checked out
@@ -82,6 +94,7 @@ async function git(cwd, args, on, timeout) {
 async function modules(gitDir, config, on, out = [], parent = "") {
   const keys = await git(gitDir, ["--git-dir", gitDir, "config", ...config, "-z", "--get-regexp", "^submodule\\..*\\.path$"], on);
   if (!keys.ok) return out; // no .gitmodules, or no submodules in it
+  if (keys.cut) throw new Error("This worktree has too many submodules to check.");
   // -z: "key\nvalue" records ended by NUL, so names and paths may hold spaces.
   for (const record of keys.out.split("\0").filter(Boolean)) {
     const at = record.indexOf("\n");
@@ -113,18 +126,25 @@ async function submodules(top, on) {
 }
 
 // Uncommitted work in a checkout or its submodules (nested ones too). Herdr's
-// git leaves submodule contents out of a status, so each is asked itself.
+// git leaves submodule contents out of a status, so each is asked itself. One
+// that can't be checked is an error: removing the worktree would delete it.
 async function uncommitted(top, on) {
   const status = await git(top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], on);
   if (!status.ok) throw new Error(status.err || "git status failed.");
   if (status.out) return true;
   const index = await git(top, ["ls-files", "-s", "-z"], on);
   if (!index.ok) throw new Error(index.err || "git ls-files failed.");
+  if (index.cut) throw new Error("This worktree has too many files to check its submodules.");
   for (const entry of index.out.split("\0").filter((e) => e.startsWith("160000 "))) {
-    const path = `${top}/${entry.slice(entry.indexOf("\t") + 1)}`;
-    // A submodule never checked out is an empty folder of this checkout, or no folder.
+    const name = entry.slice(entry.indexOf("\t") + 1), path = `${top}/${name}`;
     const own = await git(top, ["-C", path, "rev-parse", "--show-prefix"], on);
-    if (own.ok && !own.out && await uncommitted(path, on)) return true;
+    if (own.ok && !own.out) {
+      if (await uncommitted(path, on)) return true;
+      continue;
+    }
+    // One never checked out is an empty folder, or none: no file there has a line.
+    const files = await git(top, ["--literal-pathspecs", "grep", "--no-index", "--no-exclude-standard", "-l", "-e", "", "--", name], on);
+    if (files.code !== 1 || files.err || name.includes("\ufffd")) throw new Error(`Couldn't check submodule ${name} for changes. ${own.err || files.err}`.trim());
   }
   return false;
 }

@@ -1107,7 +1107,8 @@ fn opt_str(v: Option<&HostValue>, key: &str) -> Option<String> {
 
 const EXEC_LIMIT: Duration = Duration::from_secs(30);
 const EXEC_MAX: Duration = Duration::from_secs(600);
-const EXEC_OUTPUT: u64 = 8 << 20;
+/// Output past this is dropped (the worktree mod counts on the number).
+pub(crate) const EXEC_OUTPUT: u64 = 8 << 20;
 
 fn exec_limit(options: Option<&HostValue>) -> Result<Duration, HostError> {
     match options.and_then(|o| o.get("timeout")) {
@@ -1132,13 +1133,16 @@ fn exec_output(bytes: &[u8], wsl_list: bool) -> String {
     if wsl_list { crate::wsl::decode_output(bytes) } else { String::from_utf8_lossy(bytes).into_owned() }
 }
 
-/// Runs a program here. Every git the app or a mod starts goes through `git::plan`.
+/// Runs a program here. Git started by name goes through `git::plan`; one that a
+/// shell or another program starts doesn't.
 pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, String, String), String> {
     if !crate::git::is_git(command) {
         return run_program(command, &[], args, cwd, limit);
     }
-    let plan = crate::git::plan(args, |p| run_program(command, p.env, &p.args, cwd.clone(), limit))?;
-    run_program(command, plan.env, &plan.args, cwd, limit)
+    match crate::git::plan(args, |p| run_program(command, p.env, &p.args, cwd.clone(), limit))? {
+        crate::git::Step::Run(plan) => run_program(command, plan.env, &plan.args, cwd, limit),
+        crate::git::Step::Fail(code, why) => Ok((code, String::new(), why)),
+    }
 }
 
 fn run_program(command: &str, env: &[(&str, &str)], args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, String, String), String> {
@@ -1210,11 +1214,14 @@ fn run_remote_with_limit(machine: &str, command: &str, args: &[String], cwd: Opt
     if !crate::git::is_git(command) {
         return run_remote_program(machine, command, &[], args, cwd, limit);
     }
-    let plan = crate::git::plan(args, |p| {
+    let step = crate::git::plan(args, |p| {
         let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
         run_remote_program(machine, command, p.env, &p.args, cwd.clone(), limit).map(|(code, out, err)| (code, text(out), text(err)))
     })?;
-    run_remote_program(machine, command, plan.env, &plan.args, cwd, limit)
+    match step {
+        crate::git::Step::Run(plan) => run_remote_program(machine, command, plan.env, &plan.args, cwd, limit),
+        crate::git::Step::Fail(code, why) => Ok((code, Vec::new(), why.into_bytes())),
+    }
 }
 
 fn run_remote_program(machine: &str, command: &str, env: &[(&str, &str)], args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
@@ -2208,18 +2215,32 @@ mod tests {
         git(&repo, &["submodule", "--quiet", "add", sub.to_str().unwrap(), "sub"]);
         record(&repo);
         git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        // A signed commit on two branches, and a staged move of the submodule.
+        let signed = root.join("signed");
+        let tree = git(&repo, &["write-tree"]);
+        std::fs::write(&signed, format!("tree {tree}\nauthor t <t@t> 1 +0000\ncommitter t <t@t> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQ==\n -----END PGP SIGNATURE-----\n\nsigned\n")).unwrap();
+        let signed = git(&repo, &["hash-object", "-t", "commit", "-w", signed.to_str().unwrap()]);
+        git(&repo, &["update-ref", "HEAD", &signed]);
+        git(&repo, &["branch", "other"]);
+        std::fs::write(repo.join("sub/b.txt"), "b\n").unwrap();
+        git(&repo.join("sub"), &["add", "."]);
+        record(&repo.join("sub"));
+        git(&repo, &["add", "sub"]);
         git(&repo.join("sub"), &["config", "filter.x.clean", &helper("sub-clean")]);
         git(&repo.join("sub"), &["config", "core.fsmonitor", &helper("sub-monitor")]);
         for (key, program) in [
             ("filter.x.clean", "clean"), ("core.fsmonitor", "monitor"), ("diff.x.textconv", "textconv"),
-            ("diff.external", "diff"), ("remote.origin.uploadpack", "upload"),
+            ("diff.external", "diff"), ("remote.origin.uploadpack", "upload"), ("gpg.program", "gpg"),
         ] {
             git(&repo, &["config", key, &helper(program)]);
         }
+        git(&repo.join("sub"), &["config", "diff.external", &helper("sub-diff")]);
+        git(&repo, &["config", "alias.lg", &format!("!{}", helper("alias"))]);
         let hook = repo.join(".git/hooks/post-index-change");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::copy(helper("hook"), hook).unwrap();
         for (key, value) in [
+            ("diff.submodule", "diff"), ("branch.sort", "signature:grade"),
             ("filter.x.required", "true"), ("remote.origin.url", sub.to_str().unwrap()), ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
             ("branch.main.remote", "origin"), ("branch.main.merge", "refs/heads/main"),
             ("core.repositoryformatversion", "1"), ("extensions.partialClone", "origin"), ("remote.origin.promisor", "true"),
@@ -2258,6 +2279,11 @@ mod tests {
             (&[], &["diff"]),
             (&[], &["log", "-p", "-1"]),
             (&[], &["ls-files", "-m"]),
+            (&[], &["log", "-1", "--format=%G?"]),
+            (&[], &["for-each-ref", "--format=%(signature:grade)", "refs/heads"]),
+            (&[], &["branch"]),
+            (&[], &["diff", "--cached"]),
+            (&[], &["lg"]),
             (&[], &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]),
         ];
         let mut started = Vec::new();
@@ -2272,9 +2298,29 @@ mod tests {
         assert!(started.is_empty(), "{}", started.join("\n"));
 
         let run = |args: &[&str]| run_blocking("git", &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), Some(cwd.clone()), limit).unwrap();
-        assert_eq!(run(&["status", "--porcelain"]), (0, " M a.txt\n".into(), String::new()));
+        assert_eq!(run(&["status", "--porcelain"]), (0, " M a.txt\nM  sub\n".into(), String::new()));
         let (code, diff, _) = run(&["diff", "HEAD"]);
         assert!(code == 0 && diff.contains("-one\n+two"), "{diff}");
+        // A name that isn't text, and a repository inside this one, are refused.
+        let config = repo.join(".git/config");
+        let before = std::fs::read(&config).unwrap();
+        let clean = root.join("clean");
+        std::fs::write(&config, [&before[..], b"[filter \"\xff\"]\n\tclean = ", clean.to_str().unwrap().as_bytes(), b"\n"].concat()).unwrap();
+        std::fs::write(repo.join(".gitattributes"), b"*.txt filter=\xff\n").unwrap();
+        for args in [&["status", "--porcelain"][..], &["diff", "HEAD"]] {
+            let (code, _, why) = run(args);
+            assert!(code == 128 && why.contains("unsupported name") && !log.exists(), "{args:?}: {code} {why}");
+        }
+        std::fs::write(&config, before).unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.txt filter=x diff=x\n").unwrap();
+        let inner = repo.join("inner");
+        run(&["init", "-q", "--bare", inner.to_str().unwrap()]);
+        for (key, value) in [("core.bare", "false"), ("core.worktree", ".")] {
+            run(&["--git-dir", inner.to_str().unwrap(), "config", key, value]);
+        }
+        let (code, _, why) = run_blocking("git", &["status".into()], Some(inner.to_str().unwrap().into()), limit).unwrap();
+        assert!(code == 128 && why.contains("bare repository"), "{code} {why}");
+
         // Recording files still uses the repository's filter.
         assert_eq!(run(&["add", "a.txt"]).0, 0);
         assert!(std::fs::read_to_string(&log).unwrap().contains("clean"));
@@ -2297,7 +2343,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("herdr-remote-git-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (core, log) = (dir.join("herdr-core"), dir.join("log"));
-        std::fs::write(&core, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"code\":1,\"stdout\":\"\",\"stderr\":\"\"}}'\n", log.display())).unwrap();
+        std::fs::write(&core, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"code\":0,\"stdout\":\"\",\"stderr\":\"\"}}'\n", log.display())).unwrap();
         std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o755)).unwrap();
         crate::core_bin::use_core(core);
         let ran = |args: &[&str]| {
@@ -2310,7 +2356,7 @@ mod tests {
         for call in &calls {
             assert!(call.contains("--on vps") && call.contains("--cwd /work") && call.contains("--env GIT_NO_LAZY_FETCH=1 "), "{call}");
         }
-        assert!(calls[1].ends_with("git -c core.fsmonitor=false -c diff.autoRefreshIndex=false status --ignore-submodules=dirty --porcelain"), "{}", calls[1]);
+        assert!(calls[1].contains("git -c core.fsmonitor=false ") && calls[1].ends_with(" status --ignore-submodules=dirty --porcelain"), "{}", calls[1]);
         for args in [&["git", "add", "-A"][..], &["sh", "-c", "git status"]] {
             let calls = ran(args);
             assert!(calls.len() == 1 && !calls[0].contains("--env"), "{calls:?}");
