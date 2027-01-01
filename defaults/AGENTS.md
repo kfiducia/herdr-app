@@ -144,7 +144,11 @@ the highlighted line shows where it will land.
   viewer, a board, a git panel): `pane.split {direction, mod, props}`. A
   mod pane splits, zooms, closes and gets a header like any pane, keeps
   the keyboard when clicked, and is saved with its tab; its `props` tell
-  it what to show (a file, a folder). Closing a terminal pane ends its
+  it what to show (a file, a folder). In a space on another machine, a mod
+  pane opened on a different computer shows a note with **Open here** until
+  the person accepts that mod with those props (`opened-mods.json`; the
+  shipped `files` and `changes` load at once, other shipped mods only when
+  opened from this computer). Closing a terminal pane ends its
   terminal, and a program exiting closes its pane, even if Herdr was closed.
   Terminal panes are kept by their machine's core (`keep: true`). A lost
   terminal (core crash, reboot, logout) gets a shell in its last folder,

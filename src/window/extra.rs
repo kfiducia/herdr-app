@@ -477,7 +477,7 @@ impl AppWindow {
                 }
                 match n.content() {
                     Some(Content::Terminal { terminal }) => terms.push((n.id.clone(), terminal.clone())),
-                    Some(Content::Mod { name, props }) => mods.push((n.id.clone(), Instance { name: name.clone(), props: props.clone() })),
+                    Some(Content::Mod { name, props }) if !self.waits(&n.id, name, props) => mods.push((n.id.clone(), Instance { name: name.clone(), props: props.clone() })),
                     _ => {}
                 }
                 if let Some(a) = self.swapped.get(&n.id) {

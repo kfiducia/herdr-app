@@ -9,6 +9,8 @@ Mods can also run programs on connected machines.
 There is no permission prompt for each program or network request. Read a mod before installing it, and treat it like a shell script you would run yourself.
 Layouts can load mods. Check those references too.
 
+Spaces on a connected machine keep their tabs in that machine's layout, mod panes included. A mod pane you opened on this computer loads here. One opened on another computer shows its name and props with an “Open here” button first; Herdr remembers your answer in `opened-mods.json`. The shipped Files and Changes panels load at once.
+
 ## Project mods
 
 A local Git repository can offer views from `.herdr/mods/<name>/` in the main checkout, including when you work in a linked worktree. Review all of them before accepting. These mods have the same privileges as personal mods. Switching projects hides their palette entries and floating views. Hidden views keep their state and can still run code. Remote and WSL terminals don't offer project mods.

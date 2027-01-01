@@ -8,6 +8,7 @@ use crate::hc::Core;
 mod corners;
 mod extra;
 mod floats;
+mod mod_origin;
 mod movable;
 mod pane_drag;
 mod pane_size;
@@ -581,6 +582,7 @@ pub struct AppWindow {
     hidden_fit: pane_size::HiddenFit,
     drag: Option<Drag>,
     written_layout: String,
+    opened_mods: mod_origin::Opened,
     /// The shown layout as its file has it; `chrome` is this plus the clicks
     /// (layout_sync.rs).
     file_chrome: Node,
@@ -732,6 +734,7 @@ impl AppWindow {
             hidden_fit: Default::default(),
             drag: None,
             written_layout: String::new(),
+            opened_mods: mod_origin::Opened::load(),
             file_chrome: default_layout("main"),
             option_projection: None,
             option_projection_dirty: false,
@@ -1656,7 +1659,9 @@ impl AppWindow {
                 {
                     mods.push(pane_header_mod(n, name, props));
                 }
-                visit(n, &mut terms, &mut mods);
+                if !matches!(n.content(), Some(Content::Mod { name, props }) if self.waits(&n.id, name, props)) {
+                    visit(n, &mut terms, &mut mods);
+                }
                 if let Some(a) = self.swapped.get(&n.id) {
                     terms.push((format!("{}{SWAP}", n.id), a.clone()));
                 }
@@ -1713,7 +1718,9 @@ impl AppWindow {
             });
         for c in self.model.tabs() {
             for n in c.root.walk() {
-                if let Some(Content::Mod { name, props }) = n.content() {
+                if let Some(Content::Mod { name, props }) = n.content()
+                    && !self.waits(&n.id, name, props)
+                {
                     out.insert(n.id.clone(), inst(name, props));
                 }
                 if let Some((name, props)) = &header
@@ -3420,6 +3427,7 @@ impl AppWindow {
         let machine = self.machine_of(&space);
         self.require_document(machine.as_deref())?;
         let (ctx, pane) = (self.model.fresh_id_on("tb", machine.as_deref()), self.model.fresh_id_on("p", machine.as_deref()));
+        self.opened_mod(machine.as_deref(), &m, &props);
         self.add_new_tab(&space, Tab::with_pane(&ctx, name.trim(), Node::block(pane.clone(), Content::Mod { name: m, props })), focus);
         Ok(json!({ "space": space, "tab": ctx, "pane": pane }))
     }
@@ -3471,6 +3479,7 @@ impl AppWindow {
         let machine = self.model.space_of(&target).and_then(|s| s.machine.clone());
         self.require_document(machine.as_deref())?;
         let new = self.model.fresh_id_on("p", machine.as_deref());
+        self.opened_mod(machine.as_deref(), &name, &props);
         self.model.split_with(&target, axis, Node::block(new.clone(), Content::Mod { name, props }));
         Ok(json!({ "pane": new }))
     }
@@ -5959,6 +5968,7 @@ impl AppWindow {
                     _ => div().into_any_element(),
                 },
             },
+            Content::Mod { name, props } if self.waits(&n.id, name, props) => self.render_waiting(&n.id, name, props, cx),
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
                 // An agent another window shows stays there (one view, one place).
@@ -9740,6 +9750,83 @@ export default class extends View {
     #[test]
     fn a_split_onto_another_machine_needs_the_home_layout() {
         in_own_process("split_elsewhere_checks_the_home_layout");
+    }
+
+    #[test]
+    fn mods_in_another_machines_layout_wait() {
+        in_own_process("mods_from_another_machine");
+    }
+
+    #[gpui::test]
+    fn mods_from_another_machine(cx: &mut gpui::TestAppContext) {
+        use super::{Content, Node, Tab};
+        use serde_json::json;
+        if !running_alone("mods_from_another_machine") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "probe", &heavy_mod(0, 1), json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        // The document as the other machine sends it: a tab of its own per mod.
+        let mut theirs = crate::model::Model::default();
+        theirs.add_space("s", "", "/work", Tab::new("t0", "", "p0", "t1"));
+        for (pane, name, props) in [
+            ("own", "probe", json!({ "file": "a.md", "line": 1 })),
+            ("dialog", "confirm", json!({ "command": { "name": "app.help" } })),
+            ("viewer", "files", json!({ "bare": true })),
+        ] {
+            let block = Node::block(pane, Content::Mod { name: name.into(), props });
+            theirs.add_tab("s", Tab::with_pane(&format!("tab-{pane}"), "", block));
+        }
+        let document = crate::mirror::Document::capture(&theirs, None);
+        let show = |cx: &mut gpui::VisualTestContext, pane: &str| {
+            view.update_in(cx, |this, window, cx| {
+                this.model.space_mut("vps/s").unwrap().active = Some(format!("vps/tab-{pane}"));
+                this.model.active = Some("vps/s".into());
+                this.sync(window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            view.update(cx, |this, _| this.copies.contains_key(&format!("vps/{pane}")))
+        };
+        view.update(cx, |this, _| {
+            this.documents.entry("vps".into()).or_default().available = true;
+            document.replace(&mut this.model, Some("vps"));
+        });
+        assert!(!show(cx, "own"), "the person hasn't opened it here");
+        assert!(!show(cx, "dialog"));
+        assert!(show(cx, "viewer"), "the shipped viewers load as before");
+
+        // Opened here: it loads, and again when the layout comes back.
+        view.update_in(cx, |this, window, cx| {
+            let r = this.run_as("tab.new", json!({ "space": "vps/s", "mod": "probe", "props": { "line": 1, "file": "a.md" } }), false, window, cx);
+            let pane = r["pane"].as_str().unwrap().to_owned();
+            assert!(this.copies.contains_key(&pane), "{r}");
+            document.replace(&mut this.model, Some("vps"));
+            this.opened_mods = super::mod_origin::Opened::load();
+        });
+        assert!(show(cx, "own"));
+        // With other props it is another view.
+        view.update(cx, |this, _| {
+            let tab = this.model.tab_mut("vps/tab-own").unwrap();
+            tab.root.find_mut("vps/own").unwrap().kind = super::Kind::Block { content: Content::Mod { name: "probe".into(), props: json!({ "file": "b.md" }) } };
+        });
+        assert!(!show(cx, "own"));
+        let at = view.update(cx, |this, _| this.bounds.borrow()["vps/own"]);
+        // Its button sits under the note and the props.
+        for y in 0..200 {
+            cx.simulate_click(at.origin + gpui::point(gpui::px(30.0), gpui::px(y as f32)), Default::default());
+        }
+        assert!(show(cx, "own"), "opened with its button");
+
+        // This computer's own tabs are unchanged.
+        view.update_in(cx, |this, window, cx| {
+            this.model.add_space("here", "", "/work", Tab::with_pane("th", "", Node::block("ph", Content::Mod { name: "probe".into(), props: json!({ "any": 1 }) })));
+            this.model.active = Some("here".into());
+            this.sync(window, cx);
+            assert!(this.copies.contains_key("ph"));
+        });
     }
 
     #[gpui::test]
