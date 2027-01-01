@@ -9,7 +9,7 @@ Mods can also run programs on connected machines.
 There is no permission prompt for each program or network request. Read a mod before installing it, and treat it like a shell script you would run yourself.
 Layouts can load mods. Check those references too.
 
-Spaces on a connected machine keep their tabs in that machine's layout, mod panes included. A mod pane you opened on this computer loads here. Any other waits: it shows its name and props with an “Open here” button. The layout doesn't say who opened a pane, so panes from before Herdr kept track wait once too, as do panes whose props changed. Herdr keeps your answers in `opened-mods.json` in the app home; take an entry out and its pane waits again. The shipped Files and Changes panels load at once. Herdr's own dialogs, menus and bars never open from a layout on another machine; their panes offer “Close pane”.
+Spaces on a connected machine keep their tabs in that machine's layout, mod panes included. A mod pane you opened on this computer loads here. Any other waits: it shows its name and props with an “Open here” button. The layout doesn't say who opened a pane, so panes from before Herdr kept track wait once too, as do panes whose props changed. Herdr keeps your answers in `opened-mods.json` in the app home; take an entry out and its pane waits again. If the file has a mistake, Herdr leaves it alone, says so on panes that wait, and saves no new answers until it's fixed. The shipped Files and Changes panels load at once. Herdr's own dialogs, menus and bars never open from a layout on another machine; their panes offer “Close pane”, which takes the pane out of that machine's layout and so closes it on your other computers too.
 
 ## Project mods
 

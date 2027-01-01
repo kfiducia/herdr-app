@@ -5456,7 +5456,7 @@ impl AppWindow {
             self.apply_look(window, cx);
         }
         if changed.iter().any(|p| top(p) == mod_origin::FILE) {
-            self.opened_mods = mod_origin::Opened::load();
+            self.opened_mods.reload();
             self.sync(window, cx);
         }
         if changed.iter().any(|p| top(p) == "layouts") {
@@ -9841,6 +9841,24 @@ export default class extends View {
         assert!(!show(cx, "panel"));
         press(cx, "panel");
         assert!(show(cx, "panel"), "a shipped panel opens too");
+
+        // A mistake in the file keeps the answers, and the file.
+        let file = crate::mods::app_dir().join(super::mod_origin::FILE);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let broken = saved.replacen('{', "{,", 1);
+        std::fs::write(&file, &broken).unwrap();
+        view.update_in(cx, |this, window, cx| {
+            this.files_changed(vec![super::mod_origin::FILE.into()], window, cx);
+            this.opened_mod(Some("vps"), "probe", &json!({ "other": 1 }));
+        });
+        assert!(show(cx, "own") && show(cx, "panel"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        std::fs::write(&file, &saved).unwrap();
+        // An edit Herdr hasn't noticed stays when another answer is saved.
+        std::fs::write(&file, saved.replace("\"agents\"", "\"gone\"")).unwrap();
+        view.update(cx, |this, _| this.opened_mod(Some("vps"), "probe", &json!({ "other": 2 })));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("\"agents\"") && text.contains(r#""other": 2"#), "{text}");
 
         // Taken out of the file, it waits again.
         view.update_in(cx, |this, window, cx| {

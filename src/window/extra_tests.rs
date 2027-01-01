@@ -126,7 +126,15 @@ fn extra_window_waiting_mod(app_cx: &mut gpui::TestAppContext) {
     use super::{Content, Node, Tab};
     use serde_json::json;
     if !running_alone("extra_window_waiting_mod") { return; }
-    let (view, cx) = open_window(app_cx, "probe", "export default () => null;", json!({
+    // It notes the size of the window it loads in.
+    let probe = r#"
+        import { View, div } from "gpui-kit";
+        import { setShared } from "herdr";
+        export default class Probe extends View {
+            init() { setShared("probe.width", window.viewport_size().width); }
+            render() { return div(); }
+        }"#;
+    let (view, cx) = open_window(app_cx, "probe", probe, json!({
         "id": "root", "type": "column", "titlebar": "none",
         "children": [{ "id": "body", "type": "block", "content": { "tab": "active" } }]
     }));
@@ -150,6 +158,10 @@ fn extra_window_waiting_mod(app_cx: &mut gpui::TestAppContext) {
         this.extras.list[0].handle.unwrap()
     });
     let mut extra_cx = gpui::VisualTestContext::from_window(extra.into(), app_cx);
+    extra_cx.simulate_resize(gpui::size(gpui::px(640.0), gpui::px(480.0)));
+    let main = view.read_with(&extra_cx, |this, _| this.extras.main.unwrap());
+    let width = main.update(&mut extra_cx, |_, window, _| f32::from(window.viewport_size().width)).unwrap();
+    assert_ne!(width, 640.0);
     extra_cx.update(|window, cx| window.draw(cx).clear(cx));
     for y in 0..200 {
         extra_cx.simulate_click(gpui::point(gpui::px(30.0), gpui::px(y as f32)), Default::default());
@@ -157,6 +169,8 @@ fn extra_window_waiting_mod(app_cx: &mut gpui::TestAppContext) {
     extra_cx.run_until_parked();
     view.read_with(&extra_cx, |this, _| {
         assert!(this.copies.contains_key("vps/own"), "opened with its button");
+        assert_eq!(this.copies["vps/own"].error, None);
+        assert_eq!(crate::mods::shared("probe.width").unwrap().as_f64(), Some(f64::from(width)), "it loads in the main window");
         assert_eq!(this.model.active.as_deref(), Some("a"), "the main window keeps its space");
     });
 }
