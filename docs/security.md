@@ -17,7 +17,7 @@ Herdr reads up to 1,024 entries, 16 levels and 16 MiB, rejects links, and hashes
 
 Approving also fetches the Git dependencies that a mod's `gpui-shell.json` names, and records the commit of each. The mod loads those commits from then on, even if a branch or tag moves; approving changed project files records them anew. If a dependency can't be fetched, nothing is approved. A mod with such dependencies that was approved before commits were recorded stays off until you approve it once more; after “Not now”, Herdr asks again when you next come back to the project or start the app. The file must be named `gpui-shell.json`, in lower case.
 
-Installed copies name the commit in a `commit` field next to `branch` or `tag`. Herdr versions without this field refuse a `gpui-shell.json` that has it: after going back to one, approve the project's mods again there, and add `commit` to a shared project only when everyone has updated.
+Installed copies name the commit in a `commit` field next to `branch` or `tag`. Herdr versions without this field refuse a `gpui-shell.json` that has it: after going back to one, close Herdr, take the project out of `project-mods.json` in the app home, and approve its mods again when Herdr asks. Add `commit` to a shared project only when everyone has updated.
 
 ## What stays on disk
 

@@ -131,15 +131,16 @@ impl GitDependencyStore {
         run_command(name, "fetch", fetch)?;
 
         let mut rev_parse = git_command();
-        // An annotated tag names a commit.
-        rev_parse.args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+        // An annotated tag has an id of its own and names a commit.
+        rev_parse.args(["rev-parse", "FETCH_HEAD", "FETCH_HEAD^{commit}"]);
         rev_parse.current_dir(&mirror);
-        let commit = output_text(name, "resolve fetched commit", rev_parse)?;
+        let fetched = output_text(name, "resolve fetched commit", rev_parse)?;
+        let (fetched, commit) = fetched.trim().split_once('\n').unwrap_or_default();
         let commit = commit.trim();
         if !is_commit_id(commit) {
             bail!("Git dependency `{name}` resolved an invalid commit id `{commit}`");
         }
-        if let Some(wanted) = wanted.filter(|wanted| wanted != commit) {
+        if let Some(wanted) = wanted.filter(|wanted| wanted != commit && wanted != fetched.trim()) {
             bail!("Git dependency `{name}` resolved to {commit}, expected {wanted}");
         }
 
@@ -1091,11 +1092,17 @@ mod tests {
         fixture.commit("export const version = 1;", "tagged");
         let commit = fixture.head();
         git(&fixture.remote, &["tag", "--annotate", "--message", "v1", "v1"]);
+        let tag = Command::new("git").args(["rev-parse", "v1"]).current_dir(&fixture.remote).output().unwrap();
+        let tag = String::from_utf8(tag.stdout).unwrap();
+        let tag = tag.trim();
+        assert_ne!(tag, commit);
         fixture.commit("export const version = 2;", "later");
         let file = format!("file://{}", fixture.remote.display());
         for dependency in [
             serde_json::json!({ "git": fixture.remote.to_string_lossy(), "tag": "v1" }),
             serde_json::json!(format!("{file}#v1")),
+            serde_json::json!(format!("{file}#{tag}")),
+            serde_json::json!({ "git": fixture.remote.to_string_lossy(), "tag": "v1", "commit": tag }),
         ] {
             let source = serde_json::json!({
                 "id": "com.example.fixture", "name": "Fixture", "entry": "main.js",
